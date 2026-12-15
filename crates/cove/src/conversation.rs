@@ -109,7 +109,10 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
                 .padding_y(12.0)
                 .cursor(Cursor::Pointer)
                 .when(i > 0, |r| r.border_top(1.0).border_color(t.border))
-                .background(move || hovered.get().then(|| theme().muted.opacity(0.6)))
+                .background({
+                    let hover = theme().muted.opacity(0.6);
+                    move || hovered.get().then_some(hover)
+                })
                 .on_hover(move |on| hovered.set(on))
                 .on_click(move |_| new_session(&a, h.clone(), id.clone()))
                 .child(

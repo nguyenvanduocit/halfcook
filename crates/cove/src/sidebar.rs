@@ -175,7 +175,10 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
         .padding_right(4.0)
         .height(30.0)
         .radius(6.0)
-        .background(move || hovered.get().then(|| theme().sidebar_accent.opacity(0.6)))
+        .background({
+            let hover = t.sidebar_accent.opacity(0.6);
+            move || hovered.get().then_some(hover)
+        })
         .on_hover(move |on| hovered.set(on))
         .child(
             row(8.0)
@@ -233,7 +236,10 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
         .height(30.0)
         .radius(6.0)
         .cursor(Cursor::Pointer)
-        .background(move || open.with(|o| o.as_ref() == Some(&selected)).then(|| theme().sidebar_accent))
+        .background({
+            let accent = t.sidebar_accent;
+            move || open.with(|o| o.as_ref() == Some(&selected)).then_some(accent)
+        })
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
         .child(
             text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() })
