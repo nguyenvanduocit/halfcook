@@ -26,7 +26,9 @@ pub const PORT: u16 = 7443;
 #[cfg(not(windows))]
 #[must_use]
 pub fn default_host_dir() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
     home.join("Library/Application Support/cove/host")
 }
 
@@ -37,8 +39,11 @@ pub fn default_host_dir() -> std::path::PathBuf {
     let appdata = std::env::var_os("APPDATA")
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|home| std::path::PathBuf::from(home).join("AppData").join("Roaming"))
+            std::env::var_os("USERPROFILE").map(|home| {
+                std::path::PathBuf::from(home)
+                    .join("AppData")
+                    .join("Roaming")
+            })
         })
         .unwrap_or_default();
     appdata.join("cove").join("host")

@@ -1,6 +1,11 @@
 //! Rules for a message from another agent: who may claim which sender, and the prompt it becomes.
+use std::time::Duration;
+
 use cove_net::Caller;
 use cove_proto::AgentAddr;
+
+/// How long a delivery to an idle session waits for its turn to start before answering anyway.
+pub const START_WAIT: Duration = Duration::from_secs(60);
 
 /// Whether `caller` may deliver a message signed `from`. A local caller already holds every request
 /// of this host; a tailnet caller may only name its own host.

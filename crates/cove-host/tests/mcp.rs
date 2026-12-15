@@ -263,3 +263,55 @@ async fn unknown_session_route_is_404() {
     assert_eq!(code, 404);
     f.daemon.stop().await;
 }
+
+async fn post_with(url: &str, headers: &[(&str, &str)]) -> u16 {
+    let mut req = reqwest::Client::new()
+        .post(url)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+// A web page reaching 127.0.0.1 through DNS rebinding sends its own Host, or an Origin.
+#[tokio::test]
+async fn web_pages_are_refused() {
+    let f = fixture().await;
+    assert_eq!(post_with(&f.base, &[]).await, 200);
+    assert_eq!(
+        post_with(&f.base, &[("host", "evil.example:7444")]).await,
+        403
+    );
+    assert_eq!(
+        post_with(&f.base, &[("origin", "https://evil.example")]).await,
+        403
+    );
+    assert_eq!(
+        post_with(&f.base, &[("origin", "http://localhost:3000")]).await,
+        200
+    );
+    f.daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_taken_port_leaves_the_host_running() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let daemon = cove_host::daemon::start(DaemonConfig {
+        state_dir: state.path().to_owned(),
+        launcher: Arc::new(SimLauncher(Simulator::new(Script::new()))),
+        procscan: Arc::new(NoScan),
+        env: vec![],
+        idle: Duration::from_secs(3600),
+        host_name: "testhost".into(),
+        node_name: None,
+        discovery: Discovery::Fixed(vec![]),
+        mcp_addr: Some(addr),
+    })
+    .await
+    .expect("the host starts without its MCP endpoint");
+    assert_eq!(daemon.mcp_addr(), None);
+    daemon.stop().await;
+}

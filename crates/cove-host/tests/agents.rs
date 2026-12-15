@@ -39,13 +39,13 @@ impl Launcher for SimLauncher {
     }
 }
 
-/// Takes a second to start Claude, like the real CLI.
-struct SlowLauncher(Simulator);
+/// Takes a while to start Claude, like the real CLI.
+struct SlowLauncher(Simulator, Duration);
 
 #[async_trait]
 impl Launcher for SlowLauncher {
     async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError> {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(self.1).await;
         self.0
             .connect(opts, Initialize::default())
             .await
@@ -327,11 +327,31 @@ async fn send_then_wait_waits_for_the_turn() {
     let sb = tempfile::tempdir().unwrap();
     let (pa, pb) = (sa.path().to_owned(), sb.path().to_owned());
     let a = host_in(sa, "A", ("B", &pb), Script::new()).await;
-    let slow = SlowLauncher(Simulator::new(Script::new().turn(Turn::reply("answer"))));
+    let slow = SlowLauncher(
+        Simulator::new(Script::new().turn(Turn::reply("answer"))),
+        Duration::from_secs(1),
+    );
     let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     a.agents().send(&s1, &s2, "question").await.unwrap();
     wait_idle(&a.agents(), &s2).await;
     assert_eq!(a.agents().result(&s2).await.unwrap(), "answer");
+}
+
+// Claude can take longer to start than a peer is given to answer an ordinary request.
+#[tokio::test]
+async fn send_to_a_slow_starting_session_is_not_reported_unreachable() {
+    let sa = tempfile::tempdir().unwrap();
+    let sb = tempfile::tempdir().unwrap();
+    let (pa, pb) = (sa.path().to_owned(), sb.path().to_owned());
+    let a = host_in(sa, "A", ("B", &pb), Script::new()).await;
+    let slow = SlowLauncher(
+        Simulator::new(Script::new().turn(Turn::reply("late"))),
+        Duration::from_secs(12),
+    );
+    let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    a.agents().send(&s1, &s2, "hello").await.unwrap();
 }

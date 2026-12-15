@@ -415,15 +415,30 @@ async fn supervise(
     control: watch::Sender<Option<Arc<Control>>>,
     pushes: broadcast::Sender<ControlPush>,
 ) {
+    // Ends as soon as the last `Resilient` handle is gone, also while connected or waiting to
+    // reconnect, so the connection and the dialer (which may hold a tailnet node) go with it.
+    tokio::select! {
+        () = control.closed() => {}
+        () = keep_connected(&dialer, &control, &pushes) => {}
+    }
+}
+
+async fn keep_connected(
+    dialer: &Dialer,
+    control: &watch::Sender<Option<Arc<Control>>>,
+    pushes: &broadcast::Sender<ControlPush>,
+) {
     let mut attempt: u32 = 0;
     loop {
-        if control.is_closed() {
-            return;
-        }
         let started = std::time::Instant::now();
         tracing::debug!(attempt, "control connect: start");
-        let connected = Control::connect(&dialer).await;
-        tracing::debug!(attempt, ms = started.elapsed().as_millis(), ok = connected.is_ok(), "control connect: end");
+        let connected = Control::connect(dialer).await;
+        tracing::debug!(
+            attempt,
+            ms = started.elapsed().as_millis(),
+            ok = connected.is_ok(),
+            "control connect: end"
+        );
         match connected {
             Ok(c) => {
                 attempt = 0;

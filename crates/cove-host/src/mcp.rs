@@ -272,6 +272,38 @@ async fn session_route(
     }
 }
 
+/// Whether `host` (a `Host` header, or the authority of an `Origin`) names this machine's loopback.
+fn is_loopback(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Refuses requests a web page could send after rebinding a name to 127.0.0.1: a `Host` that is not
+/// loopback, or an `Origin` that is not. Local programs (Claude Code, curl) send neither.
+fn local_request(headers: &axum::http::HeaderMap) -> bool {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let host_ok = header("host").is_none_or(is_loopback);
+    let origin_ok = header("origin").is_none_or(|o| {
+        o.split_once("://")
+            .is_some_and(|(_, rest)| is_loopback(rest.trim_end_matches('/')))
+    });
+    host_ok && origin_ok
+}
+
+async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !local_request(req.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "only local programs may use this endpoint",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 /// Logs every HTTP request with its answer, including ones refused before a handler runs.
 async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_owned());
@@ -298,6 +330,7 @@ pub fn serve(
         .route("/mcp", post(host_route))
         .route("/mcp/{session}", post(session_route))
         .with_state(ep)
+        .layer(axum::middleware::from_fn(local_only))
         .layer(axum::middleware::from_fn(log_request));
     let bound = listener.local_addr()?;
     let task = tokio::spawn(async move {

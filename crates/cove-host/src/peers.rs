@@ -1,6 +1,6 @@
 //! The other cove hosts this host can reach, and one kept-alive control connection to each.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cove_net::{Control, Dialer, Node, Resilient};
@@ -12,6 +12,10 @@ pub const HOST_PREFIX: &str = "cove-host-";
 
 /// How long a peer may take to answer before it counts as unreachable.
 pub const REACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait on this host's own node (peer list, assigned name). It answers only once control
+/// has sent a netmap, which never comes while the node is not signed in.
+pub const NODE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the other hosts come from.
 pub enum Discovery {
@@ -35,24 +39,29 @@ impl Peers {
         }
     }
 
-    /// Names of the other cove hosts, sorted; empty when the node is down.
+    fn conns(&self) -> std::sync::MutexGuard<'_, HashMap<String, Resilient>> {
+        self.conns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Names of the other cove hosts, sorted; empty when the node is down or not signed in.
     pub async fn hosts(&self, node: Option<&Node>, self_name: &str) -> Vec<String> {
-        let mut names: Vec<String> = match &self.discovery {
-            Discovery::Fixed(list) => list.iter().map(|(n, _)| n.clone()).collect(),
-            Discovery::Tailnet => match node {
-                Some(node) => match node.peers().await {
-                    Ok(peers) => peers
+        let mut names: Vec<String> = match (&self.discovery, node) {
+            (Discovery::Fixed(list), _) => list.iter().map(|(n, _)| n.clone()).collect(),
+            (Discovery::Tailnet, None) => vec![],
+            (Discovery::Tailnet, Some(node)) => {
+                match tokio::time::timeout(NODE_TIMEOUT, node.peers()).await {
+                    Ok(Ok(peers)) => peers
                         .into_iter()
                         .map(|p| p.hostname)
                         .filter(|n| n.starts_with(HOST_PREFIX) && n.len() > HOST_PREFIX.len())
                         .collect(),
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::warn!(error = %e, "cannot list tailnet peers");
                         vec![]
                     }
-                },
-                None => vec![],
-            },
+                    Err(_) => vec![],
+                }
+            }
         };
         names.retain(|n| n != self_name);
         names.sort();
@@ -60,29 +69,46 @@ impl Peers {
         names
     }
 
-    /// The kept-alive connection to `host`, opened on first use.
-    pub fn connection(&self, node: Option<Arc<Node>>, host: &str) -> Result<Resilient, AgentError> {
-        let mut conns = self
-            .conns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(r) = conns.get(host) {
+    /// Drops every connection (each ends with its last handle), e.g. before the node goes away.
+    pub fn clear(&self) {
+        self.conns().clear();
+    }
+
+    /// The kept-alive connection to `host`, opened on first use. Only cove hosts of the tailnet (or
+    /// of the fixed list) get one, so a mistyped name never starts a connection.
+    pub async fn connection(
+        &self,
+        node: Option<Arc<Node>>,
+        host: &str,
+    ) -> Result<Resilient, AgentError> {
+        if let Some(r) = self.conns().get(host) {
             return Ok(r.clone());
         }
+        let unreachable = || AgentError::Unreachable(host.to_owned());
         let dialer = match &self.discovery {
             Discovery::Fixed(list) => list
                 .iter()
                 .find(|(n, _)| n == host)
                 .map(|(_, d)| d.clone())
-                .ok_or_else(|| AgentError::Unreachable(host.to_owned()))?,
+                .ok_or_else(unreachable)?,
             Discovery::Tailnet => {
-                let node = node.ok_or_else(|| AgentError::Unreachable(host.to_owned()))?;
+                let node = node.ok_or_else(unreachable)?;
+                let known = host.starts_with(HOST_PREFIX)
+                    && matches!(
+                        tokio::time::timeout(NODE_TIMEOUT, node.peer_by_name(host)).await,
+                        Ok(Ok(Some(_)))
+                    );
+                if !known {
+                    return Err(unreachable());
+                }
                 Dialer::Tailnet(node, host.to_owned())
             }
         };
-        let r = Resilient::start(dialer);
-        conns.insert(host.to_owned(), r.clone());
-        Ok(r)
+        Ok(self
+            .conns()
+            .entry(host.to_owned())
+            .or_insert_with(|| Resilient::start(dialer))
+            .clone())
     }
 
     /// The current control connection to `host`, or `Unreachable` after `REACH_TIMEOUT`.
@@ -91,7 +117,7 @@ impl Peers {
         node: Option<Arc<Node>>,
         host: &str,
     ) -> Result<Arc<Control>, AgentError> {
-        let r = self.connection(node, host)?;
+        let r = self.connection(node, host).await?;
         match tokio::time::timeout(REACH_TIMEOUT, r.control()).await {
             Ok(Ok(c)) => Ok(c),
             _ => Err(AgentError::Unreachable(host.to_owned())),

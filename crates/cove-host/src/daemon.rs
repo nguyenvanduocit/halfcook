@@ -49,9 +49,6 @@ pub enum DaemonError {
     Mcp(#[from] std::io::Error),
 }
 
-/// How long a delivery to an idle session waits for its turn to start before answering anyway.
-const DELIVER_START_WAIT: Duration = Duration::from_secs(60);
-
 /// Path of the local control socket under `state_dir`.
 #[must_use]
 pub fn socket_path(state_dir: &Path) -> PathBuf {
@@ -80,6 +77,8 @@ pub struct Daemon {
     node_name: Option<String>,
     host_name: String,
     peers: Peers,
+    /// The name control assigned to the node, once known; cleared when the node stops.
+    assigned_name: Mutex<Option<String>>,
     sessions: Mutex<HashMap<SessionId, SessionHandle>>,
     tailnet: tokio::sync::Mutex<Tailnet>,
 }
@@ -121,8 +120,15 @@ impl DaemonHandle {
 /// the tailnet node up (the tailnet listener starts once the node is signed in).
 pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     let store = Store::open(&cfg.state_dir)?;
+    // The agents' endpoint is optional: a taken port leaves the host running without it.
     let mcp_listener = match cfg.mcp_addr {
-        Some(addr) => Some(crate::mcp::bind(addr).await?),
+        Some(addr) => match crate::mcp::bind(addr).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::error!(%addr, error = %e, "agents' MCP endpoint not started");
+                None
+            }
+        },
         None => None,
     };
     let mcp_base = match &mcp_listener {
@@ -149,6 +155,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         node_name: cfg.node_name,
         host_name: cfg.host_name,
         peers: Peers::new(cfg.discovery),
+        assigned_name: Mutex::new(None),
         sessions: Mutex::new(HashMap::new()),
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
     });
@@ -265,14 +272,25 @@ impl Daemon {
     /// This host's name in agent addresses: the name control assigned to the node when it is up,
     /// else the requested node name, else the machine name.
     pub(crate) async fn self_name(&self) -> String {
+        if let Some(name) = self.lock_name().clone() {
+            return name;
+        }
         if let Some(node) = self.node().await
-            && let Ok(name) = node.assigned_name().await
+            && let Ok(Ok(name)) =
+                tokio::time::timeout(crate::peers::NODE_TIMEOUT, node.assigned_name()).await
         {
+            *self.lock_name() = Some(name.clone());
             return name;
         }
         self.node_name
             .clone()
             .unwrap_or_else(|| self.host_name.clone())
+    }
+
+    fn lock_name(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.assigned_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) async fn node(&self) -> Option<Arc<Node>> {
@@ -305,7 +323,7 @@ impl Daemon {
         };
         let idle = matches!(handle.status().await, Ok((SessionStatus::Idle, _)));
         if idle {
-            let _ = tokio::time::timeout(DELIVER_START_WAIT, moved).await;
+            let _ = tokio::time::timeout(crate::deliver::START_WAIT, moved).await;
         }
         Ok(Response::Ok)
     }
@@ -346,10 +364,18 @@ impl Daemon {
         if let Some(server) = t.server.take() {
             server.stop();
         }
-        if let Some(node) = t.node.take()
-            && let Ok(node) = Arc::try_unwrap(node)
-        {
-            node.shutdown().await;
+        // Peer connections dial through the node and end with their last handle.
+        self.peers.clear();
+        *self.lock_name() = None;
+        if let Some(node) = t.node.take() {
+            let deadline = tokio::time::Instant::now() + crate::peers::NODE_TIMEOUT;
+            while Arc::strong_count(&node) > 1 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            match Arc::try_unwrap(node) {
+                Ok(node) => node.shutdown().await,
+                Err(_) => tracing::warn!("the tailnet node is still in use; not shut down"),
+            }
         }
     }
 

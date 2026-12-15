@@ -94,7 +94,13 @@ impl Node {
 
     /// Every peer of the tailnet, once control has sent the first peer list.
     pub async fn peers(&self) -> Result<Vec<Peer>, NetError> {
-        Ok(self.device.peers().await?.into_iter().map(Peer::from).collect())
+        Ok(self
+            .device
+            .peers()
+            .await?
+            .into_iter()
+            .map(Peer::from)
+            .collect())
     }
 
     /// The name control assigned to this node: the requested name, or a de-duplicated one

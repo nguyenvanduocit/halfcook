@@ -118,7 +118,12 @@ impl Agents {
             }
         } else {
             let c = d.peers().control(d.node().await, host).await?;
-            match tokio::time::timeout(REACH_TIMEOUT, c.call(req)).await {
+            // A delivery to an idle session answers once Claude has started there.
+            let limit = match req {
+                Request::Deliver { .. } => REACH_TIMEOUT + crate::deliver::START_WAIT,
+                _ => REACH_TIMEOUT,
+            };
+            match tokio::time::timeout(limit, c.call(req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(NetError::Refused { code, message })) => {
                     return Err(AgentError::from_host(code, message));
@@ -140,7 +145,7 @@ impl Agents {
                 connected: None,
             });
         }
-        let r = d.peers().connection(d.node().await, host)?;
+        let r = d.peers().connection(d.node().await, host).await?;
         Ok(Watch {
             pushes: r.pushes(),
             connected: Some(r.connected()),
