@@ -21,6 +21,8 @@ const TURNS: u32 = 20;
 #[derive(Debug)]
 pub enum Cmd {
     AddHost(String),
+    /// Stop reaching a host the user removed.
+    RemoveHost(String),
     CreateProject { host: String, name: String, path: String, create_dir: bool },
     CreateSession { host: String, project: ProjectId },
     /// Stream this session's events (the last turns first); the previously open one stops streaming.
@@ -75,6 +77,8 @@ pub enum Note {
     Undelivered { host: String, session: SessionId, text: String, images: Vec<ImageInput>, error: String },
     /// The host deleted the project.
     ProjectDeleted { host: String, project: ProjectId },
+    /// The cove hosts the tailnet lists now (`crate::discover`); each is reached like an added host.
+    Discovered { hosts: Vec<String> },
     /// A request failed; the text says which and why.
     Failed(String),
 }
@@ -124,6 +128,7 @@ async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::Unbounded
     // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
     let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
+    let (found_tx, mut found_rx) = mpsc::unbounded_channel::<Vec<String>>();
     match local {
         Some(socket) => {
             notify(Note::SignIn(SignIn::Local));
@@ -138,6 +143,7 @@ async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::Unbounded
                     let _ = node_tx.send(node);
                 }
             });
+            tokio::spawn(discover(found_tx));
         }
     }
     let mut node: Option<Arc<Node>> = None;
@@ -145,13 +151,19 @@ async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::Unbounded
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 None => return,
-                Some(Cmd::AddHost(h)) => match &node {
-                    _ if net.hosts.contains_key(&h) || h == THIS_MAC => {}
-                    Some(n) => net.connect(&h, Dialer::Tailnet(n.clone(), h.clone())),
-                    None => waiting.push(h),
-                },
+                Some(Cmd::AddHost(h)) => add(&mut net, &mut waiting, node.as_ref(), h),
+                Some(Cmd::RemoveHost(h)) => {
+                    net.hosts.remove(&h);
+                    waiting.retain(|w| *w != h);
+                }
                 Some(cmd) => net.handle(cmd),
             },
+            Some(found) = found_rx.recv() => {
+                for h in &found {
+                    add(&mut net, &mut waiting, node.as_ref(), h.clone());
+                }
+                notify(Note::Discovered { hosts: found });
+            }
             Some(n) = node_rx.recv() => {
                 for h in waiting.drain(..) {
                     net.connect(&h, Dialer::Tailnet(n.clone(), h.clone()));
@@ -159,6 +171,39 @@ async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::Unbounded
                 node = Some(n);
             }
         }
+    }
+}
+
+/// Reaches host `h` once: now when this Mac's node is signed in, else once it is.
+fn add(net: &mut Net, waiting: &mut Vec<String>, node: Option<&Arc<Node>>, h: String) {
+    if net.hosts.contains_key(&h) || h == THIS_MAC || waiting.contains(&h) {
+        return;
+    }
+    match node {
+        Some(n) => net.connect(&h, Dialer::Tailnet(n.clone(), h.clone())),
+        None => waiting.push(h),
+    }
+}
+
+/// Every minute, the cove hosts the system Tailscale lists, sent when they differ from the last sent. Without a
+/// working Tailscale CLI it finds none and says so only in the debug log.
+async fn discover(found: mpsc::UnboundedSender<Vec<String>>) {
+    let mut last: Option<Vec<String>> = None;
+    loop {
+        let listed = tokio::task::spawn_blocking(|| crate::discover::status_json().and_then(|s| crate::discover::cove_hosts(&s))).await;
+        match listed {
+            Ok(Ok(hosts)) if last.as_ref() != Some(&hosts) => {
+                tracing::debug!(?hosts, "cove hosts on the tailnet");
+                if found.send(hosts.clone()).is_err() {
+                    return;
+                }
+                last = Some(hosts);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::debug!(%e, "host discovery is off"),
+            Err(e) => tracing::debug!(%e, "host discovery stopped"),
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
@@ -242,7 +287,7 @@ impl Net {
 
     fn handle(&mut self, cmd: Cmd) {
         let host = match &cmd {
-            Cmd::AddHost(h) => h,
+            Cmd::AddHost(h) | Cmd::RemoveHost(h) => h,
             Cmd::CreateProject { host, .. }
             | Cmd::CreateSession { host, .. }
             | Cmd::Open { host, .. }
@@ -261,7 +306,7 @@ impl Net {
         };
         let notify = self.notify.clone();
         match cmd {
-            Cmd::AddHost(_) => {}
+            Cmd::AddHost(_) | Cmd::RemoveHost(_) => {}
             Cmd::CreateProject { name, path, create_dir, .. } => {
                 tokio::spawn(async move {
                     let error = r.call(Request::CreateProject { name, path, create_dir }).await.err().map(|e| e.to_string());

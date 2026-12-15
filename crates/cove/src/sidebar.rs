@@ -11,10 +11,10 @@ use shadcn::{
 
 use crate::app::{
     App, GREEN, HostView, ProjectView, column, current_project, dot, new_project, new_session, open_session,
-    open_url, row, status_color,
+    row, status_color,
 };
 use crate::net::SignIn;
-use crate::present;
+use crate::{present, settings};
 
 pub(crate) const WIDTH: f32 = 280.0;
 
@@ -107,7 +107,7 @@ fn host_section(app: &App, h: &HostView) -> Element {
                 .cursor(Cursor::Pointer)
                 .on_click(move |_| toggle(s, &key))
                 .child(chevron(folded))
-                .child(text(h.name.clone()).text_size(12.0).font_weight(600).text_color(t.muted_foreground).truncate(true).min_width(0.0))
+                .child(text(present::host_label(&h.name).to_owned()).text_size(12.0).font_weight(600).text_color(t.muted_foreground).truncate(true).min_width(0.0))
                 .child(tooltip(div().padding(3.0).child(dot(dot_color, 7.0)), text(word)))
                 .child(div().flex_grow(1.0).height(20.0)),
         )
@@ -235,63 +235,29 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
         .text_size(11.0).text_color(t.muted_foreground).flex_shrink(0.0))
 }
 
-/// Add host, and this Mac's Tailscale sign-in: the host on this Mac works without it.
+/// Settings, and this Mac's Tailscale sign-in while it needs the user.
 fn footer(app: App) -> Div {
     let t = theme();
     let s = app.s;
     let state = s.sign_in;
-    let local = app.local;
-    let add = button(ButtonVariant::Ghost, ButtonSize::Sm)
-        .icon_start(icon(Icon::Plus).size(14.0))
-        .child("Add host")
-        .disabled(local)
-        .on_click(move |_| s.add_host_open.set(true));
     column(6.0)
         .padding(10.0)
         .border_top(1.0)
         .border_color(t.sidebar_border)
+        .child(show(
+            move || state.with(settings::needs_attention),
+            move || column(6.0).padding_x(8.0).padding_bottom(4.0).child(settings::sign_in_line(s)).child(show(
+                move || matches!(state.get(), SignIn::NeedsLogin { .. }),
+                move || settings::sign_in_button(s),
+            )),
+        ))
         .child(
             row(0.0).child(
-                tooltip(div().child(add), text("Tailscale is off: COVE_HOST_SOCKET points at a local host")).enabled_when(move || local),
+                button(ButtonVariant::Ghost, ButtonSize::Sm)
+                    .named("open-settings")
+                    .icon_start(icon(Icon::Settings).size(14.0))
+                    .child("Settings")
+                    .on_click(move |_| s.settings_open.set(true)),
             ),
         )
-        .child(
-            row(8.0)
-                .padding_x(8.0)
-                .child(dynamic_view(
-                    move || state.get(),
-                    |st: &SignIn| {
-                        let c = match st {
-                            SignIn::Authorized(_) | SignIn::Local => Color::hex(GREEN),
-                            SignIn::NeedsLogin { .. } | SignIn::Failed(_) => Color::hex(crate::app::AMBER),
-                            SignIn::Starting(_) => theme().muted_foreground.opacity(0.6),
-                        };
-                        dot(c, 6.0).into_element()
-                    },
-                ))
-                .child(
-                    text_bound(move || match state.get() {
-                        SignIn::Local => "Local host (COVE_HOST_SOCKET)".to_owned(),
-                        SignIn::Authorized(n) => format!("Tailscale: {n}"),
-                        SignIn::Starting(n) if n.is_empty() => "Starting Tailscale…".to_owned(),
-                        SignIn::Starting(n) => format!("Starting Tailscale node {n}…"),
-                        SignIn::NeedsLogin { node, .. } => format!("{node} is not signed in"),
-                        SignIn::Failed(e) => format!("Tailscale: {e}"),
-                    })
-                    .text_size(12.0)
-                    .text_color(t.muted_foreground)
-                    .truncate(true)
-                    .min_width(0.0),
-                ),
-        )
-        .child(show(
-            move || matches!(state.get(), SignIn::NeedsLogin { .. }),
-            move || {
-                button(ButtonVariant::Outline, ButtonSize::Sm).child("Sign in to Tailscale").on_click(move |_| {
-                    if let SignIn::NeedsLogin { url, .. } = state.get_untracked() {
-                        open_url(&url);
-                    }
-                })
-            },
-        ))
 }

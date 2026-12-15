@@ -1,0 +1,213 @@
+//! Settings, in the main area: the hosts (found on the tailnet or added by name) and this Mac's Tailscale node.
+use gui::component::{dynamic_view, show};
+use gui::events::{Key, KeyEvent, NamedKey};
+use gui::prelude::*;
+use gui::{Color, Div, Element, Icon, div, icon, text, text_bound};
+use shadcn::{ButtonSize, ButtonVariant, button, input, theme};
+
+use crate::app::{AMBER, App, GREEN, HostView, State, add_host, column, dot, open_url, remove_host, row};
+use crate::hosts::THIS_MAC;
+use crate::net::SignIn;
+use crate::present;
+
+pub(crate) fn settings(app: App) -> Element {
+    let s = app.s;
+    let (list, add) = (app.clone(), app.clone());
+    div()
+        .named("settings")
+        .size(pct(100.0))
+        .overflow_y(Overflow::Scroll)
+        .on_key_down(move |e: &KeyEvent| {
+            let esc = matches!(e.key, Key::Named(NamedKey::Escape));
+            if esc {
+                s.settings_open.set(false);
+            }
+            esc
+        })
+        .child(
+            row(0.0).justify_content(Justify::Center).align_items(Align::Start).child(
+                column(28.0)
+                    .width(pct(100.0))
+                    .max_width(680.0)
+                    .padding_x(28.0)
+                    .padding_top(28.0)
+                    .padding_bottom(48.0)
+                    .child(
+                        row(10.0)
+                            .child(
+                                button(ButtonVariant::Ghost, ButtonSize::Sm)
+                                    .icon_start(icon(Icon::ArrowLeft).size(14.0))
+                                    .child("Back")
+                                    .on_click(move |_| s.settings_open.set(false)),
+                            )
+                            .child(text("Settings").text_size(22.0).font_weight(600)),
+                    )
+                    .child(section(
+                        "Hosts",
+                        "cove finds the cove-host machines on your tailnet by itself. Add one by its Tailscale name if it is not found.",
+                        column(12.0)
+                            .child(dynamic_view(
+                                move || (s.hosts.get(), s.discovered.get(), s.remembered.with(|r| r.hosts.clone())),
+                                move |(hosts, found, kept)| host_rows(&list, hosts, found, kept),
+                            ))
+                            .child(add_by_name(&add)),
+                    ))
+                    .child(section("Tailscale", "This Mac's own node on your tailnet, which reaches the other hosts.", tailscale(s))),
+            ),
+        )
+        .into_element()
+}
+
+fn section(title: &str, about: &str, body: Div) -> Div {
+    column(12.0)
+        .child(
+            column(4.0)
+                .child(text(title.to_owned()).text_size(16.0).font_weight(600))
+                .child(text(about.to_owned()).text_size(13.0).text_color(theme().muted_foreground)),
+        )
+        .child(body)
+}
+
+fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<String>, kept: &[String]) -> Element {
+    let t = theme();
+    let mut list = column(0.0).radius(10.0).border(1.0).border_color(t.border).overflow(Overflow::Hidden);
+    for (i, h) in hosts.iter().enumerate() {
+        let by_hand = kept.contains(&h.name);
+        let how = if h.name == THIS_MAC {
+            "on this Mac"
+        } else if found.contains(&h.name) {
+            "found automatically"
+        } else {
+            "added by hand"
+        };
+        let (a, name) = (app.clone(), h.name.clone());
+        list = list.child(
+            row(12.0)
+                .named("settings-host")
+                .padding_x(16.0)
+                .padding_y(12.0)
+                .when(i > 0, |r| r.border_top(1.0).border_color(t.border))
+                .child(dot(if h.up { Color::hex(GREEN) } else { t.muted_foreground.opacity(0.5) }, 8.0))
+                .child(
+                    column(2.0)
+                        .flex_grow(1.0)
+                        .min_width(0.0)
+                        .child(text(present::host_label(&h.name).to_owned()).font_weight(500).truncate(true))
+                        .child(
+                            text(format!("{} · {how}", if h.up { "connected" } else { "not connected" }))
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground)
+                                .truncate(true),
+                        ),
+                )
+                .when(by_hand && !found.contains(&h.name), |r| {
+                    r.child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Remove").on_click(move |_| remove_host(&a, &name)))
+                }),
+        );
+    }
+    list.into_element()
+}
+
+/// The fallback for a host discovery does not find: its Tailscale name.
+fn add_by_name(app: &App) -> Div {
+    let s = app.s;
+    let local = app.local;
+    let a = app.clone();
+    let problem = move || s.remembered.with(|r| r.check_name(&s.new_host.get()).err());
+    column(6.0)
+        .child(text("Add host by name").text_size(13.0).font_weight(500))
+        .child(
+            row(8.0)
+                .child(div().flex_grow(1.0).min_width(0.0).child(input().model(s.new_host).placeholder("cove-host-<machine>")))
+                .child(
+                    button(ButtonVariant::Default, ButtonSize::Sm)
+                        .child("Add host")
+                        .disabled(move || local || problem().is_some())
+                        .on_click(move |_| {
+                            add_host(&a);
+                        }),
+                ),
+        )
+        .child(show(
+            move || !s.new_host.get().trim().is_empty() && problem().is_some(),
+            move || text_bound(move || problem().unwrap_or_default().to_owned()).text_size(12.0).text_color(theme().destructive),
+        ))
+        .when(local, |c| {
+            c.child(text("Tailscale is off: COVE_HOST_SOCKET points at a local host.").text_size(12.0).text_color(theme().muted_foreground))
+        })
+}
+
+fn tailscale(s: State) -> Div {
+    let t = theme();
+    let state = s.sign_in;
+    column(10.0)
+        .padding(16.0)
+        .radius(10.0)
+        .border(1.0)
+        .border_color(t.border)
+        .child(
+            row(8.0)
+                .child(text("Node").text_size(13.0).text_color(t.muted_foreground).width(80.0))
+                .child(text_bound(move || node_name(&state.get())).text_size(13.0).font_weight(500)),
+        )
+        .child(
+            row(8.0)
+                .child(text("Status").text_size(13.0).text_color(t.muted_foreground).width(80.0))
+                .child(sign_in_line(s)),
+        )
+        .child(show(move || matches!(state.get(), SignIn::NeedsLogin { .. }), move || row(0.0).child(sign_in_button(s))))
+}
+
+fn node_name(st: &SignIn) -> String {
+    match st {
+        SignIn::Starting(n) | SignIn::Authorized(n) | SignIn::NeedsLogin { node: n, .. } if !n.is_empty() => n.clone(),
+        SignIn::Local => "none (COVE_HOST_SOCKET)".to_owned(),
+        _ => "—".to_owned(),
+    }
+}
+
+/// Whether the sign-in needs the user: not signed in, or failed.
+pub(crate) fn needs_attention(st: &SignIn) -> bool {
+    matches!(st, SignIn::NeedsLogin { .. } | SignIn::Failed(_))
+}
+
+/// The sign-in state as a dot and a line.
+pub(crate) fn sign_in_line(s: State) -> Div {
+    let state = s.sign_in;
+    row(8.0)
+        .min_width(0.0)
+        .child(dynamic_view(
+            move || state.get(),
+            |st: &SignIn| {
+                let c = match st {
+                    SignIn::Authorized(_) | SignIn::Local => Color::hex(GREEN),
+                    SignIn::NeedsLogin { .. } | SignIn::Failed(_) => Color::hex(AMBER),
+                    SignIn::Starting(_) => theme().muted_foreground.opacity(0.6),
+                };
+                dot(c, 6.0).into_element()
+            },
+        ))
+        .child(
+            text_bound(move || match state.get() {
+                SignIn::Local => "Off: a local host through COVE_HOST_SOCKET".to_owned(),
+                SignIn::Authorized(_) => "Signed in".to_owned(),
+                SignIn::Starting(_) => "Starting…".to_owned(),
+                SignIn::NeedsLogin { node, .. } => format!("{node} is not signed in"),
+                SignIn::Failed(e) => format!("Tailscale: {e}"),
+            })
+            .text_size(13.0)
+            .text_color(theme().muted_foreground)
+            .truncate(true)
+            .min_width(0.0),
+        )
+}
+
+/// Opens Tailscale's sign-in page for this Mac's node.
+pub(crate) fn sign_in_button(s: State) -> shadcn::Button {
+    let state = s.sign_in;
+    button(ButtonVariant::Outline, ButtonSize::Sm).child("Sign in to Tailscale").on_click(move |_| {
+        if let SignIn::NeedsLogin { url, .. } = state.get_untracked() {
+            open_url(&url);
+        }
+    })
+}

@@ -1,48 +1,18 @@
-//! The dialogs: Add host, New project (with its folder picker) and the Delete project confirmation.
+//! The dialogs: New project (with its folder picker) and the Delete project confirmation.
 use gui::component::{dynamic_view, show};
 use gui::prelude::*;
 use gui::{Element, Icon, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, alert_dialog, button, checkbox, dialog, input, theme};
 
-use crate::app::{App, State, add_host as add, column, mono, row, send};
+use crate::app::{App, State, column, mono, row, send};
 use crate::net::{Cmd, Folders};
 use crate::present;
-
-/// Names a tailnet host to connect to.
-pub(crate) fn add_host(app: App) -> Element {
-    let s = app.s;
-    let a = app.clone();
-    let problem = move || s.remembered.with(|r| r.check_name(&s.new_host.get()).err());
-    let (shown, blocked) = (problem, problem);
-    dialog("Add a host", |p| {
-        p.named("add-host-dialog")
-            .description("Install cove-host on that machine (cove-host install), sign it in to your tailnet, then enter its Tailscale name.")
-            .child(
-                column(6.0)
-                    .child(text("Tailscale name").text_size(13.0).font_weight(500))
-                    .child(input().model(s.new_host).placeholder("cove-host-<machine>"))
-                    .child(show(
-                        move || !s.new_host.get().trim().is_empty() && shown().is_some(),
-                        move || text_bound(move || problem().unwrap_or_default().to_owned()).text_size(12.0).text_color(theme().destructive),
-                    )),
-            )
-            .footer(|f| {
-                f.close(button(ButtonVariant::Outline, ButtonSize::Sm).child("Cancel")).child(
-                    button(ButtonVariant::Default, ButtonSize::Sm).child("Add host").disabled(move || blocked().is_some()).on_click(move |_| {
-                        add(&a);
-                    }),
-                )
-            })
-    })
-    .open(s.add_host_open)
-    .into_element()
-}
 
 /// Makes a project on the dialog's host: a folder picked or typed, a name, and whether to create the folder.
 pub(crate) fn new_project(app: App) -> Element {
     let s = app.s;
     let (picker, create) = (app.clone(), app.clone());
-    dialog(text_bound(move || format!("New project on {}", s.form_host.get().unwrap_or_default())), |p| {
+    dialog(text_bound(move || format!("New project on {}", present::host_label(&s.form_host.get().unwrap_or_default()))), |p| {
         p.named("new-project-dialog")
             .max_width(560.0)
             .width(pct(100.0))
@@ -218,7 +188,8 @@ pub(crate) fn delete_project(app: App) -> Element {
             p.named("delete-project-dialog")
                 .media(Icon::Trash2)
                 .description(format!(
-                    "Its sessions and their history on {host} are deleted too. The folder and its files stay. This cannot be undone."
+                    "Its sessions and their history on {} are deleted too. The folder and its files stay. This cannot be undone.",
+                    present::host_label(&host)
                 ))
                 .footer(|f| {
                     f.cancel("Cancel").action("Delete project", move |()| {

@@ -124,7 +124,7 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
                         .flex_grow(1.0)
                         .min_width(0.0)
                         .child(text(p.name.clone()).font_weight(500).truncate(true))
-                        .child(text(format!("{host} · {}", p.path)).text_size(12.0).text_color(t.muted_foreground).truncate(true)),
+                        .child(text(format!("{} · {}", present::host_label(&host), p.path)).text_size(12.0).text_color(t.muted_foreground).truncate(true)),
                 )
                 .child(text(when).text_size(12.0).text_color(t.muted_foreground).flex_shrink(0.0))
                 .child(
@@ -252,7 +252,7 @@ fn header(app: &App, host: &str, id: &SessionId) -> Div {
                         .child(
                             text_bound(move || {
                                 let path = s.hosts.with(|hs| find_session(hs, &h2, &id2)).map(|(_, p)| p.path).unwrap_or_default();
-                                format!("{h2} · {path}")
+                                format!("{} · {path}", present::host_label(&h2))
                             })
                             .text_size(12.0)
                             .text_color(t.muted_foreground)
@@ -472,7 +472,7 @@ fn send_prompt(app: &App, p: Undelivered) {
         s.undelivered.set(None);
         send(app, Cmd::Prompt { host: p.host, session: p.session, text: p.text, images: p.images });
     } else {
-        let error = format!("{} is not connected", p.host);
+        let error = format!("{} is not connected", present::host_label(&p.host));
         s.undelivered.set(Some(Undelivered { error, ..p }));
     }
 }

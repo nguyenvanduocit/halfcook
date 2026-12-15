@@ -6,12 +6,14 @@ mod attach_images;
 mod conversation;
 mod dialogs;
 mod diff;
+mod discover;
 mod hosts;
 mod items;
 mod net;
 mod notify;
 mod notify_rules;
 mod present;
+mod settings;
 mod sidebar;
 mod view;
 

@@ -19,7 +19,7 @@ use crate::attach_images::Attached;
 use crate::hosts::{Remembered, THIS_MAC, state_dir};
 use crate::net::{Cmd, Folders, Note, SignIn};
 use crate::view::Transcript;
-use crate::{conversation, dialogs, notify_rules, sidebar};
+use crate::{conversation, dialogs, notify_rules, settings, sidebar};
 
 pub(crate) const GREEN: u32 = 0x16a34a;
 pub(crate) const BLUE: u32 = 0x2563eb;
@@ -70,9 +70,12 @@ pub(crate) struct State {
     pub(crate) mode: Signal<String>,
     /// Folded sidebar sections: `h:<host>` and `p:<host>/<project id>`.
     pub(crate) folded: Signal<BTreeSet<String>>,
-    /// The Add host dialog: open, and the name typed.
-    pub(crate) add_host_open: Signal<bool>,
+    /// Settings shows in the main area while this holds.
+    pub(crate) settings_open: Signal<bool>,
+    /// The host name typed in Settings' "Add host by name".
     pub(crate) new_host: Signal<String>,
+    /// The cove hosts the tailnet listed last (`Note::Discovered`).
+    pub(crate) discovered: Signal<BTreeSet<String>>,
     /// The New project dialog: open, its host, its fields, the host's error, and the folder listing it shows.
     pub(crate) pf_open: Signal<bool>,
     pub(crate) form_host: Signal<Option<String>>,
@@ -153,8 +156,9 @@ fn start(local: Option<PathBuf>) -> App {
         composer: Signal::new(String::new()),
         mode: Signal::new("default".to_owned()),
         folded: Signal::new(BTreeSet::new()),
-        add_host_open: Signal::labeled("add_host_open", false),
+        settings_open: Signal::labeled("settings_open", false),
         new_host: Signal::new(String::new()),
+        discovered: Signal::new(BTreeSet::new()),
         pf_open: Signal::labeled("new_project_open", false),
         form_host: Signal::new(None),
         pf_name: Signal::new(String::new()),
@@ -330,6 +334,16 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         Note::Image { image, shown } => s.images.update(|m| {
             m.insert(image.0, shown.map_or_else(Shot::Failed, Shot::Ready));
         }),
+        Note::Discovered { hosts } => gui::batch(|| {
+            s.hosts.update(|hs| {
+                for name in &hosts {
+                    if !hs.iter().any(|h| h.name == *name) {
+                        hs.push(HostView { name: name.clone(), up: false, projects: vec![] });
+                    }
+                }
+            });
+            s.discovered.set(hosts.into_iter().collect());
+        }),
         Note::Failed(message) => fail(message),
     }
 }
@@ -431,6 +445,7 @@ fn save_remembered(app: &App) {
 
 pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     let s = app.s;
+    s.settings_open.set(false);
     if is_open(s, &host, &session) {
         return;
     }
@@ -452,7 +467,7 @@ pub(crate) fn new_session(app: &App, host: String, project: ProjectId) {
     send(app, Cmd::CreateSession { host, project });
 }
 
-/// Adds the host the Add host dialog names, and closes it; `false` when the name cannot be added.
+/// Adds the host Settings' "Add host by name" names; `false` when the name cannot be added.
 pub(crate) fn add_host(app: &App) -> bool {
     let s = app.s;
     let Ok(name) = s.remembered.with_untracked(|r| r.check_name(&s.new_host.get_untracked())) else { return false };
@@ -461,13 +476,37 @@ pub(crate) fn add_host(app: &App) -> bool {
     });
     save_remembered(app);
     gui::batch(|| {
-        s.hosts.update(|hs| hs.push(HostView { name: name.clone(), up: false, projects: vec![] }));
+        s.hosts.update(|hs| {
+            if !hs.iter().any(|h| h.name == name) {
+                hs.push(HostView { name: name.clone(), up: false, projects: vec![] });
+            }
+        });
         s.new_host.set(String::new());
-        s.add_host_open.set(false);
     });
-    toast(Toast::new(ToastKind::Success, format!("Added {name}")).description("It connects once cove-host runs there."));
+    let label = crate::present::host_label(&name).to_owned();
+    toast(Toast::new(ToastKind::Success, format!("Added {label}")).description("It connects once cove-host runs there."));
     send(app, Cmd::AddHost(name));
     true
+}
+
+/// Forgets a host added by hand. One the tailnet also lists stays, as found automatically.
+pub(crate) fn remove_host(app: &App, name: &str) {
+    let s = app.s;
+    s.remembered.update(|r| r.hosts.retain(|h| h != name));
+    save_remembered(app);
+    if s.discovered.with_untracked(|d| d.contains(name)) {
+        return;
+    }
+    gui::batch(|| {
+        s.hosts.update(|hs| hs.retain(|h| h.name != name));
+        if s.open.with_untracked(|o| o.as_ref().is_some_and(|(h, _)| h == name)) {
+            s.open.set(None);
+        }
+    });
+    if s.remembered.with_untracked(|r| r.last_session.as_ref().is_some_and(|(h, _)| h == name)) {
+        forget_last(app);
+    }
+    send(app, Cmd::RemoveHost(name.to_owned()));
 }
 
 /// Opens the New project dialog for `host` and asks it for its home folder and recent folders.
@@ -560,7 +599,7 @@ pub(crate) fn dot(color: Color, size: f32) -> Div {
 
 fn root(app: App) -> Element {
     let t = theme();
-    let open = app.s.open;
+    let (open, settings_open) = (app.s.open, app.s.settings_open);
     let main = app.clone();
     div()
         .size(pct(100.0))
@@ -571,14 +610,14 @@ fn root(app: App) -> Element {
         .child(sidebar::sidebar(app.clone()))
         .child(
             column(0.0).flex_grow(1.0).min_width(0.0).height(pct(100.0)).child(dynamic_view(
-                move || open.get(),
-                move |o| match o {
+                move || (settings_open.get(), open.get()),
+                move |(settings, o)| match o {
+                    _ if *settings => settings::settings(main.clone()),
                     Some((host, id)) => conversation::conversation(main.clone(), host.clone(), id.clone()),
                     None => conversation::home(main.clone()),
                 },
             )),
         )
-        .child(dialogs::add_host(app.clone()))
         .child(dialogs::new_project(app.clone()))
         .child(dialogs::delete_project(app))
         .child(toaster())
