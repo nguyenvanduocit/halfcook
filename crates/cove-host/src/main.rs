@@ -1,8 +1,4 @@
-//! cove-host: runs Claude Code sessions for cove clients.
+//! cove-host daemon entry point.
 #![forbid(unsafe_code)]
-
-mod eventlog;
-mod images;
-mod store;
 
 fn main() {}

@@ -1,0 +1,46 @@
+//! Starting the Claude Code CLI. Tests swap in the simulator.
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use claude_code_agent::{Initialize, Session, SessionOptions};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct LaunchError(pub String);
+
+#[async_trait]
+pub trait Launcher: Send + Sync {
+    async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError>;
+}
+
+/// Spawns the real `claude` binary, found on the captured login-shell `PATH`.
+pub struct RealLauncher {
+    binary: PathBuf,
+}
+
+impl RealLauncher {
+    #[must_use]
+    pub fn new(env: &[(String, String)]) -> RealLauncher {
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default();
+        let binary = path
+            .split(':')
+            .map(|dir| PathBuf::from(dir).join("claude"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("claude"));
+        RealLauncher { binary }
+    }
+}
+
+#[async_trait]
+impl Launcher for RealLauncher {
+    async fn launch(&self, mut opts: SessionOptions) -> Result<Session, LaunchError> {
+        opts.binary = self.binary.clone();
+        Session::spawn(opts, Initialize::default())
+            .await
+            .map_err(|e| LaunchError(e.to_string()))
+    }
+}

@@ -14,9 +14,16 @@ ulid = "1"
 time = { version = "0.3", features = ["formatting"] }
 sha2 = "0.10"
 base64 = "0.22"
+tokio.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+claude-code-agent = "0.14"
+sysinfo = "0.37"
 
 [dev-dependencies]
 tempfile = "3"
+claude-code-agent = { version = "0.14", features = ["simulator"] }
 
 [lints]
 workspace = true

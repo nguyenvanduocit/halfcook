@@ -1,0 +1,565 @@
+//! Session supervisor behavior, driven through the scripted Claude Code simulator.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use claude_code_agent::simulator::{Script, Simulator, Turn};
+use claude_code_agent::{Initialize, Session, SessionOptions};
+use cove_host::eventlog::{EventLog, LogSink};
+use cove_host::images::ImageStore;
+use cove_host::launcher::{LaunchError, Launcher};
+use cove_host::procscan::ProcScan;
+use cove_host::session::{HostCtx, SessionHandle};
+use cove_host::store::Store;
+use cove_proto::{
+    AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, PermissionDecision,
+    ProjectId, SessionEvent, SessionId, SessionStatus,
+};
+use serde_json::json;
+use tokio::sync::{broadcast, mpsc};
+
+const LONG: Duration = Duration::from_secs(3600);
+
+struct SimLauncher {
+    sim: Simulator,
+    calls: AtomicUsize,
+    fail: Option<String>,
+}
+
+#[async_trait]
+impl Launcher for SimLauncher {
+    async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = &self.fail {
+            return Err(LaunchError(f.clone()));
+        }
+        self.sim
+            .connect(opts, Initialize::default())
+            .await
+            .map_err(|e| LaunchError(e.to_string()))
+    }
+}
+
+struct Scan(Option<u32>);
+
+impl ProcScan for Scan {
+    fn claude_holding(&self, _claude_session_id: &str) -> Option<u32> {
+        self.0
+    }
+}
+
+struct FullDisk;
+
+impl LogSink for FullDisk {
+    fn append_line(&mut self, _line: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("No space left on device"))
+    }
+}
+
+struct Fixture {
+    state: tempfile::TempDir,
+    _work: tempfile::TempDir,
+    ctx: Arc<HostCtx>,
+    project: ProjectId,
+    launcher: Arc<SimLauncher>,
+    pushes: broadcast::Receiver<ControlPush>,
+}
+
+fn fixture(sim: &Simulator, fail: Option<&str>, scan: Option<u32>, idle: Duration) -> Fixture {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let mut store = Store::open(state.path()).unwrap();
+    let project = store
+        .create_project("app", work.path().to_str().unwrap(), false)
+        .unwrap()
+        .id;
+    let launcher = Arc::new(SimLauncher {
+        sim: sim.clone(),
+        calls: AtomicUsize::new(0),
+        fail: fail.map(str::to_owned),
+    });
+    let (pushes_tx, pushes) = broadcast::channel(64);
+    let ctx = Arc::new(HostCtx {
+        store: Arc::new(Mutex::new(store)),
+        images: ImageStore::new(state.path()),
+        launcher: launcher.clone(),
+        procscan: Arc::new(Scan(scan)),
+        env: vec![],
+        idle,
+        host_name: "testhost".into(),
+        pushes: pushes_tx,
+    });
+    Fixture {
+        state,
+        _work: work,
+        ctx,
+        project,
+        launcher,
+        pushes,
+    }
+}
+
+impl Fixture {
+    fn record(
+        &self,
+        title: Option<&str>,
+        claude_id: Option<&str>,
+    ) -> cove_host::store::SessionRecord {
+        let mut store = self.ctx.store.lock().unwrap();
+        let r = store
+            .create_session(&self.project, title.map(str::to_owned))
+            .unwrap();
+        store
+            .update_session(&r.info.id, |r| {
+                r.claude_session_id = claude_id.map(str::to_owned)
+            })
+            .unwrap()
+    }
+
+    fn start(&self, record: cove_host::store::SessionRecord) -> SessionHandle {
+        let log = EventLog::open(self.state.path(), &record.info.id).unwrap();
+        SessionHandle::spawn(self.ctx.clone(), record, log)
+    }
+
+    fn session(&self, title: Option<&str>) -> (SessionId, SessionHandle) {
+        let r = self.record(title, None);
+        (r.info.id.clone(), self.start(r))
+    }
+
+    fn title(&self, id: &SessionId) -> String {
+        self.ctx
+            .store
+            .lock()
+            .unwrap()
+            .session(id)
+            .unwrap()
+            .info
+            .title
+    }
+}
+
+async fn until(
+    rx: &mut mpsc::Receiver<SessionEvent>,
+    stop: impl Fn(&EventKind) -> bool,
+) -> Vec<EventKind> {
+    let mut seen = vec![];
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out; seen {seen:?}"))
+            .unwrap_or_else(|| panic!("stream ended; seen {seen:?}"));
+        let done = stop(&ev.kind);
+        seen.push(ev.kind);
+        if done {
+            return seen;
+        }
+    }
+}
+
+fn idle(k: &EventKind) -> bool {
+    matches!(
+        k,
+        EventKind::StatusChanged {
+            status: SessionStatus::Idle
+        }
+    )
+}
+
+fn tag(k: &EventKind) -> String {
+    serde_json::to_value(k).unwrap()["t"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn request_id(k: &EventKind) -> Option<cove_proto::RequestId> {
+    match k {
+        EventKind::PermissionRequested { request_id, .. }
+        | EventKind::QuestionRequested { request_id, .. }
+        | EventKind::ElicitationRequested { request_id, .. } => Some(request_id.clone()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn prompt_streams_and_logs() {
+    let sim = Simulator::new(Script::new().turn(Turn::reply("hello")));
+    let f = fixture(&sim, None, None, LONG);
+    let (id, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("hi".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, idle).await;
+    assert_eq!(
+        kinds.iter().map(tag).collect::<Vec<_>>(),
+        [
+            "user_prompt",
+            "status_changed",
+            "text",
+            "done",
+            "status_changed"
+        ]
+    );
+    assert_eq!(
+        kinds[0],
+        EventKind::UserPrompt {
+            text: "hi".into(),
+            images: vec![]
+        }
+    );
+    assert_eq!(
+        kinds[2],
+        EventKind::Text {
+            text: "hello".into()
+        }
+    );
+    let logged = EventLog::open(f.state.path(), &id)
+        .unwrap()
+        .read_from(1)
+        .unwrap();
+    assert_eq!(
+        logged.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
+        kinds
+    );
+    assert_eq!(s.status().await.unwrap().0, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn first_answer_wins() {
+    let sim = Simulator::new(Script::new().turn(
+        Turn::new().request(json!({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}})).text("ran"),
+    ));
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("go".into(), vec![]).await.unwrap();
+    let seen = until(&mut rx, |k| {
+        matches!(k, EventKind::PermissionRequested { .. })
+    })
+    .await;
+    let rid = request_id(seen.last().unwrap()).unwrap();
+    assert_eq!(s.status().await.unwrap().0, SessionStatus::WaitingForUser);
+    s.answer_permission(rid.clone(), PermissionDecision::Allow, "mac".into())
+        .await
+        .unwrap();
+    assert!(
+        s.answer_permission(
+            rid.clone(),
+            PermissionDecision::Deny {
+                message: "no".into()
+            },
+            "phone".into()
+        )
+        .await
+        .is_err()
+    );
+    let rest = until(&mut rx, idle).await;
+    let resolved: Vec<_> = rest
+        .iter()
+        .filter(|k| matches!(k, EventKind::RequestResolved { .. }))
+        .collect();
+    assert_eq!(
+        resolved,
+        [&EventKind::RequestResolved {
+            request_id: rid,
+            by: "mac".into()
+        }]
+    );
+    assert!(rest.contains(&EventKind::Text { text: "ran".into() }));
+    assert_eq!(sim.report().responses[0]["response"]["behavior"], "allow");
+}
+
+#[tokio::test]
+async fn ask_user_question_returns_answers() {
+    let questions = json!([{"question": "Color?", "header": "Color", "multiSelect": false,
+        "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}]}]);
+    let sim = Simulator::new(Script::new().turn(
+        Turn::new()
+            .request(json!({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}))
+            .text("got it"),
+    ));
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("ask me".into(), vec![]).await.unwrap();
+    let seen = until(&mut rx, |k| {
+        matches!(k, EventKind::QuestionRequested { .. })
+    })
+    .await;
+    let EventKind::QuestionRequested {
+        request_id,
+        questions: asked,
+    } = seen.last().unwrap().clone()
+    else {
+        unreachable!()
+    };
+    assert_eq!(asked, questions);
+    let answers = BTreeMap::from([("Color?".to_owned(), "Red".to_owned())]);
+    s.answer_question(request_id, answers, "mac".into())
+        .await
+        .unwrap();
+    until(&mut rx, idle).await;
+    let response = &sim.report().responses[0]["response"];
+    assert_eq!(response["behavior"], "allow");
+    assert_eq!(
+        response["updatedInput"]["answers"],
+        json!({"Color?": "Red"})
+    );
+    assert_eq!(response["updatedInput"]["questions"], questions);
+}
+
+#[tokio::test]
+async fn queued_prompt_runs_after_turn() {
+    let sim = Simulator::new(
+        Script::new()
+            .turn(Turn::new().delay(Duration::from_millis(300)).text("one"))
+            .turn(Turn::reply("two")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("a".into(), vec![]).await.unwrap();
+    s.prompt("b".into(), vec![]).await.unwrap();
+    let mut kinds = until(&mut rx, idle).await;
+    kinds.extend(until(&mut rx, idle).await);
+    let talk: Vec<_> = kinds
+        .into_iter()
+        .filter(|k| matches!(k, EventKind::UserPrompt { .. } | EventKind::Text { .. }))
+        .collect();
+    assert_eq!(
+        talk,
+        [
+            EventKind::UserPrompt {
+                text: "a".into(),
+                images: vec![]
+            },
+            EventKind::Text { text: "one".into() },
+            EventKind::UserPrompt {
+                text: "b".into(),
+                images: vec![]
+            },
+            EventKind::Text { text: "two".into() },
+        ]
+    );
+    assert_eq!(sim.report().prompts.len(), 2);
+}
+
+#[tokio::test]
+async fn spawn_failure_is_reported() {
+    let sim = Simulator::new(Script::new());
+    let f = fixture(&sim, Some("claude: command not found"), None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("hi".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, |k| {
+        matches!(
+            k,
+            EventKind::StatusChanged {
+                status: SessionStatus::Stopped
+            }
+        )
+    })
+    .await;
+    assert!(kinds.iter().any(|k| matches!(k, EventKind::Error { kind: ErrorKind::Generic, message } if message.contains("claude: command not found"))), "{kinds:?}");
+    assert_eq!(s.status().await.unwrap(), (SessionStatus::Stopped, false));
+}
+
+#[tokio::test]
+async fn restart_marks_stopped_and_resumes() {
+    let sim = Simulator::new(Script::new().turn(Turn::reply("back")));
+    let f = fixture(&sim, None, None, LONG);
+    let record = f.record(None, Some("prev-1"));
+    let id = record.info.id.clone();
+    let s = f.start(record);
+    assert_eq!(s.status().await.unwrap(), (SessionStatus::Stopped, false));
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("again".into(), vec![]).await.unwrap();
+    until(&mut rx, idle).await;
+    assert_eq!(sim.report().launches[0].resume.as_deref(), Some("prev-1"));
+    let stored = f.ctx.store.lock().unwrap().session(&id).unwrap();
+    assert_eq!(stored.claude_session_id.as_deref(), Some("sim-session"));
+}
+
+#[tokio::test]
+async fn idle_stop_waits_for_background_tasks() {
+    let running = json!({"type": "system", "subtype": "background_tasks_changed", "session_id": "$session_id",
+        "tasks": [{"task_id": "t1", "task_type": "local_bash", "description": "build"}]});
+    let finished = json!({"type": "system", "subtype": "background_tasks_changed", "session_id": "$session_id", "tasks": []});
+    let sim = Simulator::new(
+        Script::new()
+            .turn(Turn::new().emit(running).text("started"))
+            .turn(Turn::new().emit(finished).text("ok")),
+    );
+    let f = fixture(&sim, None, None, Duration::from_millis(200));
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("build in background".into(), vec![])
+        .await
+        .unwrap();
+    let kinds = until(&mut rx, idle).await;
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::BackgroundTasks { tasks } if tasks.len() == 1)),
+        "{kinds:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        s.status().await.unwrap(),
+        (SessionStatus::Idle, true),
+        "a running task keeps claude alive"
+    );
+    s.prompt("check".into(), vec![]).await.unwrap();
+    until(&mut rx, idle).await;
+    let mut closed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if !s.status().await.unwrap().1 {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "claude stops once no task runs");
+    assert_eq!(s.status().await.unwrap().0, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn elicitation_round_trip() {
+    let sim = Simulator::new(Script::new().turn(
+        Turn::new()
+            .request(json!({"subtype": "elicitation", "mcp_server_name": "github", "message": "Pick a repo",
+                "requested_schema": {"type": "object", "properties": {"repo": {"type": "string"}}}}))
+            .text("thanks"),
+    ));
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("go".into(), vec![]).await.unwrap();
+    let seen = until(&mut rx, |k| {
+        matches!(k, EventKind::ElicitationRequested { .. })
+    })
+    .await;
+    let EventKind::ElicitationRequested {
+        request_id,
+        server,
+        message,
+        ..
+    } = seen.last().unwrap().clone()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (server.as_str(), message.as_str()),
+        ("github", "Pick a repo")
+    );
+    assert_eq!(s.status().await.unwrap().0, SessionStatus::WaitingForUser);
+    let action = ElicitationAction::Accept {
+        content: json!({"repo": "cove"}),
+    };
+    s.answer_elicitation(request_id.clone(), action.clone(), "mac".into())
+        .await
+        .unwrap();
+    assert!(
+        s.answer_elicitation(request_id, action, "phone".into())
+            .await
+            .is_err()
+    );
+    until(&mut rx, idle).await;
+    let response = &sim.report().responses[0]["response"];
+    assert_eq!(response["action"], "accept");
+    assert_eq!(response["content"]["repo"], "cove");
+}
+
+#[tokio::test]
+async fn auto_title_from_first_prompt() {
+    let sim = Simulator::new(Script::new().fallback(Turn::reply("ok")));
+    let mut f = fixture(&sim, None, None, LONG);
+    let (a, sa) = f.session(None);
+    let (b, sb) = f.session(Some("mine"));
+    let mut ra = sa.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    let mut rb = sb.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    sa.prompt("fix login redirect\nsecond line".into(), vec![])
+        .await
+        .unwrap();
+    until(&mut ra, idle).await;
+    assert_eq!(f.title(&a), "fix login redirect");
+    let mut pushed = false;
+    while let Ok(p) = f.pushes.try_recv() {
+        pushed |= p
+            == ControlPush::SessionsChanged {
+                project: f.project.clone(),
+            };
+    }
+    assert!(pushed, "a title change is pushed");
+    sa.prompt("something else".into(), vec![]).await.unwrap();
+    until(&mut ra, idle).await;
+    assert_eq!(f.title(&a), "fix login redirect");
+    sb.prompt("anything".into(), vec![]).await.unwrap();
+    until(&mut rb, idle).await;
+    assert_eq!(f.title(&b), "mine");
+}
+
+#[tokio::test]
+async fn open_elsewhere_refused() {
+    let sim = Simulator::new(Script::new().fallback(Turn::reply("ok")));
+    let f = fixture(&sim, None, Some(4242), LONG);
+    let s = f.start(f.record(None, Some("prev-1")));
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("hi".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, |k| matches!(k, EventKind::Error { .. })).await;
+    let Some(EventKind::Error { kind, message }) = kinds.last() else {
+        unreachable!()
+    };
+    assert_eq!(*kind, ErrorKind::OpenElsewhere);
+    assert!(
+        message.contains("4242") && message.contains("claude --resume prev-1"),
+        "{message}"
+    );
+    assert_eq!(f.launcher.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(s.status().await.unwrap(), (SessionStatus::Stopped, false));
+}
+
+#[tokio::test]
+async fn disk_full_stops_only_that_session() {
+    let sim = Simulator::new(Script::new().fallback(Turn::reply("ok")));
+    let mut f = fixture(&sim, None, None, LONG);
+    let ra_record = f.record(None, None);
+    let a = ra_record.info.id.clone();
+    let sa = SessionHandle::spawn(
+        f.ctx.clone(),
+        ra_record,
+        EventLog::with_sink(f.state.path(), &a, Box::new(FullDisk)).unwrap(),
+    );
+    let (_, sb) = f.session(None);
+    let mut ra = sa.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    let mut rb = sb.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    sa.prompt("hi".into(), vec![]).await.unwrap();
+    let kinds = until(&mut ra, |k| matches!(k, EventKind::Error { .. })).await;
+    assert!(
+        matches!(
+            kinds.last(),
+            Some(EventKind::Error {
+                kind: ErrorKind::Disk,
+                ..
+            })
+        ),
+        "{kinds:?}"
+    );
+    assert_eq!(sa.status().await.unwrap(), (SessionStatus::Stopped, false));
+    sb.prompt("hi".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rb, idle).await;
+    assert!(kinds.contains(&EventKind::Text { text: "ok".into() }));
+    let mut stopped = false;
+    while let Ok(p) = f.pushes.try_recv() {
+        stopped |= matches!(p, ControlPush::StatusChanged { session, status: SessionStatus::Stopped, reason: Some(ErrorKind::Disk), .. } if session == a);
+    }
+    assert!(stopped, "the disk failure is pushed");
+}

@@ -112,6 +112,12 @@ impl EventLog {
         Ok(ev)
     }
 
+    /// Number of turns (`UserPrompt` events) in the log.
+    #[must_use]
+    pub fn turns(&self) -> usize {
+        self.turn_starts.len()
+    }
+
     #[must_use]
     pub fn last_seq(&self) -> u64 {
         self.offsets.len() as u64

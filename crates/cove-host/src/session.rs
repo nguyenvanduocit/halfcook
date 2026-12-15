@@ -1,0 +1,1077 @@
+//! One cove session: owns its event log and, while needed, a Claude Code process.
+//!
+//! Each session is an actor task. Commands arrive on a channel; SDK events, permission asks and the
+//! idle timer are selected beside them, so one task decides every state change of the session.
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use claude_code_agent::protocol::ImageSource;
+use claude_code_agent::{
+    Agent, AgentEvent, AgentStream, CanUseTool, CanUseToolRequest, ContentBlock,
+    ElicitationRequest, ElicitationResponse, OnElicitation, Session, SessionOptions, ToolDecision,
+    UserMessage,
+};
+use cove_proto::{
+    AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, ImageId, ImageInput,
+    PermissionDecision, PermissionMode, ProjectId, RequestId, SessionEvent, SessionId,
+    SessionStatus, TitleSource, auto_title,
+};
+use futures_util::StreamExt as _;
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::eventlog::EventLog;
+use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
+use crate::launcher::Launcher;
+use crate::mapping::map_event;
+use crate::procscan::ProcScan;
+use crate::store::{SessionRecord, Store, StoreError};
+
+/// What every session of this host shares.
+pub struct HostCtx {
+    pub store: Arc<Mutex<Store>>,
+    pub images: ImageStore,
+    pub launcher: Arc<dyn Launcher>,
+    pub procscan: Arc<dyn ProcScan>,
+    /// Environment `claude` runs with (the captured login shell's); empty = inherit the daemon's.
+    pub env: Vec<(String, String)>,
+    /// How long an idle `claude` process is kept.
+    pub idle: Duration,
+    /// This machine's name, used in messages that tell the owner where to act.
+    pub host_name: String,
+    pub pushes: broadcast::Sender<ControlPush>,
+}
+
+impl HostCtx {
+    pub fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("request {0} was already answered or does not exist")]
+    NoSuchRequest(RequestId),
+    #[error("request {0} is a {1} request")]
+    WrongKind(RequestId, &'static str),
+    #[error("{0}")]
+    InvalidImage(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("Claude Code: {0}")]
+    Claude(String),
+    #[error("the session has shut down")]
+    Closed,
+}
+
+type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
+
+enum Answer {
+    Permission(PermissionDecision),
+    Question(BTreeMap<String, String>),
+    Plan {
+        approve: bool,
+        mode_after: Option<PermissionMode>,
+    },
+    Elicitation(ElicitationAction),
+}
+
+enum Cmd {
+    Prompt {
+        text: String,
+        images: Vec<ImageInput>,
+        reply: Reply<()>,
+    },
+    Interrupt(Reply<()>),
+    Answer {
+        request_id: RequestId,
+        answer: Answer,
+        by: String,
+        reply: Reply<()>,
+    },
+    SetPermissionMode(PermissionMode, Reply<()>),
+    SetModel(Option<String>, Reply<()>),
+    Subscribe(AttachFrom, Reply<mpsc::Receiver<SessionEvent>>),
+    LoadBefore {
+        before_seq: u64,
+        turns: u32,
+        reply: Reply<Vec<SessionEvent>>,
+    },
+    Archive(bool, Reply<()>),
+    Status(oneshot::Sender<(SessionStatus, bool)>),
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// A question from the CLI that waits for a person.
+enum Ask {
+    Tool(CanUseToolRequest, oneshot::Sender<ToolDecision>),
+    Elicit(ElicitationRequest, oneshot::Sender<ElicitationResponse>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolAsk {
+    Permission,
+    Question,
+    Plan,
+}
+
+impl ToolAsk {
+    fn name(self) -> &'static str {
+        match self {
+            ToolAsk::Permission => "permission",
+            ToolAsk::Question => "question",
+            ToolAsk::Plan => "plan",
+        }
+    }
+}
+
+enum Pending {
+    Tool {
+        ask: ToolAsk,
+        input: Value,
+        suggestions: Option<Vec<Value>>,
+        reply: oneshot::Sender<ToolDecision>,
+    },
+    Elicit(oneshot::Sender<ElicitationResponse>),
+}
+
+struct Queued {
+    text: String,
+    ids: Vec<ImageId>,
+    images: Vec<ImageInput>,
+}
+
+/// Cheap to clone; every clone talks to the same session task.
+#[derive(Clone)]
+pub struct SessionHandle {
+    tx: mpsc::Sender<Cmd>,
+}
+
+impl SessionHandle {
+    /// Starts the session task. A session that ran Claude before (it has a Claude session id) comes
+    /// back `Stopped`: its process did not survive the host restart.
+    #[must_use]
+    pub fn spawn(ctx: Arc<HostCtx>, record: SessionRecord, log: EventLog) -> SessionHandle {
+        let (tx, rx) = mpsc::channel(64);
+        let (asks_tx, asks_rx) = mpsc::unbounded_channel();
+        let (live, _) = broadcast::channel(1024);
+        let status = if record.claude_session_id.is_some() {
+            SessionStatus::Stopped
+        } else {
+            SessionStatus::Idle
+        };
+        let mut actor = Actor {
+            ctx,
+            id: record.info.id.clone(),
+            project: record.info.project_id.clone(),
+            log,
+            live,
+            status: record.info.status,
+            claude: None,
+            events: None,
+            asks_tx,
+            queue: VecDeque::new(),
+            turn_running: false,
+            pending: BTreeMap::new(),
+            tasks_running: false,
+            idle_since: None,
+            mode: None,
+            model: None,
+            disk_failure: None,
+        };
+        tokio::spawn(async move {
+            if actor.status != status {
+                actor.set_status(status, None);
+            }
+            actor.run(rx, asks_rx).await;
+        });
+        SessionHandle { tx }
+    }
+
+    async fn call<T>(&self, make: impl FnOnce(Reply<T>) -> Cmd) -> Result<T, SessionError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(make(reply))
+            .await
+            .map_err(|_| SessionError::Closed)?;
+        rx.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Queues a prompt; it is sent when the running turn (if any) ends.
+    pub async fn prompt(&self, text: String, images: Vec<ImageInput>) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Prompt {
+            text,
+            images,
+            reply,
+        })
+        .await
+    }
+
+    /// Stops the running turn and drops queued prompts.
+    pub async fn interrupt(&self) -> Result<(), SessionError> {
+        self.call(Cmd::Interrupt).await
+    }
+
+    pub async fn answer_permission(
+        &self,
+        request_id: RequestId,
+        decision: PermissionDecision,
+        by: String,
+    ) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Answer {
+            request_id,
+            answer: Answer::Permission(decision),
+            by,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn answer_question(
+        &self,
+        request_id: RequestId,
+        answers: BTreeMap<String, String>,
+        by: String,
+    ) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Answer {
+            request_id,
+            answer: Answer::Question(answers),
+            by,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn answer_plan(
+        &self,
+        request_id: RequestId,
+        approve: bool,
+        mode_after: Option<PermissionMode>,
+        by: String,
+    ) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Answer {
+            request_id,
+            answer: Answer::Plan {
+                approve,
+                mode_after,
+            },
+            by,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn answer_elicitation(
+        &self,
+        request_id: RequestId,
+        action: ElicitationAction,
+        by: String,
+    ) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Answer {
+            request_id,
+            answer: Answer::Elicitation(action),
+            by,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::SetPermissionMode(mode, reply)).await
+    }
+
+    pub async fn set_model(&self, model: Option<String>) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::SetModel(model, reply)).await
+    }
+
+    /// Logged events from `from`, then live ones, without a gap. The stream ends when the reader
+    /// falls too far behind; it re-attaches from its last seq.
+    pub async fn subscribe(
+        &self,
+        from: AttachFrom,
+    ) -> Result<mpsc::Receiver<SessionEvent>, SessionError> {
+        self.call(|reply| Cmd::Subscribe(from, reply)).await
+    }
+
+    /// The `turns` turns before `before_seq`.
+    pub async fn load_before(
+        &self,
+        before_seq: u64,
+        turns: u32,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        self.call(|reply| Cmd::LoadBefore {
+            before_seq,
+            turns,
+            reply,
+        })
+        .await
+    }
+
+    /// Hides or shows the session; archiving stops its process.
+    pub async fn archive(&self, archived: bool) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Archive(archived, reply)).await
+    }
+
+    /// The status and whether a `claude` process runs for the session.
+    pub async fn status(&self) -> Result<(SessionStatus, bool), SessionError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Status(reply))
+            .await
+            .map_err(|_| SessionError::Closed)?;
+        rx.await.map_err(|_| SessionError::Closed)
+    }
+
+    /// Stops the process and ends the session task.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Shutdown(reply)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+struct Actor {
+    ctx: Arc<HostCtx>,
+    id: SessionId,
+    project: ProjectId,
+    log: EventLog,
+    live: broadcast::Sender<SessionEvent>,
+    status: SessionStatus,
+    claude: Option<Session>,
+    events: Option<AgentStream>,
+    asks_tx: mpsc::UnboundedSender<Ask>,
+    queue: VecDeque<Queued>,
+    turn_running: bool,
+    pending: BTreeMap<RequestId, Pending>,
+    /// The last `BackgroundTasks` event listed a task.
+    tasks_running: bool,
+    idle_since: Option<Instant>,
+    mode: Option<PermissionMode>,
+    model: Option<String>,
+    /// Set when appending to the log failed; handled after the current step.
+    disk_failure: Option<String>,
+}
+
+enum Next {
+    Cmd(Option<Cmd>),
+    Ask(Ask),
+    Event(Option<AgentEvent>),
+    Idle,
+}
+
+async fn next_event(events: &mut Option<AgentStream>) -> Option<AgentEvent> {
+    match events {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Actor {
+    async fn run(mut self, mut cmds: mpsc::Receiver<Cmd>, mut asks: mpsc::UnboundedReceiver<Ask>) {
+        loop {
+            self.update_idle();
+            let idle_at = self.idle_since.map(|t| t + self.ctx.idle);
+            let next = tokio::select! {
+                c = cmds.recv() => Next::Cmd(c),
+                Some(a) = asks.recv() => Next::Ask(a),
+                e = next_event(&mut self.events) => Next::Event(e),
+                () = sleep_until(idle_at) => Next::Idle,
+            };
+            match next {
+                Next::Cmd(None) => break,
+                Next::Cmd(Some(Cmd::Shutdown(reply))) => {
+                    self.stop_claude().await;
+                    let _ = reply.send(());
+                    break;
+                }
+                Next::Cmd(Some(cmd)) => self.on_cmd(cmd).await,
+                Next::Ask(ask) => self.on_ask(ask),
+                Next::Event(Some(ev)) => self.on_agent_event(ev).await,
+                Next::Event(None) => self.on_claude_exit().await,
+                Next::Idle => self.stop_claude().await,
+            }
+            if let Some(reason) = self.disk_failure.take() {
+                self.on_disk_failure(reason).await;
+            }
+        }
+        self.stop_claude().await;
+    }
+
+    fn update_idle(&mut self) {
+        let idle = self.claude.is_some()
+            && !self.turn_running
+            && self.pending.is_empty()
+            && !self.tasks_running
+            && self.queue.is_empty();
+        self.idle_since = if idle {
+            self.idle_since.or_else(|| Some(Instant::now()))
+        } else {
+            None
+        };
+    }
+
+    async fn on_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Prompt {
+                text,
+                images,
+                reply,
+            } => {
+                let queued = self.accept_prompt(text, images);
+                let ok = queued.is_ok();
+                let _ = reply.send(queued);
+                if ok {
+                    self.pump().await;
+                }
+            }
+            Cmd::Interrupt(reply) => {
+                self.queue.clear();
+                let r = match (&self.claude, self.turn_running) {
+                    (Some(c), true) => c
+                        .interrupt()
+                        .await
+                        .map_err(|e| SessionError::Claude(e.to_string())),
+                    _ => Ok(()),
+                };
+                self.withdraw_pending("interrupt");
+                let _ = reply.send(r);
+            }
+            Cmd::Answer {
+                request_id,
+                answer,
+                by,
+                reply,
+            } => {
+                let r = self.answer(request_id, answer, by).await;
+                let _ = reply.send(r);
+            }
+            Cmd::SetPermissionMode(mode, reply) => {
+                self.mode = Some(mode);
+                let r = match &self.claude {
+                    Some(c) => c
+                        .set_permission_mode(to_sdk_mode(mode))
+                        .await
+                        .map_err(|e| SessionError::Claude(e.to_string())),
+                    None => Ok(()),
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::SetModel(model, reply) => {
+                self.model.clone_from(&model);
+                let r = match &self.claude {
+                    Some(c) => c
+                        .set_model(model.as_deref())
+                        .await
+                        .map_err(|e| SessionError::Claude(e.to_string())),
+                    None => Ok(()),
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::Subscribe(from, reply) => {
+                let _ = reply.send(self.subscribe(from));
+            }
+            Cmd::LoadBefore {
+                before_seq,
+                turns,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.log
+                        .read_before(before_seq, turns)
+                        .map_err(SessionError::from),
+                );
+            }
+            Cmd::Archive(archived, reply) => {
+                let r = self
+                    .ctx
+                    .store()
+                    .update_session(&self.id, |r| r.info.archived = archived)
+                    .map(|_| ());
+                if archived {
+                    self.queue.clear();
+                    self.stop_claude().await;
+                }
+                self.push(ControlPush::SessionsChanged {
+                    project: self.project.clone(),
+                });
+                let _ = reply.send(r.map_err(SessionError::from));
+            }
+            Cmd::Status(reply) => {
+                let _ = reply.send((self.status, self.claude.is_some()));
+            }
+            Cmd::Shutdown(reply) => {
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    /// Validates and stores the prompt's images, un-archives the session and queues the prompt.
+    fn accept_prompt(&mut self, text: String, images: Vec<ImageInput>) -> Result<(), SessionError> {
+        if images.len() > MAX_IMAGES_PER_PROMPT {
+            return Err(SessionError::InvalidImage(format!(
+                "{} images; at most {MAX_IMAGES_PER_PROMPT} per prompt",
+                images.len()
+            )));
+        }
+        let mut ids = Vec::with_capacity(images.len());
+        for image in &images {
+            let (id, _) = self.ctx.images.put(&self.id, image).map_err(|e| match e {
+                StoreError::InvalidImage(m) => SessionError::InvalidImage(m),
+                e => SessionError::Store(e),
+            })?;
+            ids.push(id);
+        }
+        let unarchived = {
+            let mut store = self.ctx.store();
+            match store.session(&self.id) {
+                Some(r) if r.info.archived => {
+                    store.update_session(&self.id, |r| r.info.archived = false)?;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if unarchived {
+            self.push(ControlPush::SessionsChanged {
+                project: self.project.clone(),
+            });
+        }
+        self.queue.push_back(Queued { text, ids, images });
+        Ok(())
+    }
+
+    /// Starts the next queued prompt when no turn runs.
+    async fn pump(&mut self) {
+        while !self.turn_running && self.disk_failure.is_none() {
+            let Some(q) = self.queue.pop_front() else {
+                return;
+            };
+            self.start_turn(q).await;
+        }
+    }
+
+    async fn start_turn(&mut self, q: Queued) {
+        let first = self.log.turns() == 0;
+        if !self.emit(EventKind::UserPrompt {
+            text: q.text.clone(),
+            images: q.ids,
+        }) {
+            return;
+        }
+        if first {
+            self.auto_title(&q.text);
+        }
+        if self.claude.is_none() && !self.spawn_claude().await {
+            self.queue.clear();
+            return;
+        }
+        let message = if q.images.is_empty() {
+            UserMessage::text(q.text)
+        } else {
+            let mut blocks = vec![ContentBlock::Text { text: q.text }];
+            blocks.extend(q.images.into_iter().map(|i| ContentBlock::Image {
+                source: ImageSource::Base64 {
+                    media_type: i.media_type,
+                    data: i.data_base64,
+                },
+            }));
+            UserMessage::blocks(blocks)
+        };
+        self.turn_running = true;
+        self.set_status(SessionStatus::Running, None);
+        let sent = match &self.claude {
+            Some(c) => c.send_prompt(&message).await.map_err(|e| e.to_string()),
+            None => Err("Claude Code is not running".to_owned()),
+        };
+        if let Err(e) = sent {
+            self.turn_running = false;
+            self.emit(EventKind::Error {
+                kind: ErrorKind::Generic,
+                message: format!("could not send the prompt: {e}"),
+            });
+            self.stop_claude().await;
+            self.set_status(SessionStatus::Idle, Some(ErrorKind::Generic));
+        }
+    }
+
+    /// Starts `claude` for this session. On failure the error is logged and the session is `Stopped`.
+    async fn spawn_claude(&mut self) -> bool {
+        let (project, resume) = {
+            let store = self.ctx.store();
+            (
+                store.project(&self.project),
+                store.session(&self.id).and_then(|r| r.claude_session_id),
+            )
+        };
+        let Some(project) = project.filter(|p| !p.missing) else {
+            let path = self
+                .ctx
+                .store()
+                .project(&self.project)
+                .map(|p| p.path)
+                .unwrap_or_default();
+            return self.fail_start(
+                ErrorKind::ProjectMissing,
+                format!(
+                    "the project folder {path} no longer exists on {}",
+                    self.ctx.host_name
+                ),
+            );
+        };
+        if let Some(claude_id) = &resume
+            && let Some(pid) = self.ctx.procscan.claude_holding(claude_id)
+        {
+            return self.fail_start(
+                ErrorKind::OpenElsewhere,
+                format!(
+                    "this session is open in another Claude Code process (pid {pid}) on {}; close it, or continue there with `claude --resume {claude_id}` in {}",
+                    self.ctx.host_name, project.path
+                ),
+            );
+        }
+        let asks = self.asks_tx.clone();
+        let can_use_tool = CanUseTool::new(move |req| {
+            let asks = asks.clone();
+            async move {
+                let (reply, rx) = oneshot::channel();
+                if asks.send(Ask::Tool(req, reply)).is_err() {
+                    return ToolDecision::deny("the cove session ended");
+                }
+                rx.await
+                    .unwrap_or_else(|_| ToolDecision::deny("the request was withdrawn"))
+            }
+        });
+        let asks = self.asks_tx.clone();
+        let on_elicitation = OnElicitation::new(move |req| {
+            let asks = asks.clone();
+            async move {
+                let (reply, rx) = oneshot::channel();
+                if asks.send(Ask::Elicit(req, reply)).is_err() {
+                    return ElicitationResponse::cancel();
+                }
+                rx.await.unwrap_or_else(|_| ElicitationResponse::cancel())
+            }
+        });
+        let opts = SessionOptions {
+            cwd: Some(project.path.into()),
+            resume,
+            permission_mode: self.mode.map(to_sdk_mode),
+            model: self.model.clone(),
+            can_use_tool: Some(can_use_tool),
+            on_elicitation: Some(on_elicitation),
+            setting_sources: Some(vec!["user".into(), "project".into(), "local".into()]),
+            clear_env: !self.ctx.env.is_empty(),
+            env: self.ctx.env.clone(),
+            ..SessionOptions::default()
+        };
+        match self.ctx.launcher.launch(opts).await {
+            Ok(session) => {
+                self.events = Some(Agent::new(session.clone()).watch());
+                self.claude = Some(session);
+                self.tasks_running = false;
+                true
+            }
+            Err(e) => self.fail_start(
+                ErrorKind::Generic,
+                format!("could not start Claude Code: {e}"),
+            ),
+        }
+    }
+
+    fn fail_start(&mut self, kind: ErrorKind, message: String) -> bool {
+        self.emit(EventKind::Error { kind, message });
+        self.set_status(SessionStatus::Stopped, Some(kind));
+        false
+    }
+
+    fn auto_title(&mut self, text: &str) {
+        let changed = {
+            let mut store = self.ctx.store();
+            let auto = store
+                .session(&self.id)
+                .is_some_and(|r| r.info.title_source == TitleSource::Auto);
+            auto && store
+                .set_auto_title(&self.id, &auto_title(text))
+                .unwrap_or(false)
+        };
+        if changed {
+            self.push(ControlPush::SessionsChanged {
+                project: self.project.clone(),
+            });
+        }
+    }
+
+    fn on_ask(&mut self, ask: Ask) {
+        let request_id = RequestId(ulid::Ulid::new().to_string());
+        let event = match ask {
+            Ask::Tool(req, reply) => {
+                let ask = match req.tool_name.as_str() {
+                    "AskUserQuestion" => ToolAsk::Question,
+                    "ExitPlanMode" => ToolAsk::Plan,
+                    _ => ToolAsk::Permission,
+                };
+                let event = match ask {
+                    ToolAsk::Question => EventKind::QuestionRequested {
+                        request_id: request_id.clone(),
+                        questions: req.input.get("questions").cloned().unwrap_or_default(),
+                    },
+                    ToolAsk::Plan => EventKind::PlanRequested {
+                        request_id: request_id.clone(),
+                        plan: req
+                            .input
+                            .get("plan")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                    ToolAsk::Permission => EventKind::PermissionRequested {
+                        request_id: request_id.clone(),
+                        tool_name: req.tool_name.clone(),
+                        input: req.input.clone(),
+                        decision_reason: req.decision_reason.clone(),
+                        suggestions: req.permission_suggestions.clone().map(Value::Array),
+                    },
+                };
+                self.pending.insert(
+                    request_id,
+                    Pending::Tool {
+                        ask,
+                        input: req.input,
+                        suggestions: req.permission_suggestions,
+                        reply,
+                    },
+                );
+                event
+            }
+            Ask::Elicit(req, reply) => {
+                self.pending
+                    .insert(request_id.clone(), Pending::Elicit(reply));
+                EventKind::ElicitationRequested {
+                    request_id,
+                    server: req.mcp_server_name,
+                    message: req.message,
+                    url: req.url,
+                    schema: req.requested_schema,
+                }
+            }
+        };
+        self.emit(event);
+        self.refresh_status();
+    }
+
+    async fn answer(
+        &mut self,
+        request_id: RequestId,
+        answer: Answer,
+        by: String,
+    ) -> Result<(), SessionError> {
+        let pending = self
+            .pending
+            .remove(&request_id)
+            .ok_or_else(|| SessionError::NoSuchRequest(request_id.clone()))?;
+        let mut mode_after = None;
+        match (pending, answer) {
+            (
+                Pending::Tool {
+                    ask: ToolAsk::Permission,
+                    suggestions,
+                    reply,
+                    ..
+                },
+                Answer::Permission(decision),
+            ) => {
+                let _ = reply.send(match decision {
+                    PermissionDecision::Allow => ToolDecision::allow(),
+                    PermissionDecision::AllowAlways => {
+                        ToolDecision::allow_and_remember(suggestions.unwrap_or_default())
+                    }
+                    PermissionDecision::Deny { message } => ToolDecision::deny(message),
+                });
+            }
+            (
+                Pending::Tool {
+                    ask: ToolAsk::Question,
+                    mut input,
+                    reply,
+                    ..
+                },
+                Answer::Question(answers),
+            ) => {
+                if let Some(obj) = input.as_object_mut() {
+                    obj.insert("answers".into(), serde_json::json!(answers));
+                }
+                let _ = reply.send(ToolDecision::allow_with_input(input));
+            }
+            (
+                Pending::Tool {
+                    ask: ToolAsk::Plan,
+                    reply,
+                    ..
+                },
+                Answer::Plan {
+                    approve,
+                    mode_after: after,
+                },
+            ) => {
+                if approve {
+                    let _ = reply.send(ToolDecision::allow());
+                    mode_after = after;
+                } else {
+                    let _ = reply.send(ToolDecision::deny(
+                        "The user wants to keep planning. Do not exit plan mode yet.",
+                    ));
+                }
+            }
+            (Pending::Elicit(reply), Answer::Elicitation(action)) => {
+                let _ = reply.send(match action {
+                    ElicitationAction::Accept { content } => ElicitationResponse::accept(
+                        content.as_object().cloned().unwrap_or_default(),
+                    ),
+                    ElicitationAction::Decline => ElicitationResponse::decline(),
+                    ElicitationAction::Cancel => ElicitationResponse::cancel(),
+                });
+            }
+            (pending, _) => {
+                let kind = match &pending {
+                    Pending::Tool { ask, .. } => ask.name(),
+                    Pending::Elicit(_) => "elicitation",
+                };
+                self.pending.insert(request_id.clone(), pending);
+                return Err(SessionError::WrongKind(request_id, kind));
+            }
+        }
+        self.emit(EventKind::RequestResolved { request_id, by });
+        self.refresh_status();
+        if let Some(mode) = mode_after {
+            self.mode = Some(mode);
+            if let Some(c) = &self.claude {
+                c.set_permission_mode(to_sdk_mode(mode))
+                    .await
+                    .map_err(|e| SessionError::Claude(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops every open request; the CLI sees them denied or cancelled.
+    fn withdraw_pending(&mut self, by: &str) {
+        for request_id in std::mem::take(&mut self.pending).into_keys() {
+            self.emit(EventKind::RequestResolved {
+                request_id,
+                by: by.to_owned(),
+            });
+        }
+        self.refresh_status();
+    }
+
+    async fn on_agent_event(&mut self, ev: AgentEvent) {
+        match &ev {
+            AgentEvent::BackgroundTasks(tasks) => {
+                self.tasks_running = tasks.iter().any(|t| t.ambient != Some(true))
+            }
+            AgentEvent::Done(r) => self.remember_claude_id(r.session_id.clone()),
+            AgentEvent::Error(e) => {
+                self.remember_claude_id(e.result.as_ref().and_then(|r| r.session_id.clone()))
+            }
+            _ => {}
+        }
+        let mapped = map_event(&ev, &self.ctx.host_name);
+        let reason = match &mapped {
+            Some(EventKind::Error { kind, .. }) => Some(*kind),
+            _ => None,
+        };
+        if let Some(kind) = mapped {
+            self.emit(kind);
+        }
+        if matches!(ev, AgentEvent::Done(_) | AgentEvent::Error(_)) && self.turn_running {
+            self.turn_running = false;
+            self.withdraw_pending("turn ended");
+            self.set_status(SessionStatus::Idle, reason);
+            self.pump().await;
+        }
+    }
+
+    fn remember_claude_id(&mut self, id: Option<String>) {
+        let Some(id) = id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut store = self.ctx.store();
+        if store
+            .session(&self.id)
+            .is_some_and(|r| r.claude_session_id.as_deref() != Some(id.as_str()))
+        {
+            let _ = store.update_session(&self.id, |r| r.claude_session_id = Some(id));
+        }
+    }
+
+    async fn on_claude_exit(&mut self) {
+        self.stop_claude().await;
+        if self.turn_running {
+            self.turn_running = false;
+            self.emit(EventKind::Error {
+                kind: ErrorKind::Generic,
+                message: "Claude Code exited during the turn".into(),
+            });
+            self.set_status(SessionStatus::Idle, Some(ErrorKind::Generic));
+        }
+        self.pump().await;
+    }
+
+    async fn stop_claude(&mut self) {
+        self.events = None;
+        if let Some(c) = self.claude.take() {
+            c.close().await;
+        }
+        self.tasks_running = false;
+        if self.turn_running {
+            self.turn_running = false;
+            self.set_status(SessionStatus::Idle, None);
+        }
+        if !self.pending.is_empty() {
+            self.withdraw_pending("stopped");
+        }
+    }
+
+    async fn on_disk_failure(&mut self, reason: String) {
+        self.queue.clear();
+        self.stop_claude().await;
+        self.status = SessionStatus::Stopped;
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.status = SessionStatus::Stopped);
+        self.push_status(Some(ErrorKind::Disk));
+        // Not logged (the log cannot be written): sent to readers only, with the next seq.
+        let _ = self.live.send(SessionEvent {
+            session: self.id.clone(),
+            seq: self.log.last_seq() + 1,
+            at: crate::store::now_rfc3339(),
+            truncated: false,
+            kind: EventKind::Error {
+                kind: ErrorKind::Disk,
+                message: format!(
+                    "cannot write the session log on {}: {reason}",
+                    self.ctx.host_name
+                ),
+            },
+        });
+    }
+
+    fn subscribe(
+        &mut self,
+        from: AttachFrom,
+    ) -> Result<mpsc::Receiver<SessionEvent>, SessionError> {
+        let backlog = match from {
+            AttachFrom::Seq { seq } => self.log.read_from(seq)?,
+            AttachFrom::Tail { turns } => self.log.read_tail(turns)?,
+        };
+        let mut last = match (backlog.last(), from) {
+            (Some(e), _) => e.seq,
+            (None, AttachFrom::Seq { seq }) => seq.saturating_sub(1).min(self.log.last_seq()),
+            (None, AttachFrom::Tail { .. }) => self.log.last_seq(),
+        };
+        let mut live = self.live.subscribe();
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            for ev in backlog {
+                if tx.send(ev).await.is_err() {
+                    return;
+                }
+            }
+            // Lagged or closed: end the stream; the reader re-attaches from its last seq.
+            while let Ok(ev) = live.recv().await {
+                if ev.seq > last {
+                    last = ev.seq;
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    /// Logs and broadcasts an event. False when the log could not be written.
+    fn emit(&mut self, kind: EventKind) -> bool {
+        if self.disk_failure.is_some() {
+            return false;
+        }
+        match self.log.append(kind) {
+            Ok(ev) => {
+                let _ = self.live.send(ev);
+                true
+            }
+            Err(e) => {
+                tracing::error!(session = %self.id, error = %e, "event log append failed");
+                self.disk_failure = Some(match e {
+                    StoreError::Disk(io) => io.to_string(),
+                    e => e.to_string(),
+                });
+                false
+            }
+        }
+    }
+
+    fn refresh_status(&mut self) {
+        let status = if !self.pending.is_empty() {
+            SessionStatus::WaitingForUser
+        } else if self.turn_running {
+            SessionStatus::Running
+        } else {
+            return;
+        };
+        self.set_status(status, None);
+    }
+
+    fn set_status(&mut self, status: SessionStatus, reason: Option<ErrorKind>) {
+        if self.status == status && reason.is_none() {
+            return;
+        }
+        self.status = status;
+        self.emit(EventKind::StatusChanged { status });
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.status = status);
+        self.push_status(reason);
+    }
+
+    fn push_status(&self, reason: Option<ErrorKind>) {
+        let title = self
+            .ctx
+            .store()
+            .session(&self.id)
+            .map(|r| r.info.title)
+            .unwrap_or_default();
+        self.push(ControlPush::StatusChanged {
+            session: self.id.clone(),
+            project: self.project.clone(),
+            title,
+            status: self.status,
+            reason,
+        });
+    }
+
+    fn push(&self, push: ControlPush) {
+        let _ = self.ctx.pushes.send(push);
+    }
+}
+
+fn to_sdk_mode(mode: PermissionMode) -> claude_code_agent::PermissionMode {
+    match mode {
+        PermissionMode::Default => claude_code_agent::PermissionMode::Default,
+        PermissionMode::AcceptEdits => claude_code_agent::PermissionMode::AcceptEdits,
+        PermissionMode::Plan => claude_code_agent::PermissionMode::Plan,
+        PermissionMode::BypassPermissions => claude_code_agent::PermissionMode::BypassPermissions,
+    }
+}
