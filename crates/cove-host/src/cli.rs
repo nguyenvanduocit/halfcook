@@ -1,4 +1,5 @@
-//! `cove-host` commands. Everything but `run` talks to the running daemon over the unix socket.
+//! `cove-host` commands. Everything but `run` talks to the running daemon over the unix socket (a named
+//! pipe on Windows).
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,6 +12,10 @@ use cove_proto::{NodeAuth, NodeState, Request, Response};
 
 use crate::daemon::{DaemonConfig, key_expiry_hint, socket_path};
 use crate::launcher::{Launcher as _, RealLauncher};
+#[cfg(not(windows))]
+use crate::launchd as autostart;
+#[cfg(windows)]
+use crate::schtask as autostart;
 
 #[derive(Parser)]
 #[command(
@@ -35,6 +40,11 @@ enum Cmd {
         /// Stop an idle Claude process after this many minutes.
         #[arg(long, default_value_t = 30)]
         idle_minutes: u64,
+        /// Append the log to this file instead of stderr (the Scheduled Task runs the daemon without a
+        /// visible console).
+        #[cfg(windows)]
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     /// Show the daemon and tailnet state.
     Status,
@@ -46,7 +56,7 @@ enum Cmd {
     },
     /// Sign the host's tailnet node out and forget its keys.
     Logout,
-    /// Install and start the LaunchAgent.
+    /// Install and start the LaunchAgent (on Windows, a Scheduled Task run at logon).
     Install {
         /// Serve the unix socket only: cove on this Mac reaches it, other machines do not.
         #[arg(long)]
@@ -82,6 +92,7 @@ fn default_state_dir() -> PathBuf {
 }
 
 /// This machine's name: the macOS local host name, else `hostname -s`.
+#[cfg(not(windows))]
 fn machine_name() -> String {
     let run = |cmd: &str, args: &[&str]| {
         std::process::Command::new(cmd)
@@ -97,6 +108,16 @@ fn machine_name() -> String {
         .unwrap_or_else(|| "host".into())
 }
 
+/// This machine's name on Windows: `COMPUTERNAME`, lowercased like the macOS one.
+#[cfg(windows)]
+fn machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .map(|s| s.trim().to_lowercase())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "host".into())
+}
+
 fn node_name() -> String {
     format!("cove-host-{}", machine_name())
 }
@@ -105,16 +126,23 @@ pub async fn main() -> ExitCode {
     let cli = Cli::parse();
     let state = cli.state_dir.unwrap_or_else(default_state_dir);
     let result = match cli.cmd {
+        #[cfg(not(windows))]
         Cmd::Run {
             no_tailnet,
             idle_minutes,
         } => run(&state, no_tailnet, idle_minutes).await,
+        #[cfg(windows)]
+        Cmd::Run {
+            no_tailnet,
+            idle_minutes,
+            log_file,
+        } => run(&state, no_tailnet, idle_minutes, log_file.as_deref()).await,
         Cmd::Status => status(&state).await,
         Cmd::Login { auth_key_file } => login(&state, auth_key_file.as_deref()).await,
         Cmd::Logout => node_call(&state, Request::NodeLogout)
             .await
             .map(|n| print_node(&n)),
-        Cmd::Install { no_tailnet } => crate::launchd::install(&state, no_tailnet)
+        Cmd::Install { no_tailnet } => autostart::install(&state, no_tailnet)
             .map(|p| {
                 println!(
                     "installed {} and started cove-host\n{}",
@@ -123,7 +151,12 @@ pub async fn main() -> ExitCode {
                 )
             })
             .map_err(|e| e.to_string()),
-        Cmd::Reload => crate::launchd::reload()
+        #[cfg(not(windows))]
+        Cmd::Reload => autostart::reload()
+            .map(|()| println!("restarted cove-host"))
+            .map_err(|e| e.to_string()),
+        #[cfg(windows)]
+        Cmd::Reload => autostart::reload(&state)
             .map(|()| println!("restarted cove-host"))
             .map_err(|e| e.to_string()),
         Cmd::Doctor { project_path } => doctor(&project_path).await,
@@ -138,6 +171,7 @@ pub async fn main() -> ExitCode {
     }
 }
 
+#[cfg(not(windows))]
 async fn run(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
@@ -145,6 +179,47 @@ async fn run(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), St
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    serve(state, no_tailnet, idle_minutes).await
+}
+
+#[cfg(windows)]
+async fn run(
+    state: &Path,
+    no_tailnet: bool,
+    idle_minutes: u64,
+    log_file: Option<&Path>,
+) -> Result<(), String> {
+    if no_tailnet {
+        return Err(crate::schtask::NO_TAILNET.into());
+    }
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+    };
+    match log_file {
+        Some(path) => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .with_env_filter(filter())
+                .init();
+        }
+        None => tracing_subscriber::fmt()
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .with_env_filter(filter())
+            .init(),
+    }
+    serve(state, no_tailnet, idle_minutes).await
+}
+
+async fn serve(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), String> {
     let env = crate::envcap::capture_login_env().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not capture the login-shell environment; using the daemon's");
         vec![]
@@ -163,7 +238,7 @@ async fn run(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), St
 
 async fn connect(state: &Path) -> Result<Control, String> {
     let sock = socket_path(state);
-    Control::connect(&Dialer::Unix(sock.clone()))
+    Control::connect(&Dialer::local(sock.clone()))
         .await
         .map_err(|e| format!("cove-host is not running (socket {}): {e}", sock.display()))
 }

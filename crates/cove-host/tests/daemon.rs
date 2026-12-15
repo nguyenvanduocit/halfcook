@@ -101,7 +101,7 @@ async fn reconnect_replays_from_last_seq() {
             .turn(Turn::reply("two")),
     );
     let daemon = start(state.path(), &sim).await;
-    let client = Resilient::start(Dialer::Unix(state.path().join("cove.sock")));
+    let client = Resilient::start(Dialer::local(cove_net::host_socket(state.path())));
     let session = new_session(&client.control().await.unwrap(), work.path()).await;
     let mut rx = client.attach(session.clone(), AttachFrom::Seq { seq: 1 });
     client
@@ -153,8 +153,13 @@ async fn revision_out_of_range_refused() {
     let state = tempfile::tempdir().unwrap();
     let sim = Simulator::new(Script::new());
     let daemon = start(state.path(), &sim).await;
+    #[cfg(unix)]
     let stream = tokio::net::UnixStream::connect(state.path().join("cove.sock"))
         .await
+        .unwrap();
+    #[cfg(windows)]
+    let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(cove_net::host_socket(state.path()))
         .unwrap();
     let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
         "ws://localhost/api/control",
@@ -199,7 +204,7 @@ async fn attach_tail_then_load_before() {
     let work = tempfile::tempdir().unwrap();
     let sim = Simulator::new(Script::new().fallback(Turn::reply("ok")));
     let daemon = start(state.path(), &sim).await;
-    let dialer = Dialer::Unix(state.path().join("cove.sock"));
+    let dialer = Dialer::local(cove_net::host_socket(state.path()));
     let control = Control::connect(&dialer).await.unwrap();
     let session = new_session(&control, work.path()).await;
     let mut all = Attachment::open(&control, &dialer, &session, AttachFrom::Seq { seq: 1 })

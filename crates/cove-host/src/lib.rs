@@ -8,9 +8,12 @@ pub mod envcap;
 pub mod folders;
 pub mod eventlog;
 pub mod images;
+#[cfg(not(windows))]
 pub mod launchd;
 pub mod launcher;
 pub mod mapping;
 pub mod procscan;
+#[cfg(windows)]
+pub mod schtask;
 pub mod session;
 pub mod store;

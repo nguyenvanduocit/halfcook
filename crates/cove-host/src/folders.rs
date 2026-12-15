@@ -7,11 +7,27 @@ use cove_proto::Response;
 /// Most recent folders returned.
 pub const RECENT_LIMIT: usize = 20;
 
+/// The user's home folder: `HOME`, or `USERPROFILE` on Windows (which has no `HOME`).
+#[must_use]
+pub fn home_dir() -> PathBuf {
+    #[cfg(not(windows))]
+    let var = "HOME";
+    #[cfg(windows)]
+    let var = "USERPROFILE";
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
+}
+
+/// Separators after `~`: Windows accepts both `\` and `/`.
+#[cfg(not(windows))]
+const SEPARATORS: &[char] = &['/'];
+#[cfg(windows)]
+const SEPARATORS: &[char] = &['/', '\\'];
+
 /// Lists the sub-folders of `path` (`home` when `None`); with `None` also the recent Claude Code folders.
 pub fn list(path: Option<&str>, home: &Path) -> Result<Response, String> {
     let dir = match path.map(str::trim).filter(|p| !p.is_empty()) {
         None => home.to_owned(),
-        Some(p) if p.starts_with('~') => home.join(p.trim_start_matches('~').trim_start_matches('/')),
+        Some(p) if p.starts_with('~') => home.join(p.trim_start_matches('~').trim_start_matches(SEPARATORS)),
         Some(p) => PathBuf::from(p),
     };
     if !dir.is_absolute() {

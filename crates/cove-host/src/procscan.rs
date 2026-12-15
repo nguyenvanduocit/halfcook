@@ -6,6 +6,19 @@ pub trait ProcScan: Send + Sync {
     fn claude_holding(&self, claude_session_id: &str) -> Option<u32>;
 }
 
+#[cfg(not(windows))]
+fn is_claude_name(n: &str) -> bool {
+    n == "claude" || n == "node"
+}
+
+/// Windows process names carry `.exe` and are case-insensitive.
+#[cfg(windows)]
+fn is_claude_name(n: &str) -> bool {
+    let n = n.to_ascii_lowercase();
+    let n = n.strip_suffix(".exe").unwrap_or(&n);
+    n == "claude" || n == "node"
+}
+
 /// Scans the process table. Processes this daemon spawned are skipped.
 pub struct SysinfoScan;
 
@@ -34,7 +47,7 @@ impl ProcScan for SysinfoScan {
             ]
             .into_iter()
             .flatten()
-            .any(|n| n == "claude" || n == "node")
+            .any(|n| is_claude_name(&n))
         };
         sys.processes()
             .values()

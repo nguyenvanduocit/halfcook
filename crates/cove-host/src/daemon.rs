@@ -131,17 +131,37 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     Ok(DaemonHandle { daemon, server })
 }
 
-/// Runs until SIGINT or SIGTERM.
+/// Runs until SIGINT or SIGTERM (Ctrl+C, Ctrl+Break or the console closing on Windows).
 pub async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
     let handle = start(cfg).await?;
+    stop_signal().await?;
+    tracing::info!("stopping");
+    handle.stop().await;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn stop_signal() -> Result<(), DaemonError> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(NetError::Io)?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
-    tracing::info!("stopping");
-    handle.stop().await;
+    Ok(())
+}
+
+/// Windows has no SIGTERM. A console's Ctrl+Break and close events take the same shutdown path as
+/// Ctrl+C; `schtasks /End` terminates the process outright, like SIGKILL.
+#[cfg(windows)]
+async fn stop_signal() -> Result<(), DaemonError> {
+    let mut brk = tokio::signal::windows::ctrl_break().map_err(NetError::Io)?;
+    let mut close = tokio::signal::windows::ctrl_close().map_err(NetError::Io)?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+    }
     Ok(())
 }
 
@@ -514,7 +534,7 @@ impl Daemon {
                 done(self.handle(&session)?.set_model(model).await)
             }
             Request::ListFolders { path } => {
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                let home = crate::folders::home_dir();
                 crate::folders::list(path.as_deref(), &home).map_err(|e| error(ErrorCode::InvalidPath, e))?
             }
             Request::NodeStatus => Response::Node {

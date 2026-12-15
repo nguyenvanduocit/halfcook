@@ -1,8 +1,10 @@
 //! The user's login-shell environment, so `claude` runs as it does in their terminal.
 use std::io;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 /// Runs `$SHELL -lc 'env -0'` and returns its variables.
+#[cfg(not(windows))]
 pub fn capture_login_env() -> io::Result<Vec<(String, String)>> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
     let out = Command::new(&shell)
@@ -17,6 +19,17 @@ pub fn capture_login_env() -> io::Result<Vec<(String, String)>> {
         )));
     }
     Ok(parse_env0(&out.stdout))
+}
+
+/// Windows has no login shell to ask: a process started at logon (the Scheduled Task) or from a terminal
+/// already holds the user's whole environment (system and user variables), so the daemon passes its own
+/// on. Variables that are not valid Unicode are skipped.
+#[cfg(windows)]
+pub fn capture_login_env() -> io::Result<Vec<(String, String)>> {
+    Ok(std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| !k.is_empty())
+        .collect())
 }
 
 /// Parses NUL-separated `KEY=value` entries.
