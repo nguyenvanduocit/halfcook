@@ -81,17 +81,6 @@ pub fn answers(qs: &[Question], picked: &[Picked]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A session status as a glyph and a word, so it reads without color.
-#[must_use]
-pub fn status_mark(s: SessionStatus) -> (&'static str, &'static str) {
-    match s {
-        SessionStatus::Idle => ("○", "idle"),
-        SessionStatus::Running => ("●", "running"),
-        SessionStatus::WaitingForUser => ("◆", "waiting"),
-        SessionStatus::Stopped => ("■", "stopped"),
-    }
-}
-
 /// The one-line summary shown beside a tool's name.
 #[must_use]
 pub fn tool_summary(name: &str, input: &Value) -> String {
@@ -182,6 +171,82 @@ pub fn folder_name(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned()
 }
 
+/// A session status in words, for the sidebar and the header.
+#[must_use]
+pub fn status_word(s: SessionStatus) -> &'static str {
+    match s {
+        SessionStatus::Idle => "idle",
+        SessionStatus::Running => "running",
+        SessionStatus::WaitingForUser => "waiting for you",
+        SessionStatus::Stopped => "stopped",
+    }
+}
+
+/// How long before `now` (Unix seconds) the RFC 3339 time `at` was, as [`ago_secs`] says it; empty when `at`
+/// does not parse.
+#[must_use]
+pub fn ago(at: &str, now: i64) -> String {
+    unix_seconds(at).map(|then| ago_secs(now.saturating_sub(then))).unwrap_or_default()
+}
+
+/// `s` seconds, short: `now`, `5m`, `3h`, `2d`, `4w`, `7mo`, `2y`.
+#[must_use]
+pub fn ago_secs(s: i64) -> String {
+    match s.max(0) {
+        0..60 => "now".to_owned(),
+        60..3_600 => format!("{}m", s / 60),
+        3_600..86_400 => format!("{}h", s / 3_600),
+        86_400..604_800 => format!("{}d", s / 86_400),
+        604_800..2_592_000 => format!("{}w", s / 604_800),
+        2_592_000..31_536_000 => format!("{}mo", s / 2_592_000),
+        _ => format!("{}y", s / 31_536_000),
+    }
+}
+
+/// Seconds since the Unix epoch of an RFC 3339 time (`2026-12-15T09:08:00.123Z`, `…+07:00`).
+#[must_use]
+pub fn unix_seconds(at: &str) -> Option<i64> {
+    let field = |from: usize, to: usize| at.get(from..to)?.parse::<i64>().ok();
+    let (y, mo, d) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let (h, mi, s) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
+    let rest = at.get(19..)?;
+    let rest = rest.strip_prefix('.').map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let offset = match rest.chars().next()? {
+        'Z' | 'z' => 0,
+        sign @ ('+' | '-') => {
+            let (oh, om) = (rest.get(1..3)?.parse::<i64>().ok()?, rest.get(4..6)?.parse::<i64>().ok()?);
+            let off = oh * 3_600 + om * 60;
+            if sign == '-' { -off } else { off }
+        }
+        _ => return None,
+    };
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + s - offset)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The folders on the way to `path`, each as its name and its path: `/a/b` is `/`, `a`, `b`.
+#[must_use]
+pub fn crumbs(path: &str) -> Vec<(String, String)> {
+    let mut out = vec![("/".to_owned(), "/".to_owned())];
+    let mut at = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        at.push('/');
+        at.push_str(part);
+        out.push((part.to_owned(), at.clone()));
+    }
+    out
+}
+
 /// The path of sub-folder `name` of `parent`.
 #[must_use]
 pub fn child_path(parent: &str, name: &str) -> String {
@@ -228,5 +293,21 @@ mod tests {
         assert_eq!(client_node_name("Work-MacBook-Air"), "cove-work-macbook-air");
         assert_eq!(result_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])), "a\nb");
         assert_eq!(mode_of("acceptEdits"), Some(PermissionMode::AcceptEdits));
+    }
+
+    #[test]
+    fn times_and_crumbs() {
+        let t = unix_seconds("2026-12-15T09:08:00Z").unwrap();
+        assert_eq!(t, 1_797_325_680);
+        assert_eq!(unix_seconds("2026-12-15T16:08:00.123456+07:00"), Some(t));
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("garbage"), None);
+        assert_eq!((ago("2026-12-15T09:08:00Z", t + 30), ago("2026-12-15T09:08:00Z", t + 300)), ("now".to_owned(), "5m".to_owned()));
+        assert_eq!((ago("2026-12-15T09:08:00Z", t + 7_200), ago("2026-12-15T09:08:00Z", t + 172_800)), ("2h".to_owned(), "2d".to_owned()));
+        assert_eq!(ago("x", t), "");
+        let c = crumbs("/Users/me/code");
+        assert_eq!(c.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["/", "Users", "me", "code"]);
+        assert_eq!(c.last().map(|(_, p)| p.as_str()), Some("/Users/me/code"));
+        assert_eq!(crumbs("/").len(), 1);
     }
 }

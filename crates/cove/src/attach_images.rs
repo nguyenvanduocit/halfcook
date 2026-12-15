@@ -77,6 +77,34 @@ fn decode(bytes: &[u8], side: u32) -> Result<ImageSource, String> {
         .ok_or_else(|| "Could not show the image.".to_owned())
 }
 
+/// Images the user picks in macOS's file chooser (`osascript`'s `choose file`), read whole; none when they
+/// cancel. Blocks until the chooser closes: call it off the UI thread.
+pub fn pick_files() -> Result<Vec<Vec<u8>>, String> {
+    let script = [
+        "set picked to choose file of type {\"public.image\"} with prompt \"Attach images\" with multiple selections allowed",
+        "set out to \"\"",
+        "repeat with f in picked",
+        "set out to out & POSIX path of f & linefeed",
+        "end repeat",
+        "return out",
+    ];
+    let mut cmd = std::process::Command::new("osascript");
+    for line in script {
+        cmd.arg("-e").arg(line);
+    }
+    let out = cmd.output().map_err(|e| format!("Could not open the file chooser: {e}"))?;
+    if !out.status.success() {
+        // -128: the user cancelled.
+        let err = String::from_utf8_lossy(&out.stderr);
+        return if err.contains("-128") { Ok(Vec::new()) } else { Err(format!("The file chooser failed: {}", err.trim())) };
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|p| std::fs::read(p).map_err(|e| format!("Could not read {p}: {e}")))
+        .collect()
+}
+
 /// The clipboard's image as PNG bytes; `None` when it holds none. Reads the clipboard, never writes it.
 pub fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;

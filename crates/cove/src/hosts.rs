@@ -30,12 +30,23 @@ impl Remembered {
 
     /// Adds a host once; returns whether it was new.
     pub fn add_host(&mut self, name: &str) -> bool {
-        let name = name.trim();
-        if name.is_empty() || name == THIS_MAC || self.hosts.iter().any(|h| h == name) {
-            return false;
-        }
-        self.hosts.push(name.to_owned());
+        let Ok(name) = self.check_name(name) else { return false };
+        self.hosts.push(name);
         true
+    }
+
+    /// `name` trimmed, when it can be added: not empty, not this Mac, not listed yet; else why not.
+    pub fn check_name(&self, name: &str) -> Result<String, &'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            Err("Enter the host's Tailscale name.")
+        } else if name == THIS_MAC {
+            Err("This Mac is always listed.")
+        } else if self.hosts.iter().any(|h| h == name) {
+            Err("This host is already listed.")
+        } else {
+            Ok(name.to_owned())
+        }
     }
 }
 
@@ -61,6 +72,7 @@ mod tests {
         let mut r = Remembered::default();
         assert!(r.add_host(" cove-host-a "));
         assert!(!r.add_host("cove-host-a"));
+        assert!(r.check_name(" This Mac ").is_err() && r.check_name("").is_err());
         r.last_session = Some(("cove-host-a".into(), SessionId("s1".into())));
         r.save(&path).unwrap();
         assert_eq!(Remembered::load(&path), r);
