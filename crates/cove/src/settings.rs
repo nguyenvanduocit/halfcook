@@ -6,10 +6,12 @@ use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, input, select, switch, theme};
 
-use crate::app::{AMBER, App, GREEN, HostView, State, add_host, column, dot, open_url, remove_host, row};
+use crate::app::{
+    AMBER, App, GREEN, HostView, State, add_host, column, dot, open_url, remove_host, row,
+};
 use crate::hosts::THIS_MAC;
-use crate::panes::{FocusHighlight, PaneMotion, PanePrefs};
 use crate::net::SignIn;
+use crate::panes::{FocusHighlight, PaneMotion, PanePrefs};
 use crate::present;
 
 pub(crate) fn settings(app: App) -> Element {
@@ -71,19 +73,45 @@ fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Elemen
     let label = present::host_label(host).to_owned();
     column(20.0)
         .named("host-settings")
-        .child(row(8.0).child(button(ButtonVariant::Ghost, ButtonSize::Sm)
-            .icon_start(icon(Icon::ArrowLeft).size(14.0)).child("All hosts")
-            .on_click(move |_| page.set(None))))
-        .child(column(6.0)
-            .child(text(label).text_size(22.0).font_weight(600))
-            .child(text_bound(move || s.hosts.with(|hs| {
-                let Some(h) = hs.iter().find(|h| h.name == name && h.up) else { return "Disconnected".to_owned() };
-                let os = match h.platform.as_str() { "macos" => "macOS", "windows" => "Windows", _ => "Cove host" };
-                let sessions: usize = h.projects.iter().map(|p| p.sessions.len()).sum();
-                let project_unit = if h.projects.len() == 1 { "project" } else { "projects" };
-                let session_unit = if sessions == 1 { "session" } else { "sessions" };
-                format!("Connected · {os} · {} {project_unit} · {sessions} {session_unit}", h.projects.len())
-            })).text_size(13.0).text_color(theme().muted_foreground)))
+        .child(
+            row(8.0).child(
+                button(ButtonVariant::Ghost, ButtonSize::Sm)
+                    .icon_start(icon(Icon::ArrowLeft).size(14.0))
+                    .child("All hosts")
+                    .on_click(move |_| page.set(None)),
+            ),
+        )
+        .child(
+            column(6.0)
+                .child(text(label).text_size(22.0).font_weight(600))
+                .child(
+                    text_bound(move || {
+                        s.hosts.with(|hs| {
+                            let Some(h) = hs.iter().find(|h| h.name == name && h.up) else {
+                                return "Disconnected".to_owned();
+                            };
+                            let os = match h.platform.as_str() {
+                                "macos" => "macOS",
+                                "windows" => "Windows",
+                                _ => "Cove host",
+                            };
+                            let sessions: usize = h.projects.iter().map(|p| p.sessions.len()).sum();
+                            let project_unit = if h.projects.len() == 1 {
+                                "project"
+                            } else {
+                                "projects"
+                            };
+                            let session_unit = if sessions == 1 { "session" } else { "sessions" };
+                            format!(
+                                "Connected · {os} · {} {project_unit} · {sessions} {session_unit}",
+                                h.projects.len()
+                            )
+                        })
+                    })
+                    .text_size(13.0)
+                    .text_color(theme().muted_foreground),
+                ),
+        )
         .child(crate::account_pool::panel(app.clone(), host.to_owned()))
         .into_element()
 }
@@ -91,7 +119,10 @@ fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Elemen
 /// The pane settings, saved with the hosts.
 fn panes(app: &App) -> Div {
     let a = app.clone();
-    let toggle = |label: &'static str, about: &'static str, get: fn(&PanePrefs) -> bool, set: fn(&mut PanePrefs, bool)| {
+    let toggle = |label: &'static str,
+                  about: &'static str,
+                  get: fn(&PanePrefs) -> bool,
+                  set: fn(&mut PanePrefs, bool)| {
         let (s, a) = (a.s, a.clone());
         pref_row(
             label,
@@ -151,12 +182,24 @@ fn pane_choice(
         label,
         about,
         select(
-            gui::Bind::value(move || Some(value(&s.remembered.with(|r| r.panes)).to_owned())).on_change(move |v: Option<String>| {
-                if let Some(v) = v {
-                    save_pane_prefs(&a, |p| set(p, &v));
-                }
-            }),
-            move |cx| vec![cx.value(label), cx.content(|c| options.iter().map(|(v, l)| c.item(*v, *l).finish()).collect()).finish()],
+            gui::Bind::value(move || Some(value(&s.remembered.with(|r| r.panes)).to_owned()))
+                .on_change(move |v: Option<String>| {
+                    if let Some(v) = v {
+                        save_pane_prefs(&a, |p| set(p, &v));
+                    }
+                }),
+            move |cx| {
+                vec![
+                    cx.value(label),
+                    cx.content(|c| {
+                        options
+                            .iter()
+                            .map(|(v, l)| c.item(*v, *l).finish())
+                            .collect()
+                    })
+                    .finish(),
+                ]
+            },
         )
         .size(SelectSize::Sm)
         .into_element(),
@@ -172,7 +215,11 @@ fn pref_row(label: &str, about: &str, control: Element) -> Div {
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .child(text(label.to_owned()).font_weight(500))
-                .child(text(about.to_owned()).text_size(12.0).text_color(theme().muted_foreground)),
+                .child(
+                    text(about.to_owned())
+                        .text_size(12.0)
+                        .text_color(theme().muted_foreground),
+                ),
         )
         .child(div().flex_shrink(0.0).child(control))
 }
@@ -187,14 +234,28 @@ fn section(title: &str, about: &str, body: Div) -> Div {
         .child(
             column(4.0)
                 .child(text(title.to_owned()).text_size(16.0).font_weight(600))
-                .child(text(about.to_owned()).text_size(13.0).text_color(theme().muted_foreground)),
+                .child(
+                    text(about.to_owned())
+                        .text_size(13.0)
+                        .text_color(theme().muted_foreground),
+                ),
         )
         .child(body)
 }
 
-fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<String>, kept: &[String], page: gui::Signal<Option<String>>) -> Element {
+fn host_rows(
+    app: &App,
+    hosts: &[HostView],
+    found: &std::collections::BTreeSet<String>,
+    kept: &[String],
+    page: gui::Signal<Option<String>>,
+) -> Element {
     let t = theme();
-    let mut list = column(0.0).radius(10.0).border(1.0).border_color(t.border).overflow(Overflow::Hidden);
+    let mut list = column(0.0)
+        .radius(10.0)
+        .border(1.0)
+        .border_color(t.border)
+        .overflow(Overflow::Hidden);
     for (i, h) in hosts.iter().enumerate() {
         let by_hand = kept.contains(&h.name);
         let how = if h.name == THIS_MAC {
@@ -212,23 +273,45 @@ fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<S
                 .padding_x(16.0)
                 .padding_y(12.0)
                 .when(i > 0, |r| r.border_top(1.0).border_color(t.border))
-                .child(dot(if h.up { Color::hex(GREEN) } else { t.muted_foreground.opacity(0.5) }, 8.0))
+                .child(dot(
+                    if h.up {
+                        Color::hex(GREEN)
+                    } else {
+                        t.muted_foreground.opacity(0.5)
+                    },
+                    8.0,
+                ))
                 .child(
                     column(2.0)
                         .flex_grow(1.0)
                         .min_width(0.0)
-                        .child(text(present::host_label(&h.name).to_owned()).font_weight(500).truncate(true))
                         .child(
-                            text(format!("{} · {how}", if h.up { "connected" } else { "not connected" }))
-                                .text_size(12.0)
-                                .text_color(t.muted_foreground)
+                            text(present::host_label(&h.name).to_owned())
+                                .font_weight(500)
                                 .truncate(true),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {how}",
+                                if h.up { "connected" } else { "not connected" }
+                            ))
+                            .text_size(12.0)
+                            .text_color(t.muted_foreground)
+                            .truncate(true),
                         ),
                 )
-                .child(button(ButtonVariant::Outline, ButtonSize::Sm)
-                    .named("manage-host").child("Manage").on_click(move |_| page.set(Some(target.clone()))))
+                .child(
+                    button(ButtonVariant::Outline, ButtonSize::Sm)
+                        .named("manage-host")
+                        .child("Manage")
+                        .on_click(move |_| page.set(Some(target.clone()))),
+                )
                 .when(by_hand && !found.contains(&h.name), |r| {
-                    r.child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Remove").on_click(move |_| remove_host(&a, &name)))
+                    r.child(
+                        button(ButtonVariant::Outline, ButtonSize::Xs)
+                            .child("Remove")
+                            .on_click(move |_| remove_host(&a, &name)),
+                    )
                 }),
         );
     }
@@ -245,7 +328,12 @@ fn add_by_name(app: &App) -> Div {
         .child(text("Add host by name").text_size(13.0).font_weight(500))
         .child(
             row(8.0)
-                .child(div().flex_grow(1.0).min_width(0.0).child(input().model(s.new_host).placeholder("cove-host-<machine>")))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .min_width(0.0)
+                        .child(input().model(s.new_host).placeholder("cove-host-<machine>")),
+                )
                 .child(
                     button(ButtonVariant::Default, ButtonSize::Sm)
                         .child("Add host")
@@ -257,10 +345,18 @@ fn add_by_name(app: &App) -> Div {
         )
         .child(show(
             move || !s.new_host.get().trim().is_empty() && problem().is_some(),
-            move || text_bound(move || problem().unwrap_or_default().to_owned()).text_size(12.0).text_color(theme().destructive),
+            move || {
+                text_bound(move || problem().unwrap_or_default().to_owned())
+                    .text_size(12.0)
+                    .text_color(theme().destructive)
+            },
         ))
         .when(local, |c| {
-            c.child(text("Tailscale is off: COVE_HOST_SOCKET points at a local host.").text_size(12.0).text_color(theme().muted_foreground))
+            c.child(
+                text("Tailscale is off: COVE_HOST_SOCKET points at a local host.")
+                    .text_size(12.0)
+                    .text_color(theme().muted_foreground),
+            )
         })
 }
 
@@ -274,20 +370,41 @@ fn tailscale(s: State) -> Div {
         .border_color(t.border)
         .child(
             row(8.0)
-                .child(text("Node").text_size(13.0).text_color(t.muted_foreground).width(80.0))
-                .child(text_bound(move || node_name(&state.get())).text_size(13.0).font_weight(500)),
+                .child(
+                    text("Node")
+                        .text_size(13.0)
+                        .text_color(t.muted_foreground)
+                        .width(80.0),
+                )
+                .child(
+                    text_bound(move || node_name(&state.get()))
+                        .text_size(13.0)
+                        .font_weight(500),
+                ),
         )
         .child(
             row(8.0)
-                .child(text("Status").text_size(13.0).text_color(t.muted_foreground).width(80.0))
+                .child(
+                    text("Status")
+                        .text_size(13.0)
+                        .text_color(t.muted_foreground)
+                        .width(80.0),
+                )
                 .child(sign_in_line(s)),
         )
-        .child(show(move || matches!(state.get(), SignIn::NeedsLogin { .. }), move || row(0.0).child(sign_in_button(s))))
+        .child(show(
+            move || matches!(state.get(), SignIn::NeedsLogin { .. }),
+            move || row(0.0).child(sign_in_button(s)),
+        ))
 }
 
 fn node_name(st: &SignIn) -> String {
     match st {
-        SignIn::Starting(n) | SignIn::Authorized(n) | SignIn::NeedsLogin { node: n, .. } if !n.is_empty() => n.clone(),
+        SignIn::Starting(n) | SignIn::Authorized(n) | SignIn::NeedsLogin { node: n, .. }
+            if !n.is_empty() =>
+        {
+            n.clone()
+        }
         SignIn::Local => "none (COVE_HOST_SOCKET)".to_owned(),
         _ => "—".to_owned(),
     }
@@ -332,9 +449,11 @@ pub(crate) fn sign_in_line(s: State) -> Div {
 /// Opens Tailscale's sign-in page for this Mac's node.
 pub(crate) fn sign_in_button(s: State) -> shadcn::Button {
     let state = s.sign_in;
-    button(ButtonVariant::Outline, ButtonSize::Sm).child("Sign in to Tailscale").on_click(move |_| {
-        if let SignIn::NeedsLogin { url, .. } = state.get_untracked() {
-            open_url(&url);
-        }
-    })
+    button(ButtonVariant::Outline, ButtonSize::Sm)
+        .child("Sign in to Tailscale")
+        .on_click(move |_| {
+            if let SignIn::NeedsLogin { url, .. } = state.get_untracked() {
+                open_url(&url);
+            }
+        })
 }

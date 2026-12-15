@@ -44,7 +44,12 @@ impl Picked {
 /// The questions of a `QuestionRequested` event (AskUserQuestion's `questions` array).
 #[must_use]
 pub fn questions(v: &Value) -> Vec<Question> {
-    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let s = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     v.as_array()
         .map(|qs| {
             qs.iter()
@@ -54,9 +59,19 @@ pub fn questions(v: &Value) -> Vec<Question> {
                     options: q
                         .get("options")
                         .and_then(Value::as_array)
-                        .map(|os| os.iter().map(|o| Choice { label: s(o, "label"), description: s(o, "description") }).collect())
+                        .map(|os| {
+                            os.iter()
+                                .map(|o| Choice {
+                                    label: s(o, "label"),
+                                    description: s(o, "description"),
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default(),
-                    multi: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+                    multi: q
+                        .get("multiSelect")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
                 .collect()
         })
@@ -70,8 +85,12 @@ pub fn answers(qs: &[Question], picked: &[Picked]) -> BTreeMap<String, String> {
     qs.iter()
         .zip(picked)
         .filter_map(|(q, p)| {
-            let mut chosen: Vec<&str> =
-                q.options.iter().map(|o| o.label.as_str()).filter(|l| p.labels.iter().any(|c| c == l)).collect();
+            let mut chosen: Vec<&str> = q
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .filter(|l| p.labels.iter().any(|c| c == l))
+                .collect();
             let other = p.other.trim();
             if !other.is_empty() {
                 chosen.push(other);
@@ -96,7 +115,11 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
     let text = input
         .get(key)
         .and_then(Value::as_str)
-        .or_else(|| input.as_object().and_then(|o| o.values().find_map(Value::as_str)))
+        .or_else(|| {
+            input
+                .as_object()
+                .and_then(|o| o.values().find_map(Value::as_str))
+        })
         .unwrap_or_default();
     cut(text.lines().next().unwrap_or_default(), 100)
 }
@@ -108,7 +131,11 @@ pub fn result_text(content: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .map(|b| b.get("text").and_then(Value::as_str).map_or_else(|| b.to_string(), str::to_owned))
+            .map(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| b.to_string(), str::to_owned)
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         Value::Null => String::new(),
@@ -136,19 +163,29 @@ pub const MODES: [(PermissionMode, &str, &str); 4] = [
     (PermissionMode::Default, "default", "Ask before edits"),
     (PermissionMode::AcceptEdits, "acceptEdits", "Accept edits"),
     (PermissionMode::Plan, "plan", "Plan"),
-    (PermissionMode::BypassPermissions, "bypassPermissions", "Bypass permissions"),
+    (
+        PermissionMode::BypassPermissions,
+        "bypassPermissions",
+        "Bypass permissions",
+    ),
 ];
 
 /// The select value naming `mode`.
 #[must_use]
 pub fn mode_value(mode: PermissionMode) -> &'static str {
-    MODES.iter().find(|(m, _, _)| *m == mode).map_or("default", |(_, v, _)| v)
+    MODES
+        .iter()
+        .find(|(m, _, _)| *m == mode)
+        .map_or("default", |(_, v, _)| v)
 }
 
 /// The mode a select value names.
 #[must_use]
 pub fn mode_of(value: &str) -> Option<PermissionMode> {
-    MODES.iter().find(|(_, v, _)| *v == value).map(|(m, _, _)| *m)
+    MODES
+        .iter()
+        .find(|(_, v, _)| *v == value)
+        .map(|(m, _, _)| *m)
 }
 
 /// The client's Tailscale node name for a machine name: `cove-<machine>`, lowercased, other characters as `-`.
@@ -157,7 +194,13 @@ pub fn client_node_name(machine: &str) -> String {
     let m: String = machine
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("cove-{}", m.trim_matches('-'))
 }
@@ -174,13 +217,19 @@ pub fn cut(s: &str, max: usize) -> String {
 /// A folder's last component: the default project name for it.
 #[must_use]
 pub fn folder_name(path: &str) -> String {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned()
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A host as shown: its Tailscale name without `cove-host-` (`mac-mini`); the full name stays its key.
 #[must_use]
 pub fn host_label(name: &str) -> &str {
-    name.strip_prefix(crate::discover::PREFIX).filter(|n| !n.is_empty()).unwrap_or(name)
+    name.strip_prefix(crate::discover::PREFIX)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(name)
 }
 
 /// A session status in words, for the sidebar and the header.
@@ -198,7 +247,9 @@ pub fn status_word(s: SessionStatus) -> &'static str {
 /// does not parse.
 #[must_use]
 pub fn ago(at: &str, now: i64) -> String {
-    unix_seconds(at).map(|then| ago_secs(now.saturating_sub(then))).unwrap_or_default()
+    unix_seconds(at)
+        .map(|then| ago_secs(now.saturating_sub(then)))
+        .unwrap_or_default()
 }
 
 /// `s` seconds, short: `now`, `5m`, `3h`, `2d`, `4w`, `7mo`, `2y`.
@@ -222,11 +273,16 @@ pub fn unix_seconds(at: &str) -> Option<i64> {
     let (y, mo, d) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
     let (h, mi, s) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
     let rest = at.get(19..)?;
-    let rest = rest.strip_prefix('.').map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let rest = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
     let offset = match rest.chars().next()? {
         'Z' | 'z' => 0,
         sign @ ('+' | '-') => {
-            let (oh, om) = (rest.get(1..3)?.parse::<i64>().ok()?, rest.get(4..6)?.parse::<i64>().ok()?);
+            let (oh, om) = (
+                rest.get(1..3)?.parse::<i64>().ok()?,
+                rest.get(4..6)?.parse::<i64>().ok()?,
+            );
             let off = oh * 3_600 + om * 60;
             if sign == '-' { -off } else { off }
         }
@@ -262,7 +318,11 @@ pub fn crumbs(path: &str) -> Vec<(String, String)> {
 /// The path of sub-folder `name` of `parent`.
 #[must_use]
 pub fn child_path(parent: &str, name: &str) -> String {
-    if parent.ends_with('/') { format!("{parent}{name}") } else { format!("{parent}/{name}") }
+    if parent.ends_with('/') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
 }
 
 #[cfg(test)]
@@ -297,13 +357,32 @@ mod tests {
 
     #[test]
     fn summaries_and_names() {
-        assert_eq!((folder_name("/Users/me/code/cove/"), child_path("/", "tmp"), child_path("/tmp", "a")), ("cove".to_owned(), "/tmp".to_owned(), "/tmp/a".to_owned()));
-        assert_eq!(tool_summary("Bash", &json!({"command": "ls -la\nrm x"})), "ls -la");
-        assert_eq!(tool_summary("Edit", &json!({"file_path": "/a/b.rs", "old_string": "x"})), "/a/b.rs");
+        assert_eq!(
+            (
+                folder_name("/Users/me/code/cove/"),
+                child_path("/", "tmp"),
+                child_path("/tmp", "a")
+            ),
+            ("cove".to_owned(), "/tmp".to_owned(), "/tmp/a".to_owned())
+        );
+        assert_eq!(
+            tool_summary("Bash", &json!({"command": "ls -la\nrm x"})),
+            "ls -la"
+        );
+        assert_eq!(
+            tool_summary("Edit", &json!({"file_path": "/a/b.rs", "old_string": "x"})),
+            "/a/b.rs"
+        );
         assert_eq!(tool_summary("mcp__x__y", &json!({"q": "hello"})), "hello");
         assert_eq!(cut("abcdef", 3), "abc…");
-        assert_eq!(client_node_name("Work-MacBook-Air"), "cove-work-macbook-air");
-        assert_eq!(result_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])), "a\nb");
+        assert_eq!(
+            client_node_name("Work-MacBook-Air"),
+            "cove-work-macbook-air"
+        );
+        assert_eq!(
+            result_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
+            "a\nb"
+        );
         assert_eq!(mode_of("acceptEdits"), Some(PermissionMode::AcceptEdits));
     }
 
@@ -314,13 +393,35 @@ mod tests {
         assert_eq!(unix_seconds("2026-12-15T16:08:00.123456+07:00"), Some(t));
         assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix_seconds("garbage"), None);
-        assert_eq!((ago("2026-12-15T09:08:00Z", t + 30), ago("2026-12-15T09:08:00Z", t + 300)), ("now".to_owned(), "5m".to_owned()));
-        assert_eq!((ago("2026-12-15T09:08:00Z", t + 7_200), ago("2026-12-15T09:08:00Z", t + 172_800)), ("2h".to_owned(), "2d".to_owned()));
+        assert_eq!(
+            (
+                ago("2026-12-15T09:08:00Z", t + 30),
+                ago("2026-12-15T09:08:00Z", t + 300)
+            ),
+            ("now".to_owned(), "5m".to_owned())
+        );
+        assert_eq!(
+            (
+                ago("2026-12-15T09:08:00Z", t + 7_200),
+                ago("2026-12-15T09:08:00Z", t + 172_800)
+            ),
+            ("2h".to_owned(), "2d".to_owned())
+        );
         assert_eq!(ago("x", t), "");
         let c = crumbs("/Users/me/code");
-        assert_eq!(c.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["/", "Users", "me", "code"]);
+        assert_eq!(
+            c.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["/", "Users", "me", "code"]
+        );
         assert_eq!(c.last().map(|(_, p)| p.as_str()), Some("/Users/me/code"));
         assert_eq!(crumbs("/").len(), 1);
-        assert_eq!((host_label("cove-host-mac-mini"), host_label("This Mac"), host_label("cove-host-")), ("mac-mini", "This Mac", "cove-host-"));
+        assert_eq!(
+            (
+                host_label("cove-host-mac-mini"),
+                host_label("This Mac"),
+                host_label("cove-host-")
+            ),
+            ("mac-mini", "This Mac", "cove-host-")
+        );
     }
 }

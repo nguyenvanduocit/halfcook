@@ -12,21 +12,57 @@ pub struct ToolResult {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingCard {
-    Permission { tool_name: String, input: Value, decision_reason: Option<String>, can_always: bool },
-    Question { questions: Value },
-    Plan { plan: String },
-    Elicitation { server: String, message: String, url: Option<String> },
+    Permission {
+        tool_use_id: Option<String>,
+        tool_name: String,
+        input: Value,
+        decision_reason: Option<String>,
+        can_always: bool,
+    },
+    Question {
+        questions: Value,
+    },
+    Plan {
+        plan: String,
+    },
+    Elicitation {
+        server: String,
+        message: String,
+        url: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    User { text: String, images: Vec<ImageId> },
-    Assistant { markdown: String },
-    Thinking { text: String },
-    Tool { id: String, name: String, input: Value, body: ToolBody, result: Option<ToolResult>, children: Vec<Item> },
-    Pending { request_id: RequestId, card: PendingCard },
-    Cost { usd: f64 },
-    Error { kind: ErrorKind, message: String },
+    User {
+        text: String,
+        images: Vec<ImageId>,
+    },
+    Assistant {
+        markdown: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+        body: ToolBody,
+        result: Option<ToolResult>,
+        children: Vec<Item>,
+    },
+    Pending {
+        request_id: RequestId,
+        card: PendingCard,
+    },
+    Cost {
+        usd: f64,
+    },
+    Error {
+        kind: ErrorKind,
+        message: String,
+    },
     /// The event before this one was cut to fit the size limit.
     Truncated,
 }
@@ -58,7 +94,8 @@ impl Transcript {
         self.first_seq.get_or_insert(ev.seq);
         match ev.kind {
             EventKind::BackgroundTasks { tasks } => {
-                self.header.running_tasks = tasks.into_iter().filter(TaskInfo::is_running).collect();
+                self.header.running_tasks =
+                    tasks.into_iter().filter(TaskInfo::is_running).collect();
             }
             EventKind::RateLimited { resets_at } => self.header.rate_limit_until = resets_at,
             EventKind::StatusChanged { status, account } => {
@@ -72,7 +109,9 @@ impl Transcript {
                 self.header.status = Some(status);
             }
             EventKind::RequestResolved { request_id, .. } => {
-                self.items.retain(|i| !matches!(i, Item::Pending { request_id: r, .. } if *r == request_id));
+                self.items.retain(
+                    |i| !matches!(i, Item::Pending { request_id: r, .. } if *r == request_id),
+                );
             }
             kind => {
                 match &kind {
@@ -81,7 +120,9 @@ impl Transcript {
                         self.header.last_error = None;
                         self.header.rate_limit_until = None;
                     }
-                    EventKind::Error { kind, message } => self.header.last_error = Some((*kind, message.clone())),
+                    EventKind::Error { kind, message } => {
+                        self.header.last_error = Some((*kind, message.clone()))
+                    }
                     _ => {}
                 }
                 apply_to(&mut self.items, kind);
@@ -161,19 +202,44 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
             _ if text.trim().is_empty() => {}
             _ => items.push(Item::Thinking { text }),
         },
-        EventKind::ToolUse { id, name, input, .. } => {
-            let body = crate::diff::from_tool(&name, &input, None).unwrap_or_else(|| ToolBody::Raw(input.clone()));
-            items.push(Item::Tool { id, name, input, body, result: None, children: vec![] });
+        EventKind::ToolUse {
+            id, name, input, ..
+        } => {
+            let body = crate::diff::from_tool(&name, &input, None)
+                .unwrap_or_else(|| ToolBody::Raw(input.clone()));
+            items.push(Item::Tool {
+                id,
+                name,
+                input,
+                body,
+                result: None,
+                children: vec![],
+            });
         }
-        EventKind::ToolResult { tool_use_id, content, is_error, structured } => {
-            if let Some(Item::Tool { name, input, body, result, .. }) = find_tool(items, &tool_use_id) {
+        EventKind::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            structured,
+        } => {
+            if let Some(Item::Tool {
+                name,
+                input,
+                body,
+                result,
+                ..
+            }) = find_tool(items, &tool_use_id)
+            {
                 if let Some(b) = crate::diff::from_tool(name, input, structured.as_ref()) {
                     *body = b;
                 }
                 *result = Some(ToolResult { content, is_error });
             }
         }
-        EventKind::Subagent { parent_tool_use_id, event } => {
+        EventKind::Subagent {
+            parent_tool_use_id,
+            event,
+        } => {
             if let Some(Item::Tool { children, .. }) = find_tool(items, &parent_tool_use_id) {
                 apply_to(children, *event);
             }
@@ -184,21 +250,59 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
             }
         }
         EventKind::Error { kind, message } => items.push(Item::Error { kind, message }),
-        EventKind::PermissionRequested { request_id, tool_name, input, decision_reason, suggestions, .. } => {
-            let can_always = suggestions.as_ref().and_then(Value::as_array).is_some_and(|s| !s.is_empty());
+        EventKind::PermissionRequested {
+            request_id,
+            tool_use_id,
+            tool_name,
+            input,
+            decision_reason,
+            suggestions,
+        } => {
+            let can_always = suggestions
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|s| !s.is_empty());
             items.push(Item::Pending {
                 request_id,
-                card: PendingCard::Permission { tool_name, input, decision_reason, can_always },
+                card: PendingCard::Permission {
+                    tool_use_id,
+                    tool_name,
+                    input,
+                    decision_reason,
+                    can_always,
+                },
             });
         }
-        EventKind::QuestionRequested { request_id, questions } => {
-            items.push(Item::Pending { request_id, card: PendingCard::Question { questions } });
+        EventKind::QuestionRequested {
+            request_id,
+            questions,
+        } => {
+            items.push(Item::Pending {
+                request_id,
+                card: PendingCard::Question { questions },
+            });
         }
         EventKind::PlanRequested { request_id, plan } => {
-            items.push(Item::Pending { request_id, card: PendingCard::Plan { plan } });
+            items.push(Item::Pending {
+                request_id,
+                card: PendingCard::Plan { plan },
+            });
         }
-        EventKind::ElicitationRequested { request_id, server, message, url, .. } => {
-            items.push(Item::Pending { request_id, card: PendingCard::Elicitation { server, message, url } });
+        EventKind::ElicitationRequested {
+            request_id,
+            server,
+            message,
+            url,
+            ..
+        } => {
+            items.push(Item::Pending {
+                request_id,
+                card: PendingCard::Elicitation {
+                    server,
+                    message,
+                    url,
+                },
+            });
         }
         EventKind::RequestResolved { .. }
         | EventKind::BackgroundTasks { .. }
@@ -222,7 +326,9 @@ fn find_tool<'a>(items: &'a mut [Item], id: &str) -> Option<&'a mut Item> {
 
 fn holds_tool(item: &Item, id: &str) -> bool {
     match item {
-        Item::Tool { id: tid, children, .. } => tid == id || children.iter().any(|c| holds_tool(c, id)),
+        Item::Tool {
+            id: tid, children, ..
+        } => tid == id || children.iter().any(|c| holds_tool(c, id)),
         _ => false,
     }
 }
@@ -235,7 +341,13 @@ mod tests {
     use super::*;
 
     fn ev(seq: u64, kind: EventKind) -> SessionEvent {
-        SessionEvent { session: SessionId("s".into()), seq, at: String::new(), truncated: false, kind }
+        SessionEvent {
+            session: SessionId("s".into()),
+            seq,
+            at: String::new(),
+            truncated: false,
+            kind,
+        }
     }
 
     fn text(t: &str) -> EventKind {
@@ -243,7 +355,12 @@ mod tests {
     }
 
     fn tool(id: &str) -> EventKind {
-        EventKind::ToolUse { id: id.into(), name: "Task".into(), input: json!({}), server: false }
+        EventKind::ToolUse {
+            id: id.into(),
+            name: "Task".into(),
+            input: json!({}),
+            server: false,
+        }
     }
 
     #[test]
@@ -254,58 +371,149 @@ mod tests {
         t.apply(ev(2, tool("a")));
         t.apply(ev(3, thinking("")));
         t.apply(ev(4, thinking("Checks passed.\n\n")));
-        assert!(matches!(t.items(), [Item::Tool { .. }, Item::Thinking { text }] if text == "Checks passed.\n\n"));
+        assert!(
+            matches!(t.items(), [Item::Tool { .. }, Item::Thinking { text }] if text == "Checks passed.\n\n")
+        );
     }
 
     #[test]
     fn deltas_merge_into_one_message() {
         let mut t = Transcript::default();
-        t.apply(ev(1, EventKind::UserPrompt { text: "hi".into(), images: vec![] }));
+        t.apply(ev(
+            1,
+            EventKind::UserPrompt {
+                text: "hi".into(),
+                images: vec![],
+            },
+        ));
         t.apply(ev(2, text("Hel")));
         t.apply(ev(3, text("lo")));
-        assert_eq!(t.items(), [
-            Item::User { text: "hi".into(), images: vec![] },
-            Item::Assistant { markdown: "Hello".into() },
-        ]);
+        assert_eq!(
+            t.items(),
+            [
+                Item::User {
+                    text: "hi".into(),
+                    images: vec![]
+                },
+                Item::Assistant {
+                    markdown: "Hello".into()
+                },
+            ]
+        );
     }
 
     #[test]
     fn subagent_nests_under_tool() {
         let mut t = Transcript::default();
         t.apply(ev(1, tool("t1")));
-        t.apply(ev(2, EventKind::Subagent { parent_tool_use_id: "t1".into(), event: Box::new(text("inside")) }));
-        t.apply(ev(3, EventKind::Subagent { parent_tool_use_id: "t1".into(), event: Box::new(tool("t2")) }));
-        t.apply(ev(4, EventKind::ToolResult { tool_use_id: "t2".into(), content: json!("ok"), is_error: false, structured: None }));
+        t.apply(ev(
+            2,
+            EventKind::Subagent {
+                parent_tool_use_id: "t1".into(),
+                event: Box::new(text("inside")),
+            },
+        ));
+        t.apply(ev(
+            3,
+            EventKind::Subagent {
+                parent_tool_use_id: "t1".into(),
+                event: Box::new(tool("t2")),
+            },
+        ));
+        t.apply(ev(
+            4,
+            EventKind::ToolResult {
+                tool_use_id: "t2".into(),
+                content: json!("ok"),
+                is_error: false,
+                structured: None,
+            },
+        ));
         t.apply(ev(5, text("after")));
         assert_eq!(t.items().len(), 2);
-        let Item::Tool { children, .. } = &t.items()[0] else { panic!("{:?}", t.items()) };
-        assert_eq!(children[0], Item::Assistant { markdown: "inside".into() });
-        let Item::Tool { id, result, .. } = &children[1] else { panic!("{children:?}") };
-        assert_eq!((id.as_str(), result.as_ref().map(|r| r.is_error)), ("t2", Some(false)));
-        assert_eq!(t.items()[1], Item::Assistant { markdown: "after".into() });
-        assert!(matches!(t.tool("t2"), Some(Item::Tool { id, .. }) if id == "t2"), "a subagent's call is found");
+        let Item::Tool { children, .. } = &t.items()[0] else {
+            panic!("{:?}", t.items())
+        };
+        assert_eq!(
+            children[0],
+            Item::Assistant {
+                markdown: "inside".into()
+            }
+        );
+        let Item::Tool { id, result, .. } = &children[1] else {
+            panic!("{children:?}")
+        };
+        assert_eq!(
+            (id.as_str(), result.as_ref().map(|r| r.is_error)),
+            ("t2", Some(false))
+        );
+        assert_eq!(
+            t.items()[1],
+            Item::Assistant {
+                markdown: "after".into()
+            }
+        );
+        assert!(
+            matches!(t.tool("t2"), Some(Item::Tool { id, .. }) if id == "t2"),
+            "a subagent's call is found"
+        );
         assert!(t.tool("missing").is_none());
     }
 
     #[test]
     fn stopped_session_has_no_running_tasks() {
         let mut t = Transcript::default();
-        let task = TaskInfo { id: "t1".into(), description: "server".into(), status: "running".into(), kind: TaskKind::Shell, tool_use_id: None };
+        let task = TaskInfo {
+            id: "t1".into(),
+            description: "server".into(),
+            status: "running".into(),
+            kind: TaskKind::Shell,
+            tool_use_id: None,
+        };
         t.apply(ev(1, EventKind::BackgroundTasks { tasks: vec![task] }));
         assert_eq!(t.header().running_tasks.len(), 1);
-        t.apply(ev(2, EventKind::StatusChanged { status: SessionStatus::Stopped, account: None }));
-        assert!(t.header().running_tasks.is_empty(), "claude is gone, and its tasks with it");
+        t.apply(ev(
+            2,
+            EventKind::StatusChanged {
+                status: SessionStatus::Stopped,
+                account: None,
+            },
+        ));
+        assert!(
+            t.header().running_tasks.is_empty(),
+            "claude is gone, and its tasks with it"
+        );
     }
 
     #[test]
     fn resolved_card_disappears() {
         let mut t = Transcript::default();
         let rid = RequestId("r1".into());
-        t.apply(ev(1, EventKind::PermissionRequested {
-            request_id: rid.clone(), tool_use_id: None, tool_name: "Bash".into(), input: json!({"command": "ls"}), decision_reason: None, suggestions: None,
-        }));
-        assert!(matches!(t.items()[0], Item::Pending { card: PendingCard::Permission { .. }, .. }));
-        t.apply(ev(2, EventKind::RequestResolved { request_id: rid, by: "mac".into() }));
+        t.apply(ev(
+            1,
+            EventKind::PermissionRequested {
+                request_id: rid.clone(),
+                tool_use_id: None,
+                tool_name: "Bash".into(),
+                input: json!({"command": "ls"}),
+                decision_reason: None,
+                suggestions: None,
+            },
+        ));
+        assert!(matches!(
+            t.items()[0],
+            Item::Pending {
+                card: PendingCard::Permission { .. },
+                ..
+            }
+        ));
+        t.apply(ev(
+            2,
+            EventKind::RequestResolved {
+                request_id: rid,
+                by: "mac".into(),
+            },
+        ));
         assert!(t.items().is_empty());
     }
 
@@ -316,24 +524,62 @@ mod tests {
         t.apply(ev(2, text("b")));
         t.apply(ev(2, text("b")));
         t.apply(ev(1, text("a")));
-        assert_eq!(t.items(), [Item::Assistant { markdown: "ab".into() }]);
+        assert_eq!(
+            t.items(),
+            [Item::Assistant {
+                markdown: "ab".into()
+            }]
+        );
         assert_eq!(t.last_seq(), 2);
     }
 
     #[test]
     fn prepend_keeps_order() {
         let mut t = Transcript::default();
-        t.apply(ev(3, EventKind::UserPrompt { text: "two".into(), images: vec![] }));
+        t.apply(ev(
+            3,
+            EventKind::UserPrompt {
+                text: "two".into(),
+                images: vec![],
+            },
+        ));
         t.apply(ev(4, text("B")));
-        t.prepend(vec![ev(1, EventKind::UserPrompt { text: "one".into(), images: vec![] }), ev(2, text("A"))]);
-        assert_eq!(t.items(), [
-            Item::User { text: "one".into(), images: vec![] },
-            Item::Assistant { markdown: "A".into() },
-            Item::User { text: "two".into(), images: vec![] },
-            Item::Assistant { markdown: "B".into() },
+        t.prepend(vec![
+            ev(
+                1,
+                EventKind::UserPrompt {
+                    text: "one".into(),
+                    images: vec![],
+                },
+            ),
+            ev(2, text("A")),
         ]);
+        assert_eq!(
+            t.items(),
+            [
+                Item::User {
+                    text: "one".into(),
+                    images: vec![]
+                },
+                Item::Assistant {
+                    markdown: "A".into()
+                },
+                Item::User {
+                    text: "two".into(),
+                    images: vec![]
+                },
+                Item::Assistant {
+                    markdown: "B".into()
+                },
+            ]
+        );
         assert_eq!((t.first_seq(), t.last_seq()), (Some(1), 4));
-        t.apply(ev(5, EventKind::Done { cost_usd: Some(0.5) }));
+        t.apply(ev(
+            5,
+            EventKind::Done {
+                cost_usd: Some(0.5),
+            },
+        ));
         assert_eq!(t.items().last(), Some(&Item::Cost { usd: 0.5 }));
     }
 }

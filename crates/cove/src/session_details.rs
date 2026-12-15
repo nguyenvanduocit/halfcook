@@ -24,7 +24,12 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
         .background(t.sidebar)
         .border_left(1.0)
         .border_color(t.sidebar_border)
-        .child(row(0.0).min_height(36.0).padding_x(16.0).child(text("Details").font_weight(600).text_size(13.0)))
+        .child(
+            row(0.0)
+                .min_height(36.0)
+                .padding_x(16.0)
+                .child(text("Details").font_weight(600).text_size(13.0)),
+        )
         .child(
             column(16.0)
                 .flex_grow(1.0)
@@ -33,14 +38,37 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
                 .padding_x(16.0)
                 .padding_top(8.0)
                 .padding_bottom(16.0)
-                .child(field("Status", dynamic_view(move || status_of(s, p), |st: &Option<SessionStatus>| status_line(*st))))
-                .child(field("Host", text_bound(move || p.open.with(|o| o.as_ref().map(|(h, _)| present::host_label(h).to_owned())).unwrap_or_default())))
-                .child(field("Folder", text_bound(move || open_session_info(s, p).map(|(_, p)| p.path).unwrap_or_default())))
+                .child(field(
+                    "Status",
+                    dynamic_view(
+                        move || status_of(s, p),
+                        |st: &Option<SessionStatus>| status_line(*st),
+                    ),
+                ))
+                .child(field(
+                    "Host",
+                    text_bound(move || {
+                        p.open
+                            .with(|o| o.as_ref().map(|(h, _)| present::host_label(h).to_owned()))
+                            .unwrap_or_default()
+                    }),
+                ))
+                .child(field(
+                    "Folder",
+                    text_bound(move || {
+                        open_session_info(s, p)
+                            .map(|(_, p)| p.path)
+                            .unwrap_or_default()
+                    }),
+                ))
                 .child(field_bound(
                     move || account_title(s, p),
-                    dynamic_view(move || account_choices(s, p), move |choices: &Vec<Choice>| {
-                        account_picker(app.clone(), p, choices.clone())
-                    }),
+                    dynamic_view(
+                        move || account_choices(s, p),
+                        move |choices: &Vec<Choice>| {
+                            account_picker(app.clone(), p, choices.clone())
+                        },
+                    ),
                 ))
                 .child(show(
                     move || p.transcript.with(|t| !t.header().running_tasks.is_empty()),
@@ -50,9 +78,14 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
                                 let n = p.transcript.with(|t| t.header().running_tasks.len());
                                 format!("Background task{}", if n == 1 { "" } else { "s" })
                             },
-                            dynamic_view(move || p.transcript.with(|t| t.header().running_tasks.clone()), move |tasks: &Vec<TaskInfo>| {
-                                column(4.0).children(tasks.iter().map(|task| task_row(p, task))).into_element()
-                            }),
+                            dynamic_view(
+                                move || p.transcript.with(|t| t.header().running_tasks.clone()),
+                                move |tasks: &Vec<TaskInfo>| {
+                                    column(4.0)
+                                        .children(tasks.iter().map(|task| task_row(p, task)))
+                                        .into_element()
+                                },
+                            ),
                         )
                     },
                 ))
@@ -61,8 +94,12 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
                     move || {
                         field(
                             "Rate limited until",
-                            text_bound(move || p.transcript.with(|t| t.header().rate_limit_until.clone().unwrap_or_default()))
-                                .text_color(Color::hex(AMBER)),
+                            text_bound(move || {
+                                p.transcript.with(|t| {
+                                    t.header().rate_limit_until.clone().unwrap_or_default()
+                                })
+                            })
+                            .text_color(Color::hex(AMBER)),
                         )
                     },
                 ))
@@ -72,9 +109,13 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
                         field(
                             "Last error",
                             text_bound(move || {
-                                let h = p.open.with(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default();
+                                let h = p
+                                    .open
+                                    .with(|o| o.as_ref().map(|(h, _)| h.clone()))
+                                    .unwrap_or_default();
                                 p.transcript.with(|t| match &t.header().last_error {
-                                    Some((kind, msg)) => present::error_action(*kind, &h).unwrap_or_else(|| present::cut(msg, 160)),
+                                    Some((kind, msg)) => present::error_action(*kind, &h)
+                                        .unwrap_or_else(|| present::cut(msg, 160)),
                                     None => String::new(),
                                 })
                             })
@@ -89,7 +130,9 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
 /// A background task; an agent's opens it in this pane, a shell's has nothing to open.
 fn task_row(s: Pane, task: &TaskInfo) -> Element {
     let Some(tool_id) = task.tool_use_id.clone().filter(|_| task.kind.holds_turn()) else {
-        return text(task.description.clone()).text_color(theme().muted_foreground).into_element();
+        return text(task.description.clone())
+            .text_color(theme().muted_foreground)
+            .into_element();
     };
     let i = Interaction::new();
     text(task.description.clone())
@@ -103,17 +146,25 @@ fn task_row(s: Pane, task: &TaskInfo) -> Element {
 
 /// A small muted label over its value.
 fn field(label: &str, value: impl IntoElement) -> Div {
-    field_bound({
-        let label = label.to_owned();
-        move || label.clone()
-    }, value)
+    field_bound(
+        {
+            let label = label.to_owned();
+            move || label.clone()
+        },
+        value,
+    )
 }
 
 /// `field` with a label that follows state.
 fn field_bound(label: impl Fn() -> String + 'static, value: impl IntoElement) -> Div {
     let t = theme();
     column(4.0)
-        .child(text_bound(label).text_size(11.0).font_weight(500).text_color(t.muted_foreground))
+        .child(
+            text_bound(label)
+                .text_size(11.0)
+                .font_weight(500)
+                .text_color(t.muted_foreground),
+        )
         .child(div().text_size(12.0).child(value))
 }
 
@@ -122,15 +173,27 @@ fn status_line(st: Option<SessionStatus>) -> Element {
     match st {
         Some(st) => {
             let c = status_color(st);
-            row(6.0).child(dot(c, 6.0)).child(text(present::status_word(st)).font_weight(500).text_color(c)).into_element()
+            row(6.0)
+                .child(dot(c, 6.0))
+                .child(
+                    text(present::status_word(st))
+                        .font_weight(500)
+                        .text_color(c),
+                )
+                .into_element()
         }
-        None => text("Unknown").text_color(theme().muted_foreground).into_element(),
+        None => text("Unknown")
+            .text_color(theme().muted_foreground)
+            .into_element(),
     }
 }
 
 /// "Account" while the session's CLI runs, else "Last account": the seat belongs to that process.
 fn account_title(s: State, p: Pane) -> String {
-    let active = matches!(status_of(s, p), Some(SessionStatus::Running | SessionStatus::WaitingForUser));
+    let active = matches!(
+        status_of(s, p),
+        Some(SessionStatus::Running | SessionStatus::WaitingForUser)
+    );
     if active { "Account" } else { "Last account" }.to_owned()
 }
 
@@ -162,18 +225,20 @@ fn account_choices(s: State, p: Pane) -> Vec<Choice> {
 fn account_picker(app: App, p: Pane, choices: Vec<Choice>) -> Element {
     let s = app.s;
     if choices.is_empty() {
-        return text_bound(move || account_label(s, p).unwrap_or_else(|| "Not recorded".to_owned())).into_element();
+        return text_bound(move || {
+            account_label(s, p).unwrap_or_else(|| "Not recorded".to_owned())
+        })
+        .into_element();
     }
     select(
-        gui::Bind::value(move || Some(recorded_seat(p).unwrap_or_else(|| AUTOMATIC.to_owned()))).on_change(
-            move |v: Option<String>| {
+        gui::Bind::value(move || Some(recorded_seat(p).unwrap_or_else(|| AUTOMATIC.to_owned())))
+            .on_change(move |v: Option<String>| {
                 let seat = v.filter(|v| v != AUTOMATIC);
                 if seat.is_some() && seat == recorded_seat(p) {
                     return;
                 }
                 send_open(&app, p, |session| Request::SetAccount { session, seat });
-            },
-        ),
+            }),
         move |cx| {
             let choices = choices.clone();
             vec![
@@ -203,7 +268,12 @@ fn seat_status(status: &str) -> Element {
         .flex_grow(1.0)
         .display(Display::Flex)
         .justify_content(Justify::End)
-        .child(text(status.to_owned()).text_size(11.0).text_color(theme().muted_foreground).nowrap(true))
+        .child(
+            text(status.to_owned())
+                .text_size(11.0)
+                .text_color(theme().muted_foreground)
+                .nowrap(true),
+        )
         .into_element()
 }
 
@@ -218,7 +288,10 @@ fn account_label(s: State, p: Pane) -> Option<String> {
                 hosts
                     .iter()
                     .find(|h| Some(&h.name) == host.as_ref())
-                    .map_or_else(|| id.clone(), |h| crate::account_pool::display_name(&h.accounts, &id))
+                    .map_or_else(
+                        || id.clone(),
+                        |h| crate::account_pool::display_name(&h.accounts, &id),
+                    )
             }))
         }
     }

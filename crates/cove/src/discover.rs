@@ -8,8 +8,12 @@ use serde_json::Value;
 pub const PREFIX: &str = "cove-host-";
 
 /// Where the Tailscale CLI may be: on `PATH`, Homebrew's, then the one inside Tailscale.app.
-const CLIS: [&str; 4] =
-    ["tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+const CLIS: [&str; 4] = [
+    "tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+];
 
 /// The cove hosts among the peers of a `tailscale status --json` output, online or not, sorted, each once.
 pub fn cove_hosts(status: &str) -> Result<Vec<String>, String> {
@@ -33,8 +37,13 @@ pub fn status_json() -> Result<String, String> {
     let mut why = Vec::new();
     for cli in CLIS {
         match Command::new(cli).args(["status", "--json"]).output() {
-            Ok(out) if out.status.success() => return String::from_utf8(out.stdout).map_err(|e| e.to_string()),
-            Ok(out) => why.push(format!("{cli}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(out) if out.status.success() => {
+                return String::from_utf8(out.stdout).map_err(|e| e.to_string());
+            }
+            Ok(out) => why.push(format!(
+                "{cli}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
             Err(e) => why.push(format!("{cli}: {e}")),
         }
     }
@@ -57,8 +66,14 @@ mod tests {
                 "nodekey:e": {"Online": true}
             }
         }"#;
-        assert_eq!(cove_hosts(status).unwrap(), ["cove-host-mac-mini", "cove-host-old-laptop"]);
-        assert_eq!(cove_hosts(r#"{"Peer": null}"#).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            cove_hosts(status).unwrap(),
+            ["cove-host-mac-mini", "cove-host-old-laptop"]
+        );
+        assert_eq!(
+            cove_hosts(r#"{"Peer": null}"#).unwrap(),
+            Vec::<String>::new()
+        );
         assert!(cove_hosts("not json").is_err());
     }
 }

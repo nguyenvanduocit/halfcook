@@ -22,7 +22,10 @@ impl Remembered {
     /// Loads the file; a missing or unreadable file is an empty list.
     #[must_use]
     pub fn load(path: &Path) -> Remembered {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -30,13 +33,18 @@ impl Remembered {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
+        )?;
         std::fs::rename(tmp, path)
     }
 
     /// Adds a host once; returns whether it was new.
     pub fn add_host(&mut self, name: &str) -> bool {
-        let Ok(name) = self.check_name(name) else { return false };
+        let Ok(name) = self.check_name(name) else {
+            return false;
+        };
         self.hosts.push(name);
         true
     }
@@ -62,7 +70,9 @@ pub const THIS_MAC: &str = "This Mac";
 /// The client's state directory.
 #[must_use]
 pub fn state_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join("Library/Application Support/cove/client")
 }
 
@@ -79,7 +89,11 @@ impl Channel {
     /// `dev` is the Dev app; anything else, or nothing, is the release app.
     #[must_use]
     pub fn parse(value: Option<&std::ffi::OsStr>) -> Self {
-        if value == Some(std::ffi::OsStr::new("dev")) { Self::Dev } else { Self::Release }
+        if value == Some(std::ffi::OsStr::new("dev")) {
+            Self::Dev
+        } else {
+            Self::Release
+        }
     }
 
     /// Where this app's Tailscale node keeps its keys.
@@ -107,7 +121,10 @@ mod tests {
 
     #[test]
     fn the_dev_app_has_a_node_of_its_own() {
-        assert_eq!(Channel::parse(Some(std::ffi::OsStr::new("dev"))), Channel::Dev);
+        assert_eq!(
+            Channel::parse(Some(std::ffi::OsStr::new("dev"))),
+            Channel::Dev
+        );
         assert_eq!(Channel::parse(None), Channel::Release);
         assert_ne!(Channel::Dev.node_dir(), Channel::Release.node_dir());
         assert_eq!(Channel::Dev.node_name("cove-mac".into()), "cove-mac-dev");

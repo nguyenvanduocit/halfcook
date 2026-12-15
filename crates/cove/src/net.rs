@@ -9,8 +9,8 @@ use cove_net::{AuthState, Dialer, Node, Resilient};
 
 use crate::hosts::{Channel, THIS_MAC};
 use cove_proto::{
-    AttachFrom, ControlPush, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent,
-    SessionId, SessionInfo,
+    AttachFrom, ControlPush, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request,
+    Response, SessionEvent, SessionId, SessionInfo, SessionLive,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -24,25 +24,64 @@ pub enum Cmd {
     AddHost(String),
     /// Stop reaching a host the user removed.
     RemoveHost(String),
-    CreateProject { host: String, name: String, path: String, create_dir: bool },
-    CreateSession { host: String, project: ProjectId, mode: PermissionMode },
+    CreateProject {
+        host: String,
+        name: String,
+        path: String,
+        create_dir: bool,
+    },
+    CreateSession {
+        host: String,
+        project: ProjectId,
+        mode: PermissionMode,
+    },
     /// Stream this session's events (the last turns first), alongside the other open sessions' streams.
-    Open { host: String, session: SessionId },
+    Open {
+        host: String,
+        session: SessionId,
+    },
     /// Stop streaming this session's events: no pane shows it any more.
-    Close { host: String, session: SessionId },
-    LoadBefore { host: String, session: SessionId, before_seq: u64 },
+    Close {
+        host: String,
+        session: SessionId,
+    },
+    LoadBefore {
+        host: String,
+        session: SessionId,
+        before_seq: u64,
+    },
     /// Sub-folders of `path` on the host (its home and the recent folders when `None`), for the project picker.
-    ListFolders { host: String, path: Option<String> },
+    ListFolders {
+        host: String,
+        path: Option<String>,
+    },
     /// The bytes of an image a user message carries.
-    GetImage { host: String, session: SessionId, image: ImageId },
+    GetImage {
+        host: String,
+        session: SessionId,
+        image: ImageId,
+    },
     /// A prompt; when it is not delivered the UI hears `Note::Undelivered` with all of it, to offer a retry.
-    Prompt { host: String, session: SessionId, text: String, images: Vec<ImageInput> },
+    Prompt {
+        host: String,
+        session: SessionId,
+        text: String,
+        images: Vec<ImageInput>,
+    },
     /// List the host's projects and their sessions again (a project the UI does not know appeared).
-    Refresh { host: String },
+    Refresh {
+        host: String,
+    },
     /// Delete a project with its sessions; the host refuses while a turn runs in it.
-    DeleteProject { host: String, project: ProjectId },
+    DeleteProject {
+        host: String,
+        project: ProjectId,
+    },
     /// A request answered by `Ok` or an error: interrupt, answers, mode.
-    Send { host: String, req: Request },
+    Send {
+        host: String,
+        req: Request,
+    },
     /// Copy account tokens between the connected hosts of each pool group now, and tell the outcome.
     SyncAccounts,
 }
@@ -51,7 +90,10 @@ pub enum Cmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignIn {
     Starting(String),
-    NeedsLogin { node: String, url: String },
+    NeedsLogin {
+        node: String,
+        url: String,
+    },
     Authorized(String),
     /// A local host through its unix socket: no Tailscale node.
     Local,
@@ -62,33 +104,97 @@ pub enum SignIn {
 #[derive(Debug)]
 pub enum Note {
     SignIn(SignIn),
-    Pool { host: String, label: String, platform: String, accounts: Vec<crate::account_pool::Seat> },
-    Connected { host: String, up: bool },
-    Projects { host: String, projects: Vec<Project> },
-    Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
+    Pool {
+        host: String,
+        label: String,
+        platform: String,
+        accounts: Vec<crate::account_pool::Seat>,
+    },
+    Connected {
+        host: String,
+        up: bool,
+    },
+    Projects {
+        host: String,
+        projects: Vec<Project>,
+    },
+    Sessions {
+        host: String,
+        project: ProjectId,
+        sessions: Vec<SessionInfo>,
+    },
     /// A refresh listed every project of `host` and their sessions.
-    Listed { host: String },
+    Listed {
+        host: String,
+    },
     /// A `ControlPush::StatusChanged`, whole: the notification rules read all of it.
-    Status { host: String, push: ControlPush },
+    Status {
+        host: String,
+        push: ControlPush,
+    },
     /// The answer to `CreateProject`: the host's error text, or none when it was made.
-    ProjectCreated { host: String, error: Option<String> },
-    SessionCreated { host: String, session: SessionInfo },
+    ProjectCreated {
+        host: String,
+        error: Option<String>,
+    },
+    SessionCreated {
+        host: String,
+        session: SessionInfo,
+    },
     /// A session's permission mode changed on its host.
-    Mode { host: String, session: SessionId, mode: PermissionMode },
-    Event { host: String, ev: SessionEvent },
+    Mode {
+        host: String,
+        session: SessionId,
+        mode: PermissionMode,
+    },
+    /// A session's live state (queue, model, branch, context, changes) on its host.
+    Live {
+        host: String,
+        session: SessionId,
+        live: SessionLive,
+    },
+    Event {
+        host: String,
+        ev: SessionEvent,
+    },
     /// The last turns of a session just opened, all at once; live events follow as `Event`s.
-    Opened { host: String, session: SessionId, events: Vec<SessionEvent> },
-    Older { host: String, session: SessionId, events: Vec<SessionEvent> },
+    Opened {
+        host: String,
+        session: SessionId,
+        events: Vec<SessionEvent>,
+    },
+    Older {
+        host: String,
+        session: SessionId,
+        events: Vec<SessionEvent>,
+    },
     /// The answer to `ListFolders`.
-    Folders { host: String, listing: Result<Folders, String> },
+    Folders {
+        host: String,
+        listing: Result<Folders, String>,
+    },
     /// The answer to `GetImage`, decoded for display.
-    Image { image: ImageId, shown: Result<gui::ImageSource, String> },
+    Image {
+        image: ImageId,
+        shown: Result<gui::ImageSource, String>,
+    },
     /// A prompt that did not reach the host, and why.
-    Undelivered { host: String, session: SessionId, text: String, images: Vec<ImageInput>, error: String },
+    Undelivered {
+        host: String,
+        session: SessionId,
+        text: String,
+        images: Vec<ImageInput>,
+        error: String,
+    },
     /// The host deleted the project.
-    ProjectDeleted { host: String, project: ProjectId },
+    ProjectDeleted {
+        host: String,
+        project: ProjectId,
+    },
     /// The cove hosts the tailnet lists now (`crate::discover`); each is reached like an added host.
-    Discovered { hosts: Vec<String> },
+    Discovered {
+        hosts: Vec<String>,
+    },
     /// A request failed; the text says which and why.
     Failed(String),
     /// The outcome of a manual account sync.
@@ -118,12 +224,20 @@ pub fn start(
 ) {
     let notify: Notify = Arc::new(notify);
     let n = notify.clone();
-    let spawned = std::thread::Builder::new().name("cove-net".into()).spawn(move || {
-        match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-            Ok(rt) => rt.block_on(run(local, channel, hosts, rx, n)),
-            Err(e) => n(Note::SignIn(SignIn::Failed(format!("network runtime: {e}")))),
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name("cove-net".into())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(run(local, channel, hosts, rx, n)),
+                Err(e) => n(Note::SignIn(SignIn::Failed(format!(
+                    "network runtime: {e}"
+                )))),
+            }
+        });
     if let Err(e) = spawned {
         notify(Note::SignIn(SignIn::Failed(format!("network thread: {e}"))));
     }
@@ -150,9 +264,23 @@ struct Net {
     account_sync: Option<JoinHandle<()>>,
 }
 
-async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
+async fn run(
+    local: Option<PathBuf>,
+    channel: Channel,
+    hosts: Vec<String>,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    notify: Notify,
+) {
     let production = local.is_none();
-    let mut net = Net { production, pools: Pools::default(), listeners: HashMap::new(), notify: notify.clone(), hosts: HashMap::new(), attached: HashMap::new(), account_sync: None };
+    let mut net = Net {
+        production,
+        pools: Pools::default(),
+        listeners: HashMap::new(),
+        notify: notify.clone(),
+        hosts: HashMap::new(),
+        attached: HashMap::new(),
+        account_sync: None,
+    };
     // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
     let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
@@ -164,7 +292,10 @@ async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut r
             waiting.clear();
         }
         None => {
-            net.connect(THIS_MAC, Dialer::Unix(cove_net::host_socket(&cove_net::default_host_dir())));
+            net.connect(
+                THIS_MAC,
+                Dialer::Unix(cove_net::host_socket(&cove_net::default_host_dir())),
+            );
             let n = notify.clone();
             tokio::spawn(async move {
                 if let Some(node) = sign_in(&n, channel).await {
@@ -224,7 +355,10 @@ fn add(net: &mut Net, waiting: &mut Vec<String>, node: Option<&Arc<Node>>, h: St
 async fn discover(found: mpsc::UnboundedSender<Vec<String>>) {
     let mut last: Option<Vec<String>> = None;
     loop {
-        let listed = tokio::task::spawn_blocking(|| crate::discover::status_json().and_then(|s| crate::discover::cove_hosts(&s))).await;
+        let listed = tokio::task::spawn_blocking(|| {
+            crate::discover::status_json().and_then(|s| crate::discover::cove_hosts(&s))
+        })
+        .await;
         match listed {
             Ok(Ok(hosts)) if last.as_ref() != Some(&hosts) => {
                 tracing::debug!(?hosts, "cove hosts on the tailnet");
@@ -248,7 +382,9 @@ async fn sign_in(notify: &Notify, channel: Channel) -> Option<Arc<Node>> {
     let node = match Node::start(&channel.node_dir(), &name, None).await {
         Ok(n) => Arc::new(n),
         Err(e) => {
-            notify(Note::SignIn(SignIn::Failed(format!("starting {name}: {e}"))));
+            notify(Note::SignIn(SignIn::Failed(format!(
+                "starting {name}: {e}"
+            ))));
             return None;
         }
     };
@@ -259,7 +395,10 @@ async fn sign_in(notify: &Notify, channel: Channel) -> Option<Arc<Node>> {
             Ok(AuthState::NeedsLogin(url)) => {
                 let url = url.to_string();
                 if shown.as_ref() != Some(&url) {
-                    notify(Note::SignIn(SignIn::NeedsLogin { node: name.clone(), url: url.clone() }));
+                    notify(Note::SignIn(SignIn::NeedsLogin {
+                        node: name.clone(),
+                        url: url.clone(),
+                    }));
                     shown = Some(url);
                 }
             }
@@ -283,7 +422,9 @@ fn machine_name() -> String {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    out("scutil", &["--get", "LocalHostName"]).or_else(|| out("hostname", &["-s"])).unwrap_or_else(|| "mac".to_owned())
+    out("scutil", &["--get", "LocalHostName"])
+        .or_else(|| out("hostname", &["-s"]))
+        .unwrap_or_else(|| "mac".to_owned())
 }
 
 impl Net {
@@ -298,7 +439,10 @@ impl Net {
         let listener = tokio::spawn(async move {
             loop {
                 let up = connected.borrow_and_update().is_some();
-                notify(Note::Connected { host: h.clone(), up });
+                notify(Note::Connected {
+                    host: h.clone(),
+                    up,
+                });
                 let supported = up && list_host(&lister, &h, &notify).await;
                 if supported {
                     tokio::select! {
@@ -317,9 +461,23 @@ impl Net {
         tokio::spawn(async move {
             loop {
                 match pushes.recv().await {
-                    Ok(ControlPush::SessionsChanged { project }) => list_sessions(&r, &h, project, &notify).await,
-                    Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status { host: h.clone(), push }),
-                    Ok(ControlPush::ModeChanged { session, mode, .. }) => notify(Note::Mode { host: h.clone(), session, mode }),
+                    Ok(ControlPush::SessionsChanged { project }) => {
+                        list_sessions(&r, &h, project, &notify).await
+                    }
+                    Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status {
+                        host: h.clone(),
+                        push,
+                    }),
+                    Ok(ControlPush::ModeChanged { session, mode, .. }) => notify(Note::Mode {
+                        host: h.clone(),
+                        session,
+                        mode,
+                    }),
+                    Ok(ControlPush::Live { session, live, .. }) => notify(Note::Live {
+                        host: h.clone(),
+                        session,
+                        live,
+                    }),
                     Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
@@ -357,11 +515,27 @@ impl Net {
         let notify = self.notify.clone();
         match cmd {
             Cmd::AddHost(_) | Cmd::RemoveHost(_) | Cmd::Close { .. } | Cmd::SyncAccounts => {}
-            Cmd::CreateProject { name, path, create_dir, .. } => {
+            Cmd::CreateProject {
+                name,
+                path,
+                create_dir,
+                ..
+            } => {
                 tokio::spawn(async move {
-                    let error = r.call(Request::CreateProject { name, path, create_dir }).await.err().map(|e| e.to_string());
+                    let error = r
+                        .call(Request::CreateProject {
+                            name,
+                            path,
+                            create_dir,
+                        })
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
                     let made = error.is_none();
-                    notify(Note::ProjectCreated { host: host.clone(), error });
+                    notify(Note::ProjectCreated {
+                        host: host.clone(),
+                        error,
+                    });
                     if made {
                         refresh(&r, &host, &notify).await;
                     }
@@ -369,12 +543,24 @@ impl Net {
             }
             Cmd::CreateSession { project, mode, .. } => {
                 tokio::spawn(async move {
-                    match r.call(Request::CreateSession { project: project.clone(), title: None, mode }).await {
+                    match r
+                        .call(Request::CreateSession {
+                            project: project.clone(),
+                            title: None,
+                            mode,
+                        })
+                        .await
+                    {
                         Ok(Response::Session { session }) => {
-                            notify(Note::SessionCreated { host: host.clone(), session });
+                            notify(Note::SessionCreated {
+                                host: host.clone(),
+                                session,
+                            });
                             list_sessions(&r, &host, project, &notify).await;
                         }
-                        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+                        Ok(other) => {
+                            notify(Note::Failed(format!("{host}: unexpected reply {other:?}")))
+                        }
                         Err(e) => notify(Note::Failed(format!("{host}: new session: {e}"))),
                     }
                 });
@@ -386,40 +572,77 @@ impl Net {
                 }
                 let stream = tokio::spawn(async move {
                     // The history in one reply, so the window draws it in one frame; then the live events after it.
-                    let req = Request::LoadBefore { session: session.clone(), before_seq: u64::MAX, turns: TURNS };
+                    let req = Request::LoadBefore {
+                        session: session.clone(),
+                        before_seq: u64::MAX,
+                        turns: TURNS,
+                    };
                     let from = match r.call(req).await {
                         Ok(Response::Events { events }) => {
                             let next = events.last().map_or(1, |e| e.seq.saturating_add(1));
-                            notify(Note::Opened { host: host.clone(), session: session.clone(), events });
+                            notify(Note::Opened {
+                                host: host.clone(),
+                                session: session.clone(),
+                                events,
+                            });
                             AttachFrom::Seq { seq: next }
                         }
                         Ok(other) => {
                             notify(Note::Failed(format!("{host}: unexpected reply {other:?}")));
-                            notify(Note::Opened { host: host.clone(), session: session.clone(), events: vec![] });
+                            notify(Note::Opened {
+                                host: host.clone(),
+                                session: session.clone(),
+                                events: vec![],
+                            });
                             AttachFrom::Tail { turns: TURNS }
                         }
                         Err(e) => {
                             notify(Note::Failed(format!("{host}: history: {e}")));
-                            notify(Note::Opened { host: host.clone(), session: session.clone(), events: vec![] });
+                            notify(Note::Opened {
+                                host: host.clone(),
+                                session: session.clone(),
+                                events: vec![],
+                            });
                             AttachFrom::Tail { turns: TURNS }
                         }
                     };
                     let mut events = r.attach(session, from);
                     while let Some(ev) = events.recv().await {
-                        notify(Note::Event { host: host.clone(), ev });
+                        notify(Note::Event {
+                            host: host.clone(),
+                            ev,
+                        });
                     }
                 });
                 self.attached.insert(key, stream);
             }
-            Cmd::LoadBefore { session, before_seq, .. } => {
+            Cmd::LoadBefore {
+                session,
+                before_seq,
+                ..
+            } => {
                 tokio::spawn(async move {
-                    let req = Request::LoadBefore { session: session.clone(), before_seq, turns: TURNS };
+                    let req = Request::LoadBefore {
+                        session: session.clone(),
+                        before_seq,
+                        turns: TURNS,
+                    };
                     match r.call(req).await {
-                        Ok(Response::Events { events }) => notify(Note::Older { host, session, events }),
-                        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+                        Ok(Response::Events { events }) => notify(Note::Older {
+                            host,
+                            session,
+                            events,
+                        }),
+                        Ok(other) => {
+                            notify(Note::Failed(format!("{host}: unexpected reply {other:?}")))
+                        }
                         Err(e) => {
                             notify(Note::Failed(format!("{host}: earlier history: {e}")));
-                            notify(Note::Older { host, session, events: vec![] });
+                            notify(Note::Older {
+                                host,
+                                session,
+                                events: vec![],
+                            });
                         }
                     }
                 });
@@ -427,7 +650,17 @@ impl Net {
             Cmd::ListFolders { path, .. } => {
                 tokio::spawn(async move {
                     let listing = match r.call(Request::ListFolders { path }).await {
-                        Ok(Response::Folders { path, parent, folders, recent }) => Ok(Folders { path, parent, folders, recent }),
+                        Ok(Response::Folders {
+                            path,
+                            parent,
+                            folders,
+                            recent,
+                        }) => Ok(Folders {
+                            path,
+                            parent,
+                            folders,
+                            recent,
+                        }),
                         Ok(other) => Err(format!("unexpected reply {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
@@ -436,19 +669,42 @@ impl Net {
             }
             Cmd::GetImage { session, image, .. } => {
                 tokio::spawn(async move {
-                    let shown = match r.call(Request::GetImage { session, image: image.clone() }).await {
-                        Ok(Response::Image { data_base64, .. }) => crate::attach_images::shown(&data_base64),
+                    let shown = match r
+                        .call(Request::GetImage {
+                            session,
+                            image: image.clone(),
+                        })
+                        .await
+                    {
+                        Ok(Response::Image { data_base64, .. }) => {
+                            crate::attach_images::shown(&data_base64)
+                        }
                         Ok(other) => Err(format!("unexpected reply {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
                     notify(Note::Image { image, shown });
                 });
             }
-            Cmd::Prompt { session, text, images, .. } => {
+            Cmd::Prompt {
+                session,
+                text,
+                images,
+                ..
+            } => {
                 tokio::spawn(async move {
-                    let req = Request::Prompt { session: session.clone(), text: text.clone(), images: images.clone() };
+                    let req = Request::Prompt {
+                        session: session.clone(),
+                        text: text.clone(),
+                        images: images.clone(),
+                    };
                     if let Err(e) = r.call(req).await {
-                        notify(Note::Undelivered { host, session, text, images, error: e.to_string() });
+                        notify(Note::Undelivered {
+                            host,
+                            session,
+                            text,
+                            images,
+                            error: e.to_string(),
+                        });
                     }
                 });
             }
@@ -457,9 +713,17 @@ impl Net {
             }
             Cmd::DeleteProject { project, .. } => {
                 tokio::spawn(async move {
-                    match r.call(Request::DeleteProject { project: project.clone() }).await {
+                    match r
+                        .call(Request::DeleteProject {
+                            project: project.clone(),
+                        })
+                        .await
+                    {
                         Ok(_) => {
-                            notify(Note::ProjectDeleted { host: host.clone(), project });
+                            notify(Note::ProjectDeleted {
+                                host: host.clone(),
+                                project,
+                            });
                             refresh(&r, &host, &notify).await;
                         }
                         Err(e) => notify(Note::Failed(format!("{host}: delete project: {e}"))),
@@ -494,12 +758,18 @@ impl Net {
             self.hosts
                 .iter()
                 .filter_map(|(name, r)| {
-                    let pool = pools.get(name).filter(|p| p.at.elapsed() < Duration::from_secs(20))?;
+                    let pool = pools
+                        .get(name)
+                        .filter(|p| p.at.elapsed() < Duration::from_secs(20))?;
                     Some((name.clone(), r.clone(), pool.group.clone()?))
                 })
                 .collect()
         };
-        self.account_sync = Some(tokio::spawn(sync_accounts(members, self.notify.clone(), manual)));
+        self.account_sync = Some(tokio::spawn(sync_accounts(
+            members,
+            self.notify.clone(),
+            manual,
+        )));
     }
 }
 
@@ -521,19 +791,33 @@ async fn sync_accounts(members: Vec<(String, Resilient, String)>, notify: Notify
     for (group, hosts) in groups.into_iter().filter(|(_, hosts)| hosts.len() > 1) {
         let mut exported = Vec::new();
         for (name, r) in &hosts {
-            match r.call(Request::ExportAccounts { group: group.clone() }).await {
+            match r
+                .call(Request::ExportAccounts {
+                    group: group.clone(),
+                })
+                .await
+            {
                 Ok(Response::Accounts { accounts }) => exported.push((name.clone(), accounts)),
                 Ok(_) => report(format!("{name}: unexpected reply to account sync")),
                 Err(e) => report(format!("{name}: account sync: {e}")),
             }
         }
         for (name, r) in &hosts {
-            let accounts: Vec<_> =
-                exported.iter().filter(|(from, _)| from != name).flat_map(|(_, a)| a.iter().cloned()).collect();
+            let accounts: Vec<_> = exported
+                .iter()
+                .filter(|(from, _)| from != name)
+                .flat_map(|(_, a)| a.iter().cloned())
+                .collect();
             if accounts.is_empty() {
                 continue;
             }
-            match r.call(Request::ImportAccounts { group: group.clone(), accounts }).await {
+            match r
+                .call(Request::ImportAccounts {
+                    group: group.clone(),
+                    accounts,
+                })
+                .await
+            {
                 Ok(_) => synced += 1,
                 Err(e) => report(format!("{name}: account sync: {e}")),
             }
@@ -543,7 +827,9 @@ async fn sync_accounts(members: Vec<(String, Resilient, String)>, notify: Notify
         notify(Note::Synced(if synced == 0 {
             "No other connected host shares this pool.".to_owned()
         } else {
-            format!("Account tokens synced to {synced} hosts. Seat status updates in a few seconds.")
+            format!(
+                "Account tokens synced to {synced} hosts. Seat status updates in a few seconds."
+            )
         }));
     }
 }
@@ -561,7 +847,11 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, p
         let mut peers = Counts::new();
         let mut seats = std::collections::BTreeSet::new();
         for (name, pool) in pools.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if name != host && group.is_some() && pool.group == group && pool.at.elapsed() < Duration::from_secs(20) {
+            if name != host
+                && group.is_some()
+                && pool.group == group
+                && pool.at.elapsed() < Duration::from_secs(20)
+            {
                 seats.extend(pool.seats.iter().cloned());
                 for (id, n) in &pool.counts {
                     if keys.contains_key(id) {
@@ -574,38 +864,87 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, p
         let mut membership = seats.clone();
         let mut accounts = Vec::new();
         let mut platform = String::new();
-        let req = Request::SyncPool { peers, group: group.clone(), seats: seats.into_iter().collect() };
+        let req = Request::SyncPool {
+            peers,
+            group: group.clone(),
+            seats: seats.into_iter().collect(),
+        };
         let label = match r.call(req).await {
-            Ok(Response::Pool { local, configured, pending, group: current, seats, platform: os, unavailable }) => {
+            Ok(Response::Pool {
+                local,
+                configured,
+                pending,
+                group: current,
+                seats,
+                platform: os,
+                unavailable,
+            }) => {
                 platform = os;
-                if group != current { membership.clear(); }
+                if group != current {
+                    membership.clear();
+                }
                 group = current;
                 membership.extend(seats.iter().cloned());
-                accounts = crate::account_pool::describe(host, production, group.as_deref(), membership, &local, &unavailable);
+                accounts = crate::account_pool::describe(
+                    host,
+                    production,
+                    group.as_deref(),
+                    membership,
+                    &local,
+                    &unavailable,
+                );
                 keys = local.clone();
-                let snapshot = PoolSnapshot { at: std::time::Instant::now(), counts: local, group: group.clone(), seats };
-                pools.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), snapshot);
+                let snapshot = PoolSnapshot {
+                    at: std::time::Instant::now(),
+                    counts: local,
+                    group: group.clone(),
+                    seats,
+                };
+                pools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(host.to_owned(), snapshot);
                 let shared = group.is_some();
-                let kind = if shared { "Shared pool" } else { "Account pool" };
-                if configured + pending == 0 && !shared { String::new() }
-                else { format!("{kind} · {configured} configured · {pending} need setup") }
+                let kind = if shared {
+                    "Shared pool"
+                } else {
+                    "Account pool"
+                };
+                if configured + pending == 0 && !shared {
+                    String::new()
+                } else {
+                    format!("{kind} · {configured} configured · {pending} need setup")
+                }
             }
             _ => "Account pool unavailable".to_owned(),
         };
-        notify(Note::Pool { host: host.to_owned(), label, platform, accounts });
+        notify(Note::Pool {
+            host: host.to_owned(),
+            label,
+            platform,
+            accounts,
+        });
         tokio::time::sleep(Duration::from_secs(8)).await;
     }
 }
 
 async fn list_host(r: &Resilient, host: &str, notify: &Notify) -> bool {
     match r.call(Request::ListProjects).await {
-        Ok(Response::Projects { projects, pool_sync }) => {
+        Ok(Response::Projects {
+            projects,
+            pool_sync,
+        }) => {
             let ids: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
-            notify(Note::Projects { host: host.to_owned(), projects });
+            notify(Note::Projects {
+                host: host.to_owned(),
+                projects,
+            });
             for id in ids {
                 list_sessions(r, host, id, notify).await;
             }
-            notify(Note::Listed { host: host.to_owned() });
+            notify(Note::Listed {
+                host: host.to_owned(),
+            });
             return pool_sync;
         }
         Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
@@ -615,8 +954,18 @@ async fn list_host(r: &Resilient, host: &str, notify: &Notify) -> bool {
 }
 
 async fn list_sessions(r: &Resilient, host: &str, project: ProjectId, notify: &Notify) {
-    match r.call(Request::ListSessions { project: project.clone(), include_archived: false }).await {
-        Ok(Response::Sessions { sessions }) => notify(Note::Sessions { host: host.to_owned(), project, sessions }),
+    match r
+        .call(Request::ListSessions {
+            project: project.clone(),
+            include_archived: false,
+        })
+        .await
+    {
+        Ok(Response::Sessions { sessions }) => notify(Note::Sessions {
+            host: host.to_owned(),
+            project,
+            sessions,
+        }),
         Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
         Err(e) => notify(Note::Failed(format!("{host}: sessions: {e}"))),
     }
