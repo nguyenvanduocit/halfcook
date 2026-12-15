@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 cove-proto.workspace = true
 cove-net.workspace = true
+cove-layout.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -19,9 +20,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 mac-usernotifications = "0.3"
 similar = "2"
 sha2 = "0.10"
-gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "0397f5140af57fa66a3b26f36f3cf5614557eef3" }
-shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "0397f5140af57fa66a3b26f36f3cf5614557eef3" }
-chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "0397f5140af57fa66a3b26f36f3cf5614557eef3" }
+gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "69a7049875f4511583a7a29df7638314b716e774" }
+shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "69a7049875f4511583a7a29df7638314b716e774" }
+# Only the categories cove uses (chatcn D338): 84k of chatcn's 535k lines.
+chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "69a7049875f4511583a7a29df7638314b716e774", default-features = false, features = [
+    "conversation",
+    "composer",
+    "content",
+] }
 
 [dev-dependencies]
 tempfile = "3"

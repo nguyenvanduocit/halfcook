@@ -1,4 +1,5 @@
-//! Per-host pool settings. Credentials never go on the shared control connection.
+//! Per-host pool settings. Hosts of one pool group exchange tokens through the client (`net::sync_accounts`);
+//! the seat list and status never carry them.
 use std::collections::{BTreeMap, BTreeSet};
 
 use gui::component::dynamic_view;
@@ -8,7 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shadcn::{ButtonSize, ButtonVariant, button, input, theme};
 
-use crate::app::{AMBER, GREEN, State, column, dot, fail, row};
+use crate::app::{AMBER, App, GREEN, column, dot, fail, row, send};
+use crate::net::Cmd;
 use crate::hosts::THIS_MAC;
 use crate::present::host_label;
 
@@ -93,15 +95,46 @@ pub(crate) fn display_name(seats: &[Seat], id: &str) -> String {
         .map_or_else(|| id.to_owned(), |seat| seat.label.clone())
 }
 
-pub(crate) fn panel(s: State, host_name: String, isolated: bool) -> Div {
+/// A seat a session can be moved to, with its pool status ("In use · 2", "Rate limited", ...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) status: String,
+}
+
+/// The seats a session on this host can switch to: set up and not unavailable, plus `current` so the picker can
+/// show it whatever its status.
+pub(crate) fn choices(seats: &[Seat], current: Option<&str>) -> Vec<Choice> {
+    seats
+        .iter()
+        .filter(|seat| (seat.configured && !seat.unavailable) || Some(seat.id.as_str()) == current)
+        .map(|seat| Choice {
+            id: seat.id.clone(),
+            label: if seat.label.is_empty() { seat.id.clone() } else { seat.label.clone() },
+            status: seat.status.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn panel(app: App, host_name: String) -> Div {
+    let (s, isolated) = (app.s, app.local);
     let query = Signal::new(String::new());
     let selected = Signal::new(None::<(String, String)>);
     let t = theme();
     column(12.0)
         .named("account-pool")
-        .child(text("Account Pool").text_size(16.0).font_weight(600))
         .child(
-            text("Hosts share seat IDs and workload. Sign in separately on each host to use an account.")
+            row(8.0)
+                .child(text("Account Pool").text_size(16.0).font_weight(600).flex_grow(1.0))
+                .child(
+                    button(ButtonVariant::Outline, ButtonSize::Xs)
+                        .child("Sync accounts")
+                        .on_click(move |_| send(&app, Cmd::SyncAccounts)),
+                ),
+        )
+        .child(
+            text("Hosts in the same pool group share seat IDs, workload and tokens. A token set up on one host reaches the others within a minute.")
                 .text_size(13.0)
                 .text_color(t.muted_foreground),
         )

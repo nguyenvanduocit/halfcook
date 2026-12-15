@@ -13,6 +13,9 @@ pub struct Remembered {
     /// The permission mode last picked; new sessions start in it.
     #[serde(default)]
     pub last_mode: PermissionMode,
+    /// How panes move, take focus and share the window (Settings › Panes).
+    #[serde(default)]
+    pub panes: crate::panes::PanePrefs,
 }
 
 impl Remembered {

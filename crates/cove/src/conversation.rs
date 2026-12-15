@@ -1,5 +1,5 @@
-//! The main area: the start page when no session is open, else the open session: its header, its transcript
-//! in a centred column, and the composer under it.
+//! What a pane shows: the start page when it has no session, else its session: the transcript in a centred
+//! column, the composer under it, and the session's details (or one of its agents) on the right.
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -8,20 +8,25 @@ use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::events::{Key, KeyEvent};
 use gui::prelude::*;
-use gui::{Color, Div, Element, Icon, ScrollHandle, Signal, div, icon, text, text_bound};
+use gui::{Div, Element, Icon, ScrollHandle, Signal, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, button, select, theme, toast, tooltip};
 
 use crate::app::{
-    AMBER, App, BLUE, HostView, State, Undelivered, column, default_host, dot, fail, find_session, load_older, new_project,
-    new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
+    App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older, new_project,
+    new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
 };
 use crate::attach_images::{self, Attached};
-use crate::items::{Cx, Shown, item_view, picture};
+use crate::items::{Cx, Row, Shown, item_view, picture, rows, steps_view};
+use crate::message_actions;
 use crate::net::Cmd;
 use crate::present;
+use crate::agent_pane::agent_pane;
+use crate::session_details::session_details;
 
 /// Widest the transcript and the composer grow.
 const COLUMN: f32 = 760.0;
+/// The narrowest the conversation gets before the details panel gives up its room.
+const MAIN_MIN: f32 = 380.0;
 
 /// A column `COLUMN` wide at most, centred in the width it has.
 fn centred(inner: Div) -> Div {
@@ -141,13 +146,13 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
     list.into_element()
 }
 
-// ── the open session ─────────────────────────────────────────────────────────
+// ── a pane's session ─────────────────────────────────────────────────────────
 
-/// The open session (`State::open`): mounted once while a session is open; its parts follow `open`.
-pub(crate) fn conversation(app: App) -> Element {
+/// `pane`'s session: mounted once while the pane shows a session; its parts follow `pane.open`.
+pub(crate) fn conversation(app: App, pane: Pane) -> Element {
     let t = theme();
-    let s = app.s;
-    let cx = Cx { app: app.clone(), expanded: s.expanded };
+    let s = pane;
+    let cx = Cx { app: app.clone(), pane };
     let scroll = ScrollHandle::new();
     // Offset and range at the last layout: follow new output while the reader is at the bottom, and load
     // earlier turns when they scroll up to the top.
@@ -157,7 +162,8 @@ pub(crate) fn conversation(app: App) -> Element {
         let (prev_off, prev_max) = last.get();
         let (off, max) = (l.offset.1, l.max.1);
         last.set((off, max));
-        if hook.jump.replace(false) {
+        if s.jump.get_untracked() {
+            s.jump.set(false);
             scroll.scroll_to((0.0, max));
             last.set((max, max));
             return true;
@@ -168,21 +174,21 @@ pub(crate) fn conversation(app: App) -> Element {
             return true;
         }
         if off <= 0.0 && prev_off > 0.0 {
-            load_older(&hook);
+            load_older(&hook, pane);
         }
         false
     });
     let more = app.clone();
     let items_cx = cx;
-    column(0.0)
-        .size(pct(100.0))
-        .background(t.background)
-        .child(header(&app))
+    let main = column(0.0)
+        .flex_grow(1.0)
+        .min_width(0.0)
+        .height(pct(100.0))
         .child(
             div().flex_grow(1.0).min_height(0.0).overflow_y(Overflow::Scroll).track_scroll(&scroll).child(centred(
                 column(0.0)
-                    .padding_x(28.0)
-                    .padding_top(24.0)
+                    .padding_x(20.0)
+                    .padding_top(16.0)
                     .padding_bottom(24.0)
                     .child(show(
                         move || !s.older_done.get() && s.transcript.with(|t| t.first_seq().is_some_and(|f| f > 1)),
@@ -193,7 +199,7 @@ pub(crate) fn conversation(app: App) -> Element {
                                     .child(text_bound(move || {
                                         if s.loading_older.get() { "Loading…" } else { "Load earlier messages" }.to_owned()
                                     }))
-                                    .on_click(move |_| load_older(&a)),
+                                    .on_click(move |_| load_older(&a, pane)),
                             )
                         },
                     ))
@@ -209,165 +215,61 @@ pub(crate) fn conversation(app: App) -> Element {
                         },
                     ))
                     .child(each(
-                        move || s.transcript.with(|t| t.items().iter().cloned().map(Shown).enumerate().collect()),
-                        |(i, _): &(usize, Shown)| *i,
+                        move || {
+                            s.transcript.with(|t| {
+                                let items = t.items();
+                                let shown = items.iter().cloned().zip(message_actions::plan(items)).map(|(i, a)| Shown(i, a)).collect();
+                                rows(shown, t.header().status == Some(SessionStatus::Running)).into_iter().enumerate().collect()
+                            })
+                        },
+                        |(i, _): &(usize, Row)| *i,
                         move |r| {
                             let cx = items_cx.clone();
                             let key = r.key();
-                            dynamic_view(move || r.item().1, move |shown: &Shown| item_view(&cx, &format!("{key}"), &shown.0))
+                            dynamic_view(move || r.item().1, move |row: &Row| match row {
+                                Row::One(shown) => message_actions::with_actions(&cx.app, cx.pane, item_view(&cx, &format!("{key}"), &shown.0), shown.1.as_ref()),
+                                Row::Steps { items, live } => steps_view(&cx, &format!("{key}"), items, *live),
+                            })
                         },
                     )),
             )),
         )
-        .child(centred(column(8.0).padding_x(28.0).padding_bottom(18.0).child(composer(app.clone()))))
+        .child(centred(column(8.0).padding_x(20.0).padding_bottom(14.0).child(composer(app.clone(), pane))));
+    // Room for the details beside a readable conversation: a narrow pane keeps the conversation.
+    let roomy = Signal::new(true);
+    // The right panel, when open: the session's details (when there is room), or one of its background agents.
+    let right = dynamic_view(
+        move || ((s.details.get() && roomy.get()) || s.agent_open.with(Option::is_some)).then(|| s.agent_open.get()),
+        move |open: &Option<Option<String>>| match open {
+            Some(Some(tool_id)) => agent_pane(app.clone(), pane, tool_id.clone()),
+            Some(None) => session_details(app.clone(), pane),
+            None => div().into_element(),
+        },
+    );
+    row(0.0)
+        .size(pct(100.0))
+        .align_items(Align::Stretch)
+        .background(t.background)
+        .on_measured(move |p| {
+            let fits = p.bounds.width >= crate::session_details::WIDTH + MAIN_MIN;
+            if roomy.get_untracked() != fits {
+                roomy.set(fits);
+            }
+        })
+        .child(main)
+        .child(right)
         .into_element()
 }
 
-/// The open session's status: the transcript's, else the session list's. Tracks both.
-fn status_of(s: State) -> Option<SessionStatus> {
-    s.transcript.with(|t| t.header().status).or_else(|| open_session_info(s).map(|(x, _)| x.status))
+/// `pane`'s session's status: the transcript's, else the session list's. Tracks both.
+pub(crate) fn status_of(s: State, pane: Pane) -> Option<SessionStatus> {
+    pane.transcript.with(|t| t.header().status).or_else(|| open_session_info(s, pane).map(|(x, _)| x.status))
 }
 
-/// The open session's entry in the host lists, and its project. Tracks both.
-fn open_session_info(s: State) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
-    let (host, id) = s.open.get()?;
+/// `pane`'s session's entry in the host lists, and its project. Tracks both.
+pub(crate) fn open_session_info(s: State, pane: Pane) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
+    let (host, id) = pane.open.get()?;
     s.hosts.with(|hs| find_session(hs, &host, &id))
-}
-
-/// A seat belongs to a specific CLI process. Never infer it from the pool's current load.
-fn account_caption(s: State) -> String {
-    let account = s.transcript.with(|t| t.header().account.clone());
-    let active = matches!(status_of(s), Some(SessionStatus::Running | SessionStatus::WaitingForUser));
-    let prefix = if active { "Account" } else { "Last account" };
-    let label = match account {
-        Some(cove_proto::SessionAccount::HostLogin) => "Host login".to_owned(),
-        Some(cove_proto::SessionAccount::Seat(id)) => {
-            let host = s.open.with(|o| o.as_ref().map(|(h, _)| h.clone()));
-            s.hosts.with(|hosts| hosts.iter().find(|h| Some(&h.name) == host.as_ref())
-                .map_or_else(|| id.clone(), |h| crate::account_pool::display_name(&h.accounts, &id)))
-        }
-        None => return "Account · Not recorded".to_owned(),
-    };
-    format!("{prefix} · {label}")
-}
-
-fn header(app: &App) -> Div {
-    let t = theme();
-    let s = app.s;
-    let stop_app = app.clone();
-    column(4.0)
-        .padding_x(20.0)
-        .padding_bottom(8.0)
-        .border_bottom(1.0)
-        .border_color(t.border)
-        .child(
-            // One line: the title, then where it runs, muted; the path gives way first. It shares the window's
-            // top strip, on the line of its buttons.
-            row(10.0)
-                .min_height(crate::app::title_row_height)
-                .child(
-                    row(10.0)
-                        .flex_grow(1.0)
-                        .min_width(0.0)
-                        .child(
-                            text_bound(move || {
-                                open_session_info(s)
-                                    .map(|(x, _)| x.title)
-                                    .filter(|t| !t.is_empty())
-                                    .unwrap_or_else(|| "New session".to_owned())
-                            })
-                            .font_weight(600)
-                            .text_size(13.0)
-                            .flex_shrink(0.0)
-                            .max_width(pct(60.0))
-                            .truncate(true),
-                        )
-                        .child(
-                            text_bound(move || {
-                                let path = open_session_info(s).map(|(_, p)| p.path).unwrap_or_default();
-                                let host = s.open.with(|o| o.as_ref().map(|(h, _)| present::host_label(h).to_owned())).unwrap_or_default();
-                                format!("{host} · {path}")
-                            })
-                            .text_size(12.0)
-                            .text_color(t.muted_foreground)
-                            .truncate(true),
-                        ),
-                )
-                .child(div().flex_shrink(0.0).max_width(pct(40.0)).child(tooltip(
-                    div().min_width(0.0).child(
-                        text_bound(move || account_caption(s)).text_size(12.0).text_color(t.muted_foreground).truncate(true),
-                    ),
-                    text_bound(move || account_caption(s)),
-                )))
-                // Only a session doing something, or waiting for the user, gets a badge: idle is the normal state.
-                .child(dynamic_view(move || status_of(s), |st: &Option<SessionStatus>| match st {
-                    Some(st @ (SessionStatus::Running | SessionStatus::WaitingForUser)) => status_badge(*st).into_element(),
-                    _ => Element::Empty,
-                }))
-                .child(show(
-                    move || status_of(s) == Some(SessionStatus::Running),
-                    move || {
-                        let a = stop_app.clone();
-                        button(ButtonVariant::Outline, ButtonSize::Sm)
-                            .icon_start(icon(Icon::Square).size(12.0))
-                            .child("Stop")
-                            .on_click(move |_| send_open(&a, |session| Request::Interrupt { session }))
-                    },
-                )),
-        )
-        .child(show(
-            move || s.transcript.with(|t| !t.header().running_tasks.is_empty()),
-            move || {
-                text_bound(move || {
-                    s.transcript.with(|t| {
-                        let tasks = &t.header().running_tasks;
-                        let names: Vec<&str> = tasks.iter().map(|x| x.description.as_str()).collect();
-                        format!("{} background task{} running: {}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }, names.join(", "))
-                    })
-                })
-                .text_size(12.0)
-                .text_color(Color::hex(BLUE))
-            },
-        ))
-        .child(show(
-            move || s.transcript.with(|t| t.header().rate_limit_until.is_some()),
-            move || {
-                text_bound(move || {
-                    s.transcript.with(|t| format!("Rate limited until {}", t.header().rate_limit_until.clone().unwrap_or_default()))
-                })
-                .text_size(12.0)
-                .text_color(Color::hex(AMBER))
-            },
-        ))
-        .child(show(
-            move || s.transcript.with(|t| t.header().last_error.is_some()),
-            move || {
-                text_bound(move || {
-                    let h = s.open.with(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default();
-                    s.transcript.with(|t| match &t.header().last_error {
-                        Some((kind, msg)) => match present::error_action(*kind, &h) {
-                            Some(action) => action,
-                            None => present::cut(msg, 160),
-                        },
-                        None => String::new(),
-                    })
-                })
-                .text_size(12.0)
-                .text_color(theme().destructive)
-            },
-        ))
-}
-
-/// A pill with the status's dot and word.
-fn status_badge(st: SessionStatus) -> Div {
-    let c = status_color(st);
-    row(6.0)
-        .padding_x(10.0)
-        .padding_y(3.0)
-        .radius(999.0)
-        .background(c.opacity(0.1))
-        .child(dot(c, 6.0))
-        .child(text(present::status_word(st)).text_size(12.0).font_weight(500).text_color(c))
 }
 
 // ── composer ─────────────────────────────────────────────────────────────────
@@ -378,10 +280,10 @@ fn is_paste(e: &KeyEvent) -> bool {
 }
 
 /// Attaches the clipboard's image, if it holds one; `true` when it did (the paste is then taken).
-fn paste_image(app: &App) -> bool {
+fn paste_image(app: &App, pane: Pane) -> bool {
     match attach_images::clipboard_png() {
         Ok(Some(png)) => {
-            add_image(app.s, &app.next_image, &png);
+            add_image(pane, &app.next_image, &png);
             true
         }
         Ok(None) => false,
@@ -393,7 +295,7 @@ fn paste_image(app: &App) -> bool {
 }
 
 /// Adds image `bytes` to the composer, or says why not.
-pub(crate) fn add_image(s: State, next: &Cell<u64>, bytes: &[u8]) {
+pub(crate) fn add_image(s: Pane, next: &Cell<u64>, bytes: &[u8]) {
     let id = next.get();
     next.set(id.wrapping_add(1));
     match attach_images::attach(bytes, s.attached.with_untracked(Vec::len), id) {
@@ -417,7 +319,7 @@ fn pick_images(app: &App) {
 }
 
 /// The composer's images, each with a remove button.
-fn attachment_tray(s: State) -> Element {
+fn attachment_tray(s: Pane) -> Element {
     row(8.0)
         .flex_wrap(true)
         .child(each(
@@ -438,22 +340,23 @@ fn attachment_tray(s: State) -> Element {
         .into_element()
 }
 
-fn composer(app: App) -> Element {
-    let s = app.s;
+fn composer(app: App, pane: Pane) -> Element {
+    let (st, s) = (app.s, pane);
     let stop = app.clone();
+    let stop_button = app.clone();
     let paste = app.clone();
     let retry = app.clone();
     let attach = app.clone();
     column(8.0)
         .child(show(
-            move || s.undelivered.with(|u| u.as_ref().is_some_and(|u| s.open.with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone()))))),
+            move || st.undelivered.with(|u| u.as_ref().is_some_and(|u| s.open.with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone()))))),
             move || undelivered_banner(&retry),
         ))
         .child(
             prompt_input(
                 PromptInputProps::default()
                     // Prompts sent during a running turn queue on the host, so the composer always sends; Stop is
-                    // in the header.
+                    // its own button beside Send.
                     .status(SendStatus::Idle)
                     .placeholder("Message Claude…".to_owned())
                     .has_content(move || !s.attached.with(Vec::is_empty))
@@ -470,7 +373,7 @@ fn composer(app: App) -> Element {
                             s.attached.set(Vec::new());
                         });
                     })
-                    .on_stop(move || send_open(&stop, |session| Request::Interrupt { session })),
+                    .on_stop(move || send_open(&stop, pane, |session| Request::Interrupt { session })),
             )
             .model(s.composer)
             .attachments(move || !s.attached.with(Vec::is_empty), move || attachment_tray(s))
@@ -489,10 +392,10 @@ fn composer(app: App) -> Element {
                     ))
                     .child(
                         select(
-                            gui::Bind::value(move || Some(present::mode_value(open_mode(s)).to_owned())).on_change(
+                            gui::Bind::value(move || Some(present::mode_value(open_mode(st, pane)).to_owned())).on_change(
                                 move |v: Option<String>| {
                                     if let Some(mode) = v.as_deref().and_then(present::mode_of) {
-                                        set_open_mode(&mode_app, mode);
+                                        set_open_mode(&mode_app, pane, mode);
                                     }
                                 },
                             ),
@@ -510,15 +413,33 @@ fn composer(app: App) -> Element {
                         .background(None::<gui::Color>),
                     )
             })
-            .actions(|| div().cursor(Cursor::Pointer).child(prompt_input_submit()))
-            .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
+            .actions(move || {
+                let a = stop_button.clone();
+                row(4.0)
+                    .cursor(Cursor::Pointer)
+                    .child(show(
+                        move || status_of(st, pane) == Some(SessionStatus::Running),
+                        move || {
+                            let a = a.clone();
+                            tooltip(
+                                button(ButtonVariant::Outline, ButtonSize::IconSm)
+                                    .named("stop")
+                                    .child(icon(Icon::Square).size(12.0))
+                                    .on_click(move |_| send_open(&a, pane, |session| Request::Interrupt { session })),
+                                text("Stop"),
+                            )
+                        },
+                    ))
+                    .child(prompt_input_submit())
+            })
+            .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste, pane))),
         )
         .into_element()
 }
 
 /// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with
 /// nothing on screen, so it stays undelivered at once, offered for a retry.
-fn send_prompt(app: &App, p: Undelivered) {
+pub(crate) fn send_prompt(app: &App, p: Undelivered) {
     let s = app.s;
     let up = s.hosts.with_untracked(|hs| hs.iter().any(|h| h.name == p.host && h.up));
     if up {

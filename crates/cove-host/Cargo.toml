@@ -18,7 +18,7 @@ tokio.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
-claude-code-agent = { version = "0.14", features = ["multi-account"] }
+claude-code-agent = { git = "https://github.com/nguyenvanduocit/claude-code-agent", rev = "248abbf52abcc32bf159e5ddcf382e2b134fa9a7", features = ["multi-account"] }
 sysinfo = "0.37"
 cove-net.workspace = true
 clap = { version = "4", features = ["derive"] }
@@ -28,7 +28,7 @@ axum = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
-claude-code-agent = { version = "0.14", features = ["simulator"] }
+claude-code-agent = { git = "https://github.com/nguyenvanduocit/claude-code-agent", rev = "248abbf52abcc32bf159e5ddcf382e2b134fa9a7", features = ["simulator"] }
 tokio-tungstenite = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 

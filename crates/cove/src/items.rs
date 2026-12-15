@@ -1,6 +1,5 @@
 //! The transcript's items: messages, thinking, tool calls with their diffs, and the cards that wait for the
 //! user (permission, question, plan, MCP request).
-use std::collections::BTreeSet;
 
 use chatcn::content::{MarkdownProps, markdown};
 use cove_proto::{ElicitationAction, ImageId, PermissionDecision, Request, RequestId, SessionId};
@@ -8,10 +7,11 @@ use gui::component::{dynamic_view, show};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, ImageSource, Signal, div, icon, image, text, text_bound};
 use serde_json::Value;
-use shadcn::{BadgeVariant, ButtonSize, ButtonVariant, badge, button, input, native_select, native_select_option, theme};
+use shadcn::{BadgeVariant, ButtonSize, ButtonVariant, badge, button, input, native_select, native_select_option, theme, tooltip};
 
-use crate::app::{AMBER, App, BLUE, GREEN, RED, Shot, State, VIOLET, column, mono, open_url, row, send_open};
+use crate::app::{AMBER, App, BLUE, GREEN, Pane, RED, Shot, State, VIOLET, column, mono, open_url, row, send_open};
 use crate::diff::{FileDiff, Line, ToolBody};
+use crate::message_actions::Actions;
 use crate::present::{self, Picked};
 use crate::view::{Item, PendingCard, ToolResult};
 
@@ -20,17 +20,76 @@ const MAX_TOOL_TEXT: usize = 6000;
 /// Most diff or listing lines shown per tool call.
 const MAX_LINES: usize = 400;
 
-/// A transcript item as a list row. Its only floats are costs, never NaN, so equality is total.
+/// A transcript item as a list row, with its action row. Its only floats are costs, never NaN, so equality is total.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Shown(pub(crate) Item);
+pub(crate) struct Shown(pub(crate) Item, pub(crate) Option<Actions>);
 
 impl Eq for Shown {}
 
-/// What an item's view needs: the app, the open session's host, and which folds are open.
+/// A transcript row: one item, or a run of tool calls and thinking (one turn's steps) shown as a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Row {
+    One(Shown),
+    /// `live` while a step still runs: the group stays open; once done it folds into one line.
+    Steps { items: Vec<Shown>, live: bool },
+}
+
+/// `items` as rows: each run of tool calls and thinking becomes one group. The last run is live while the session
+/// runs; any run with a call still waiting for its result is live too.
+pub(crate) fn rows(items: Vec<Shown>, running: bool) -> Vec<Row> {
+    let mut out: Vec<Row> = Vec::new();
+    let n = items.len();
+    for (i, shown) in items.into_iter().enumerate() {
+        let step = matches!(shown.0, Item::Tool { .. } | Item::Thinking { .. });
+        let pending = matches!(shown.0, Item::Tool { result: None, .. });
+        let last = i + 1 == n;
+        match out.last_mut() {
+            Some(Row::Steps { items, live }) if step => {
+                items.push(shown);
+                *live |= pending || (last && running);
+            }
+            _ if step => out.push(Row::Steps { items: vec![shown], live: pending || (last && running) }),
+            _ => out.push(Row::One(shown)),
+        }
+    }
+    out
+}
+
+/// A group of steps: open while live, folded into "N steps" once done.
+pub(crate) fn steps_view(cx: &Cx, key: &str, items: &[Shown], live: bool) -> Element {
+    let inner = |cx: &Cx, key: &str, items: &[Shown]| {
+        column(0.0).children(items.iter().enumerate().map(|(i, s)| item_view(cx, &format!("{key}/{i}"), &s.0))).into_element()
+    };
+    if live {
+        return inner(cx, key, items);
+    }
+    let tools = items.iter().filter(|s| matches!(s.0, Item::Tool { .. })).count();
+    let thoughts = items.len() - tools;
+    let failed = items.iter().any(|s| matches!(&s.0, Item::Tool { result: Some(r), .. } if r.is_error));
+    let mut parts = Vec::new();
+    if tools > 0 {
+        parts.push(format!("{tools} tool call{}", if tools == 1 { "" } else { "s" }));
+    }
+    if thoughts > 0 {
+        parts.push(format!("thought {thoughts}×"));
+    }
+    let t = theme();
+    let title = row(8.0)
+        .child(icon(Icon::ListTodo).size(14.0).text_color(t.muted_foreground))
+        .child(text(parts.join(", ")).text_size(13.0).text_color(t.muted_foreground))
+        .when(failed, |r| r.child(text("✗").text_size(12.0).text_color(t.destructive)));
+    let (cx2, k, items) = (cx.clone(), key.to_owned(), items.to_vec());
+    div()
+        .padding_y(1.0)
+        .child(fold(cx, &format!("steps/{key}"), title, move || div().padding_left(12.0).child(inner(&cx2, &k, &items))))
+        .into_element()
+}
+
+/// What an item's view needs: the app, and the pane it shows in (its session, and which folds are open).
 #[derive(Clone)]
 pub(crate) struct Cx {
     pub(crate) app: App,
-    pub(crate) expanded: Signal<BTreeSet<String>>,
+    pub(crate) pane: Pane,
 }
 
 /// `img` in a box `height` pixels high, its width keeping the aspect.
@@ -97,7 +156,7 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             .border(1.0)
             .border_color(t.destructive)
             .child(text(message.clone()).text_color(t.destructive))
-            .when_some(present::error_action(*kind, &cx.app.s.open.with_untracked(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default()), |c, action| c.child(text(action).font_weight(500)))
+            .when_some(present::error_action(*kind, &cx.pane.open.with_untracked(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default()), |c, action| c.child(text(action).font_weight(500)))
             .into_element(),
         Item::Truncated => text("(the event above was cut to fit the size limit)")
             .text_size(12.0)
@@ -126,7 +185,7 @@ fn sent_images(s: State, ids: &[ImageId]) -> Div {
 
 /// A clickable title that shows `body` while open; open state is kept by `key` across re-renders.
 fn fold<E: IntoElement>(cx: &Cx, key: &str, title: impl IntoElement, body: impl Fn() -> E + 'static) -> Element {
-    let expanded = cx.expanded;
+    let expanded = cx.pane.expanded;
     let (k1, k2, k3) = (key.to_owned(), key.to_owned(), key.to_owned());
     let i = Interaction::new();
     column(4.0)
@@ -190,11 +249,25 @@ fn tool_card(
                 .min_width(0.0),
         )
         .when(!children.is_empty(), |r| r.child(text(format!("{} steps", children.len())).text_size(11.0).text_color(t.muted_foreground)))
-        .when_some(mark, |r, (m, color)| r.child(text(m).text_size(12.0).text_color(color)));
+        .when_some(mark, |r, (m, color)| r.child(text(m).text_size(12.0).text_color(color)))
+        .when(matches!(name, "Task" | "Agent"), |r| r.child(open_agent(cx.pane, id)));
     let (inner, body, result, children) = (cx.clone(), body.clone(), result.cloned(), children.to_vec());
     let key = format!("tool/{id}");
     let fold_key = key.clone();
     fold(cx, &fold_key, title, move || tool_body(&inner, &key, &body, result.as_ref(), &children))
+}
+
+/// Opens the agent of tool call `id` in the right pane, where it can be watched beside the conversation.
+fn open_agent(s: Pane, id: &str) -> Element {
+    let id = id.to_owned();
+    tooltip(
+        button(ButtonVariant::Ghost, ButtonSize::IconSm)
+            .named("open-agent")
+            .child(icon(Icon::ExternalLink).size(12.0))
+            .on_click(move |_| s.agent_open.set(Some(id.clone()))),
+        text("Open agent"),
+    )
+    .into_element()
 }
 
 fn tool_body(cx: &Cx, key: &str, body: &ToolBody, result: Option<&ToolResult>, children: &[Item]) -> Div {
@@ -265,7 +338,7 @@ fn card_box(accent: Color, glyph: Icon, title: impl Into<String>) -> Div {
 }
 
 fn answer(cx: &Cx, req: impl FnOnce(SessionId) -> Request) {
-    send_open(&cx.app, req);
+    send_open(&cx.app, cx.pane, req);
 }
 
 fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element {

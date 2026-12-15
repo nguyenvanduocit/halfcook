@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod account_pool;
+mod agent_pane;
 mod app;
 mod attach_images;
 mod conversation;
@@ -10,10 +11,13 @@ mod diff;
 mod discover;
 mod hosts;
 mod items;
+mod message_actions;
 mod net;
 mod notify;
 mod notify_rules;
+mod panes;
 mod present;
+mod session_details;
 mod settings;
 mod sidebar;
 mod view;

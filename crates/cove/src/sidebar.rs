@@ -10,7 +10,7 @@ use shadcn::{
 };
 
 use crate::app::{
-    App, HostView, ProjectView, archive_session, column, current_project, dot, new_project, new_session,
+    App, HostView, ProjectView, archive_session, column, current_project, dot, focused_session, new_project, new_session,
     open_session, row, status_color,
 };
 use crate::net::SignIn;
@@ -262,7 +262,7 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
 /// A session's row; a right click on it offers "Archive".
 fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element {
     let t = theme();
-    let open = app.s.open;
+    let st = app.s;
     let key = (host.to_owned(), r.key());
     let selected = key.clone();
     let a = app.clone();
@@ -284,7 +284,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         .background({
             let (accent, hover) = (t.sidebar_accent, t.sidebar_accent.opacity(0.5));
             move || {
-                if open.with(|o| o.as_ref() == Some(&selected)) {
+                if focused_session(st).as_ref() == Some(&selected) {
                     Some(accent)
                 } else {
                     hovered.get().then_some(hover)
@@ -293,7 +293,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         })
         .border_color({
             let (line, none) = (t.sidebar_border, Color::TRANSPARENT);
-            move || if open.with(|o| o.as_ref() == Some(&selected2)) { line } else { none }
+            move || if focused_session(st).as_ref() == Some(&selected2) { line } else { none }
         })
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
         .child(session_glyph())

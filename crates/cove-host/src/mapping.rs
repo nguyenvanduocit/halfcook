@@ -1,6 +1,6 @@
 //! Claude Code SDK events → cove wire events.
 use claude_code_agent::{AgentEvent, TurnErrorKind};
-use cove_proto::{ErrorKind, EventKind, TaskInfo};
+use cove_proto::{ErrorKind, EventKind, TaskInfo, TaskKind};
 use serde_json::Value;
 
 /// The wire event for an SDK event, or `None` for events clients do not show.
@@ -47,6 +47,9 @@ pub fn map_event(e: &AgentEvent, host: &str) -> Option<EventKind> {
                     id: t.task_id.clone(),
                     description: t.description.clone(),
                     status: "running".into(),
+                    kind: TaskKind::from_sdk(&t.task_type),
+                    // Known from `task_started`; the session fills it in.
+                    tool_use_id: None,
                 })
                 .collect(),
         },

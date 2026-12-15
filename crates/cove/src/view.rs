@@ -121,6 +121,19 @@ impl Transcript {
         &self.header
     }
 
+    /// The tool call with `id`, including subagent calls; `None` when it is not in the loaded history.
+    pub fn tool(&self, id: &str) -> Option<&Item> {
+        let mut items = self.items.as_slice();
+        loop {
+            let item = items.iter().rev().find(|i| holds_tool(i, id))?;
+            match item {
+                Item::Tool { id: tid, .. } if tid == id => return Some(item),
+                Item::Tool { children, .. } => items = children,
+                _ => return None,
+            }
+        }
+    }
+
     /// Seq of the oldest event shown; `LoadBefore` asks for turns before it.
     #[must_use]
     pub fn first_seq(&self) -> Option<u64> {
@@ -216,7 +229,7 @@ fn holds_tool(item: &Item, id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cove_proto::SessionId;
+    use cove_proto::{SessionId, TaskKind};
     use serde_json::json;
 
     use super::*;
@@ -270,12 +283,14 @@ mod tests {
         let Item::Tool { id, result, .. } = &children[1] else { panic!("{children:?}") };
         assert_eq!((id.as_str(), result.as_ref().map(|r| r.is_error)), ("t2", Some(false)));
         assert_eq!(t.items()[1], Item::Assistant { markdown: "after".into() });
+        assert!(matches!(t.tool("t2"), Some(Item::Tool { id, .. }) if id == "t2"), "a subagent's call is found");
+        assert!(t.tool("missing").is_none());
     }
 
     #[test]
     fn stopped_session_has_no_running_tasks() {
         let mut t = Transcript::default();
-        let task = TaskInfo { id: "t1".into(), description: "server".into(), status: "running".into() };
+        let task = TaskInfo { id: "t1".into(), description: "server".into(), status: "running".into(), kind: TaskKind::Shell, tool_use_id: None };
         t.apply(ev(1, EventKind::BackgroundTasks { tasks: vec![task] }));
         assert_eq!(t.header().running_tasks.len(), 1);
         t.apply(ev(2, EventKind::StatusChanged { status: SessionStatus::Stopped, account: None }));
