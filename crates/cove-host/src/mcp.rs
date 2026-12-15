@@ -44,8 +44,7 @@ fn addr(args: &Value, key: &str) -> Result<AgentAddr, AgentError> {
 }
 
 fn out<T: Serialize>(r: Result<T, AgentError>) -> ToolResult {
-    match r.and_then(|v| serde_json::to_value(v).map_err(|e| AgentError::BadInput(e.to_string())))
-    {
+    match r.and_then(|v| serde_json::to_value(v).map_err(|e| AgentError::BadInput(e.to_string()))) {
         Ok(v) => ToolResult::from_value(v),
         Err(e) => ToolResult::error(e.to_string()),
     }
@@ -271,9 +270,14 @@ async fn session_route(
     }
 }
 
-/// Serves the endpoint on `addr`; returns the bound address and the server task.
-pub async fn serve(
-    addr: SocketAddr,
+/// Binds the endpoint's listener, so its address is known before the daemon starts sessions.
+pub async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr).await
+}
+
+/// Serves the endpoint on `listener`; returns the bound address and the server task.
+pub fn serve(
+    listener: tokio::net::TcpListener,
     agents: Agents,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
     let ep = Endpoint {
@@ -284,7 +288,6 @@ pub async fn serve(
         .route("/mcp", post(host_route))
         .route("/mcp/{session}", post(session_route))
         .with_state(ep);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {

@@ -109,6 +109,7 @@ fn fixture(sim: &Simulator, fail: Option<&str>, scan: Option<u32>, idle: Duratio
         idle,
         host_name: "testhost".into(),
         pushes: pushes_tx,
+        mcp_base: None,
     });
     Fixture {
         state,

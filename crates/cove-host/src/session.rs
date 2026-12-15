@@ -48,6 +48,8 @@ pub struct HostCtx {
     /// This machine's name, used in messages that tell the owner where to act.
     pub host_name: String,
     pub pushes: broadcast::Sender<ControlPush>,
+    /// Base URL of the agents' MCP endpoint (`http://127.0.0.1:7444`); `None` gives sessions no MCP server.
+    pub mcp_base: Option<String>,
 }
 
 impl HostCtx {
@@ -707,7 +709,22 @@ impl Actor {
                 rx.await.unwrap_or_else(|_| ElicitationResponse::cancel())
             }
         });
+        let (extra_args, allowed_tools) = match &self.ctx.mcp_base {
+            Some(base) => {
+                let config = serde_json::json!({ "mcpServers": { crate::mcp::SERVER: {
+                    "type": "http",
+                    "url": format!("{base}/mcp/{}", self.id),
+                }}});
+                (
+                    vec!["--mcp-config".to_owned(), config.to_string()],
+                    vec![format!("mcp__{}", crate::mcp::SERVER)],
+                )
+            }
+            None => (vec![], vec![]),
+        };
         let opts = SessionOptions {
+            extra_args,
+            allowed_tools,
             cwd: Some(project.path.into()),
             resume,
             permission_mode: Some(to_sdk_mode(self.mode)),

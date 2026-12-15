@@ -118,6 +118,14 @@ impl DaemonHandle {
 /// the tailnet node up (the tailnet listener starts once the node is signed in).
 pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     let store = Store::open(&cfg.state_dir)?;
+    let mcp_listener = match cfg.mcp_addr {
+        Some(addr) => Some(crate::mcp::bind(addr).await?),
+        None => None,
+    };
+    let mcp_base = match &mcp_listener {
+        Some(l) => Some(format!("http://{}", l.local_addr()?)),
+        None => None,
+    };
     let (pushes, _) = broadcast::channel(256);
     let ctx = Arc::new(HostCtx {
         store: Arc::new(Mutex::new(store)),
@@ -129,6 +137,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         idle: cfg.idle,
         host_name: cfg.host_name.clone(),
         pushes,
+        mcp_base,
     });
     let daemon = Arc::new_cyclic(|me| Daemon {
         me: me.clone(),
@@ -156,10 +165,11 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     if daemon.node_name.is_some() {
         daemon.start_tailnet(None).await?;
     }
-    let mcp = match cfg.mcp_addr {
-        Some(addr) => Some(
-            crate::mcp::serve(addr, crate::agents::Agents::new(Arc::downgrade(&daemon))).await?,
-        ),
+    let mcp = match mcp_listener {
+        Some(listener) => Some(crate::mcp::serve(
+            listener,
+            crate::agents::Agents::new(Arc::downgrade(&daemon)),
+        )?),
         None => None,
     };
     Ok(DaemonHandle {

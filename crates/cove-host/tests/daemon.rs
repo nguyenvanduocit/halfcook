@@ -319,3 +319,76 @@ async fn deliver_queues_a_prompt_with_from_line() {
     );
     daemon.stop().await;
 }
+
+/// Records every `SessionOptions` it launches with, then runs the simulator.
+struct Recording(Simulator, Arc<std::sync::Mutex<Vec<SessionOptions>>>);
+
+#[async_trait]
+impl Launcher for Recording {
+    async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError> {
+        self.1.lock().unwrap().push(opts.clone());
+        self.0
+            .connect(opts, Initialize::default())
+            .await
+            .map_err(|e| LaunchError(e.to_string()))
+    }
+}
+
+async fn launched_with(mcp_addr: Option<std::net::SocketAddr>) -> (SessionId, SessionOptions) {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let sim = Simulator::new(Script::new().turn(Turn::reply("ok")));
+    let daemon = cove_host::daemon::start(DaemonConfig {
+        state_dir: state.path().to_owned(),
+        launcher: Arc::new(Recording(sim, seen.clone())),
+        procscan: Arc::new(NoScan),
+        env: vec![],
+        idle: Duration::from_secs(3600),
+        host_name: "testhost".into(),
+        node_name: None,
+        discovery: cove_host::peers::Discovery::Fixed(vec![]),
+        mcp_addr,
+    })
+    .await
+    .unwrap();
+    let client = Resilient::start(Dialer::local(cove_net::host_socket(state.path())));
+    let session = new_session(&client.control().await.unwrap(), work.path()).await;
+    let mut rx = client.attach(session.clone(), AttachFrom::Seq { seq: 1 });
+    client
+        .call(Request::Prompt {
+            session: session.clone(),
+            text: "a".into(),
+            images: vec![],
+        })
+        .await
+        .unwrap();
+    while !matches!(next(&mut rx).await.kind, EventKind::Text { .. }) {}
+    let opts = seen.lock().unwrap().first().cloned().expect("launched");
+    daemon.stop().await;
+    (session, opts)
+}
+
+#[tokio::test]
+async fn sessions_get_the_cove_mcp_server() {
+    let (session, opts) = launched_with(Some(([127, 0, 0, 1], 0).into())).await;
+    let at = opts
+        .extra_args
+        .iter()
+        .position(|a| a == "--mcp-config")
+        .expect("--mcp-config");
+    let config: serde_json::Value = serde_json::from_str(&opts.extra_args[at + 1]).unwrap();
+    assert_eq!(config["mcpServers"]["cove"]["type"], "http");
+    let url = config["mcpServers"]["cove"]["url"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert!(url.ends_with(&format!("/mcp/{session}")), "{url}");
+    assert!(
+        opts.allowed_tools.iter().any(|t| t == "mcp__cove"),
+        "{:?}",
+        opts.allowed_tools
+    );
+
+    let (_, opts) = launched_with(None).await;
+    assert!(!opts.extra_args.iter().any(|a| a == "--mcp-config"));
+    assert!(!opts.allowed_tools.iter().any(|t| t == "mcp__cove"));
+}
