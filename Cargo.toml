@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cove-proto", "crates/cove-net", "crates/cove-host"]
+members = ["crates/cove-proto", "crates/cove-net", "crates/cove-host", "crates/cove"]
 
 [workspace.package]
 edition = "2024"

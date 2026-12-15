@@ -190,6 +190,10 @@ pub enum Request {
         session: SessionId,
         model: Option<String>,
     },
+    /// Sub-folders of `path` on the host (its home folder when `None`), for the project picker.
+    ListFolders {
+        path: Option<String>,
+    },
     /// Local (unix socket) callers only.
     NodeStatus,
     /// Local callers only. The key travels inside the socket, never on argv.
@@ -266,6 +270,15 @@ pub enum Response {
     },
     Node {
         node: NodeState,
+    },
+    Folders {
+        /// The folder listed, absolute.
+        path: String,
+        parent: Option<String>,
+        /// Names of its sub-folders, sorted; hidden ones left out.
+        folders: Vec<String>,
+        /// Folders already used with Claude Code on the host, newest first (only when `path` was `None`).
+        recent: Vec<String>,
     },
     Error {
         code: ErrorCode,

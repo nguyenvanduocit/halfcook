@@ -508,6 +508,10 @@ impl Daemon {
             Request::SetModel { session, model } => {
                 done(self.handle(&session)?.set_model(model).await)
             }
+            Request::ListFolders { path } => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                crate::folders::list(path.as_deref(), &home).map_err(|e| error(ErrorCode::InvalidPath, e))?
+            }
             Request::NodeStatus => Response::Node {
                 node: self.node_state().await,
             },

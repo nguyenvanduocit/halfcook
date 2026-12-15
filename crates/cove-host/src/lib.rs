@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod daemon;
 pub mod envcap;
+pub mod folders;
 pub mod eventlog;
 pub mod images;
 pub mod launchd;

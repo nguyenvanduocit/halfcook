@@ -1,0 +1,291 @@
+//! Background networking: the client's Tailscale node and one reconnecting connection per host, on a tokio
+//! runtime in its own thread. The UI sends [`Cmd`]s and hears [`Note`]s.
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cove_net::{AuthState, Dialer, Node, Resilient};
+use cove_proto::{
+    AttachFrom, ControlPush, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
+    SessionStatus,
+};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+/// Turns of history fetched on open and per "load earlier".
+const TURNS: u32 = 20;
+
+/// What the UI asks of the network.
+#[derive(Debug)]
+pub enum Cmd {
+    AddHost(String),
+    CreateProject { host: String, name: String, path: String, create_dir: bool },
+    CreateSession { host: String, project: ProjectId },
+    /// Stream this session's events (the last turns first); the previously open one stops streaming.
+    Open { host: String, session: SessionId },
+    LoadBefore { host: String, session: SessionId, before_seq: u64 },
+    /// A request answered by `Ok` or an error: prompt, interrupt, answers, mode.
+    Send { host: String, req: Request },
+}
+
+/// The client node's sign-in state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignIn {
+    Starting(String),
+    NeedsLogin { node: String, url: String },
+    Authorized(String),
+    /// A local host through its unix socket: no Tailscale node.
+    Local,
+    Failed(String),
+}
+
+/// What the network tells the UI.
+#[derive(Debug)]
+pub enum Note {
+    SignIn(SignIn),
+    Connected { host: String, up: bool },
+    Projects { host: String, projects: Vec<Project> },
+    Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
+    Status { host: String, session: SessionId, title: String, status: SessionStatus },
+    /// The answer to `CreateProject`: the host's error text, or none when it was made.
+    ProjectCreated { host: String, error: Option<String> },
+    SessionCreated { host: String, session: SessionInfo },
+    Event { host: String, ev: SessionEvent },
+    Older { host: String, session: SessionId, events: Vec<SessionEvent> },
+    /// A request failed; the text says which and why.
+    Failed(String),
+}
+
+type Notify = Arc<dyn Fn(Note) + Send + Sync>;
+
+/// Starts the network thread. `local`: the unix socket of a host on this machine (dev and tests), used instead
+/// of Tailscale as the one host `local`.
+pub fn start(
+    local: Option<PathBuf>,
+    hosts: Vec<String>,
+    rx: mpsc::UnboundedReceiver<Cmd>,
+    notify: impl Fn(Note) + Send + Sync + 'static,
+) {
+    let notify: Notify = Arc::new(notify);
+    let n = notify.clone();
+    let spawned = std::thread::Builder::new().name("cove-net".into()).spawn(move || {
+        match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+            Ok(rt) => rt.block_on(run(local, hosts, rx, n)),
+            Err(e) => n(Note::SignIn(SignIn::Failed(format!("network runtime: {e}")))),
+        }
+    });
+    if let Err(e) = spawned {
+        notify(Note::SignIn(SignIn::Failed(format!("network thread: {e}"))));
+    }
+}
+
+struct Net {
+    notify: Notify,
+    hosts: HashMap<String, Resilient>,
+    /// The open session's event stream.
+    attached: Option<JoinHandle<()>>,
+}
+
+async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
+    let mut net = Net { notify: notify.clone(), hosts: HashMap::new(), attached: None };
+    let dial: Box<dyn Fn(&str) -> Dialer + Send> = match local {
+        Some(socket) => {
+            notify(Note::SignIn(SignIn::Local));
+            Box::new(move |_| Dialer::Unix(socket.clone()))
+        }
+        None => match sign_in(&notify).await {
+            Some(node) => Box::new(move |h| Dialer::Tailnet(node.clone(), h.to_owned())),
+            None => return,
+        },
+    };
+    for h in hosts {
+        net.connect(&h, dial(&h));
+    }
+    while let Some(cmd) = rx.recv().await {
+        if let Cmd::AddHost(h) = &cmd {
+            if !net.hosts.contains_key(h) {
+                net.connect(h, dial(h));
+            }
+            continue;
+        }
+        net.handle(cmd);
+    }
+}
+
+/// Starts the node and waits until it is signed in, telling the UI the sign-in URL meanwhile.
+async fn sign_in(notify: &Notify) -> Option<Arc<Node>> {
+    let name = crate::present::client_node_name(&machine_name());
+    notify(Note::SignIn(SignIn::Starting(name.clone())));
+    let node = match Node::start(&crate::hosts::state_dir(), &name, None).await {
+        Ok(n) => Arc::new(n),
+        Err(e) => {
+            notify(Note::SignIn(SignIn::Failed(format!("starting {name}: {e}"))));
+            return None;
+        }
+    };
+    let mut shown: Option<String> = None;
+    loop {
+        match node.auth_state().await {
+            Ok(AuthState::Authorized) => break,
+            Ok(AuthState::NeedsLogin(url)) => {
+                let url = url.to_string();
+                if shown.as_ref() != Some(&url) {
+                    notify(Note::SignIn(SignIn::NeedsLogin { node: name.clone(), url: url.clone() }));
+                    shown = Some(url);
+                }
+            }
+            Err(e) => notify(Note::SignIn(SignIn::Failed(format!("{name}: {e}")))),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    notify(Note::SignIn(SignIn::Authorized(name)));
+    Some(node)
+}
+
+/// This Mac's local host name (`scutil --get LocalHostName`), else `hostname -s`.
+fn machine_name() -> String {
+    let out = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    out("scutil", &["--get", "LocalHostName"]).or_else(|| out("hostname", &["-s"])).unwrap_or_else(|| "mac".to_owned())
+}
+
+impl Net {
+    fn connect(&mut self, host: &str, dialer: Dialer) {
+        let r = Resilient::start(dialer);
+        self.hosts.insert(host.to_owned(), r.clone());
+        let (h, notify) = (host.to_owned(), self.notify.clone());
+        let mut connected = r.connected();
+        let lister = r.clone();
+        tokio::spawn(async move {
+            loop {
+                let up = connected.borrow_and_update().is_some();
+                notify(Note::Connected { host: h.clone(), up });
+                if up {
+                    refresh(&lister, &h, &notify).await;
+                }
+                if connected.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (h, notify) = (host.to_owned(), self.notify.clone());
+        let mut pushes = r.pushes();
+        tokio::spawn(async move {
+            loop {
+                match pushes.recv().await {
+                    Ok(ControlPush::SessionsChanged { project }) => list_sessions(&r, &h, project, &notify).await,
+                    Ok(ControlPush::StatusChanged { session, title, status, .. }) => {
+                        notify(Note::Status { host: h.clone(), session, title, status });
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        let host = match &cmd {
+            Cmd::AddHost(h) => h,
+            Cmd::CreateProject { host, .. }
+            | Cmd::CreateSession { host, .. }
+            | Cmd::Open { host, .. }
+            | Cmd::LoadBefore { host, .. }
+            | Cmd::Send { host, .. } => host,
+        }
+        .clone();
+        let Some(r) = self.hosts.get(&host).cloned() else {
+            (self.notify)(Note::Failed(format!("{host}: not a known host")));
+            return;
+        };
+        let notify = self.notify.clone();
+        match cmd {
+            Cmd::AddHost(_) => {}
+            Cmd::CreateProject { name, path, create_dir, .. } => {
+                tokio::spawn(async move {
+                    let error = r.call(Request::CreateProject { name, path, create_dir }).await.err().map(|e| e.to_string());
+                    let made = error.is_none();
+                    notify(Note::ProjectCreated { host: host.clone(), error });
+                    if made {
+                        refresh(&r, &host, &notify).await;
+                    }
+                });
+            }
+            Cmd::CreateSession { project, .. } => {
+                tokio::spawn(async move {
+                    match r.call(Request::CreateSession { project: project.clone(), title: None }).await {
+                        Ok(Response::Session { session }) => {
+                            notify(Note::SessionCreated { host: host.clone(), session });
+                            list_sessions(&r, &host, project, &notify).await;
+                        }
+                        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+                        Err(e) => notify(Note::Failed(format!("{host}: new session: {e}"))),
+                    }
+                });
+            }
+            Cmd::Open { session, .. } => {
+                if let Some(old) = self.attached.take() {
+                    old.abort();
+                }
+                let mut events = r.attach(session, AttachFrom::Tail { turns: TURNS });
+                self.attached = Some(tokio::spawn(async move {
+                    while let Some(ev) = events.recv().await {
+                        notify(Note::Event { host: host.clone(), ev });
+                    }
+                }));
+            }
+            Cmd::LoadBefore { session, before_seq, .. } => {
+                tokio::spawn(async move {
+                    let req = Request::LoadBefore { session: session.clone(), before_seq, turns: TURNS };
+                    match r.call(req).await {
+                        Ok(Response::Events { events }) => notify(Note::Older { host, session, events }),
+                        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+                        Err(e) => {
+                            notify(Note::Failed(format!("{host}: earlier history: {e}")));
+                            notify(Note::Older { host, session, events: vec![] });
+                        }
+                    }
+                });
+            }
+            Cmd::Send { req, .. } => {
+                tokio::spawn(async move {
+                    if let Err(e) = r.call(req).await {
+                        notify(Note::Failed(format!("{host}: {e}")));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Lists a host's projects and each project's sessions.
+async fn refresh(r: &Resilient, host: &str, notify: &Notify) {
+    match r.call(Request::ListProjects).await {
+        Ok(Response::Projects { projects }) => {
+            let ids: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
+            notify(Note::Projects { host: host.to_owned(), projects });
+            for id in ids {
+                list_sessions(r, host, id, notify).await;
+            }
+        }
+        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+        Err(e) => notify(Note::Failed(format!("{host}: projects: {e}"))),
+    }
+}
+
+async fn list_sessions(r: &Resilient, host: &str, project: ProjectId, notify: &Notify) {
+    match r.call(Request::ListSessions { project: project.clone(), include_archived: false }).await {
+        Ok(Response::Sessions { sessions }) => notify(Note::Sessions { host: host.to_owned(), project, sessions }),
+        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+        Err(e) => notify(Note::Failed(format!("{host}: sessions: {e}"))),
+    }
+}
