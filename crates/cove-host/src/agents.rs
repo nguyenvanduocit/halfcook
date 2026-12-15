@@ -25,7 +25,7 @@ pub enum AgentError {
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
-    BadAddress(String),
+    BadInput(String),
     #[error("{1}")]
     Host(ErrorCode, String),
 }
@@ -85,7 +85,7 @@ pub struct Agents {
 fn session_of(addr: &AgentAddr) -> Result<SessionId, AgentError> {
     addr.session
         .clone()
-        .ok_or_else(|| AgentError::BadAddress(format!("{addr} names a host, not a session")))
+        .ok_or_else(|| AgentError::BadInput(format!("{addr} names a host, not a session")))
 }
 
 fn unexpected(r: &Response) -> AgentError {

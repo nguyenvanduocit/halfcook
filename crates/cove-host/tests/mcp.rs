@@ -1,0 +1,265 @@
+//! The agents' MCP endpoint over real HTTP, the way Claude Code's `http` transport calls it.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use claude_code_agent::simulator::{Script, Simulator, Turn};
+use claude_code_agent::{Initialize, Session, SessionOptions};
+use cove_host::daemon::{DaemonConfig, DaemonHandle};
+use cove_host::launcher::{LaunchError, Launcher};
+use cove_host::peers::Discovery;
+use cove_host::procscan::ProcScan;
+use cove_net::{Dialer, Resilient};
+use cove_proto::{AttachFrom, EventKind, PermissionMode, Request, Response, SessionId};
+use serde_json::{Value, json};
+
+struct SimLauncher(Simulator);
+
+#[async_trait]
+impl Launcher for SimLauncher {
+    async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError> {
+        self.0
+            .connect(opts, Initialize::default())
+            .await
+            .map_err(|e| LaunchError(e.to_string()))
+    }
+}
+
+struct NoScan;
+
+impl ProcScan for NoScan {
+    fn claude_holding(&self, _claude_session_id: &str) -> Option<u32> {
+        None
+    }
+}
+
+async fn start(state: &Path, script: Script) -> (DaemonHandle, SocketAddr) {
+    let daemon = cove_host::daemon::start(DaemonConfig {
+        state_dir: state.to_owned(),
+        launcher: Arc::new(SimLauncher(Simulator::new(script))),
+        procscan: Arc::new(NoScan),
+        env: vec![],
+        idle: Duration::from_secs(3600),
+        host_name: "testhost".into(),
+        node_name: None,
+        discovery: Discovery::Fixed(vec![]),
+        mcp_addr: Some(([127, 0, 0, 1], 0).into()),
+    })
+    .await
+    .unwrap();
+    let addr = daemon.mcp_addr().expect("mcp endpoint");
+    (daemon, addr)
+}
+
+async fn new_session(client: &Resilient, work: &Path) -> SessionId {
+    let Response::Project { project } = client
+        .call(Request::CreateProject {
+            name: "app".into(),
+            path: work.to_str().unwrap().into(),
+            create_dir: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("no project")
+    };
+    let Response::Session { session } = client
+        .call(Request::CreateSession {
+            project: project.id,
+            title: None,
+            mode: PermissionMode::Default,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("no session")
+    };
+    session.id
+}
+
+async fn post(url: &str, body: Value) -> (u16, Option<Value>) {
+    let r = reqwest::Client::new()
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let text = r.text().await.unwrap();
+    (status, serde_json::from_str(&text).ok())
+}
+
+fn call(id: u64, tool: &str, args: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}})
+}
+
+async fn first_prompt(client: &Resilient, session: &SessionId) -> String {
+    let mut rx = client.attach(session.clone(), AttachFrom::Seq { seq: 1 });
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("event in time")
+            .expect("stream open");
+        if let EventKind::UserPrompt { text, .. } = ev.kind {
+            return text;
+        }
+    }
+}
+
+struct Fixture {
+    _state: tempfile::TempDir,
+    _work: tempfile::TempDir,
+    daemon: DaemonHandle,
+    base: String,
+    client: Resilient,
+    s1: SessionId,
+    s2: SessionId,
+}
+
+async fn fixture() -> Fixture {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (daemon, addr) = start(state.path(), Script::new().fallback(Turn::reply("ok"))).await;
+    let client = Resilient::start(Dialer::local(cove_net::host_socket(state.path())));
+    let s1 = new_session(&client, work.path()).await;
+    let s2 = new_session(&client, work.path()).await;
+    Fixture {
+        _state: state,
+        _work: work,
+        daemon,
+        base: format!("http://{addr}/mcp"),
+        client,
+        s1,
+        s2,
+    }
+}
+
+#[tokio::test]
+async fn lists_all_tools() {
+    let f = fixture().await;
+    let url = format!("{}/{}", f.base, f.s1);
+    let (code, body) = post(
+        &url,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body.unwrap()["result"]["serverInfo"]["name"], "cove");
+    let (_, body) = post(&url, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let mut names: Vec<String> = body.unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "create_session",
+            "hosts",
+            "interrupt",
+            "projects",
+            "result",
+            "send",
+            "sessions",
+            "status",
+            "transcript",
+            "wait",
+            "whoami"
+        ]
+    );
+    f.daemon.stop().await;
+}
+
+#[tokio::test]
+async fn send_through_mcp_stamps_the_session() {
+    let f = fixture().await;
+    let url = format!("{}/{}", f.base, f.s1);
+    let (code, body) = post(
+        &url,
+        call(
+            1,
+            "send",
+            json!({"to": format!("testhost/{}", f.s2), "text": "hi"}),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_ne!(body.unwrap()["result"]["isError"], true);
+    assert_eq!(
+        first_prompt(&f.client, &f.s2).await,
+        format!("From: testhost/{}\n\nhi", f.s1)
+    );
+    f.daemon.stop().await;
+}
+
+#[tokio::test]
+async fn bare_endpoint_stamps_host_only() {
+    let f = fixture().await;
+    let (code, _) = post(
+        &f.base,
+        call(
+            1,
+            "send",
+            json!({"to": format!("testhost/{}", f.s2), "text": "hi"}),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(first_prompt(&f.client, &f.s2).await, "From: testhost\n\nhi");
+    f.daemon.stop().await;
+}
+
+#[tokio::test]
+async fn bad_input_is_a_tool_error() {
+    let f = fixture().await;
+    let url = format!("{}/{}", f.base, f.s1);
+    for args in [
+        json!({"to": "nope/", "text": "x"}),
+        json!({"to": "testhost/missing", "text": "x"}),
+        json!({"text": "x"}),
+    ] {
+        let (code, body) = post(&url, call(1, "send", args.clone())).await;
+        assert_eq!(code, 200, "{args}");
+        assert_eq!(body.unwrap()["result"]["isError"], true, "{args}");
+    }
+    let (code, body) = post(&url, call(2, "no_such_tool", json!({}))).await;
+    assert_eq!(code, 200);
+    assert_eq!(body.unwrap()["error"]["code"], -32602);
+    f.daemon.stop().await;
+}
+
+#[tokio::test]
+async fn notification_gets_202() {
+    let f = fixture().await;
+    let (code, body) = post(
+        &f.base,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+    assert_eq!(code, 202);
+    assert!(body.is_none());
+    f.daemon.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_session_route_is_404() {
+    let f = fixture().await;
+    let (code, _) = post(
+        &format!("{}/nope", f.base),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    assert_eq!(code, 404);
+    f.daemon.stop().await;
+}

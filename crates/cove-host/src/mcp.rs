@@ -1,0 +1,296 @@
+//! The agents' tools as an MCP server over HTTP on loopback: `POST /mcp/{session}` acts as that
+//! session of this host, `POST /mcp` as the host itself (clients that are not cove sessions).
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use claude_code_agent::{SdkMcpServer, SdkTool, ToolDef, ToolResult};
+use cove_proto::{AgentAddr, PermissionMode, ProjectId, SessionId, SessionStatus};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::task::JoinHandle;
+
+use crate::agents::{AgentError, Agents};
+
+/// MCP server name: Claude sees the tools as `mcp__cove__<tool>`.
+pub const SERVER: &str = "cove";
+/// Default and longest `wait`, in seconds.
+const WAIT_DEFAULT_S: u64 = 60;
+const WAIT_MAX_S: u64 = 600;
+
+fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T, AgentError> {
+    let v = args.get(key).cloned().unwrap_or(Value::Null);
+    serde_json::from_value(v).map_err(|e| AgentError::BadInput(format!("argument {key}: {e}")))
+}
+
+fn opt<T: DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>, AgentError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => arg(args, key).map(Some),
+    }
+}
+
+fn addr(args: &Value, key: &str) -> Result<AgentAddr, AgentError> {
+    let s: String = arg(args, key)?;
+    AgentAddr::from_str(&s).map_err(|e| AgentError::BadInput(e.to_string()))
+}
+
+fn out<T: Serialize>(r: Result<T, AgentError>) -> ToolResult {
+    match r.and_then(|v| serde_json::to_value(v).map_err(|e| AgentError::BadInput(e.to_string())))
+    {
+        Ok(v) => ToolResult::from_value(v),
+        Err(e) => ToolResult::error(e.to_string()),
+    }
+}
+
+fn def(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolDef {
+    ToolDef {
+        name: name.into(),
+        description: description.into(),
+        input_schema: Some(
+            json!({ "type": "object", "properties": properties, "required": required }),
+        ),
+        ..ToolDef::default()
+    }
+}
+
+/// Registers one tool whose handler gets the agents, the caller's address and the arguments.
+fn tool<F, Fut, T>(agents: &Agents, me: &AgentAddr, def: ToolDef, f: F) -> SdkTool
+where
+    F: Fn(Agents, AgentAddr, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T, AgentError>> + Send + 'static,
+    T: Serialize,
+{
+    let (agents, me) = (agents.clone(), me.clone());
+    let f = Arc::new(f);
+    SdkTool::new(def, move |args| {
+        let (agents, me, f) = (agents.clone(), me.clone(), f.clone());
+        async move { out(f(agents, me, args).await) }
+    })
+}
+
+/// The `cove` tool server acting as `me`.
+#[must_use]
+pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
+    let host = json!({ "type": "string", "description": "A cove host name, as `hosts` lists it" });
+    let target = json!({ "type": "string", "description": "A session address: <host>/<session>" });
+    SdkMcpServer::new(SERVER)
+        .tool(tool(
+            agents,
+            me,
+            def("whoami", "Your own address (<host>/<session>), host, project and title.", json!({}), &[]),
+            |a, me, _| async move { a.whoami(&me).await },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("hosts", "Every cove host: this one and the others found on the tailnet, with whether each answers.", json!({}), &[]),
+            |a, _, _| async move { a.hosts().await },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("projects", "The projects of a host.", json!({ "host": host }), &["host"]),
+            |a, _, args| async move { a.projects(&arg::<String>(&args, "host")?).await },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "sessions",
+                "Sessions of a host with title and status; every project when `project` is omitted.",
+                json!({ "host": host, "project": { "type": "string" }, "include_archived": { "type": "boolean" } }),
+                &["host"],
+            ),
+            |a, _, args| async move {
+                let host: String = arg(&args, "host")?;
+                let project = opt::<String>(&args, "project")?.map(ProjectId);
+                let archived = opt::<bool>(&args, "include_archived")?.unwrap_or(false);
+                a.sessions(&host, project, archived).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "create_session",
+                "Creates a session in a project of a host and returns its address.",
+                json!({
+                    "host": host, "project": { "type": "string" }, "title": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["default", "accept_edits", "plan", "bypass_permissions"] }
+                }),
+                &["host", "project"],
+            ),
+            |a, _, args| async move {
+                let host: String = arg(&args, "host")?;
+                let project = ProjectId(arg(&args, "project")?);
+                let mode = opt::<PermissionMode>(&args, "mode")?.unwrap_or_default();
+                a.create_session(&host, project, opt(&args, "title")?, mode)
+                    .await
+                    .map(|addr| json!({ "address": addr.to_string() }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "send",
+                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`: at once if the session is idle, after its current turn otherwise. Returns only that it was accepted; nothing comes back. Read the session or wait for it to send you something.",
+                json!({ "to": target, "text": { "type": "string" } }),
+                &["to", "text"],
+            ),
+            |a, me, args| async move {
+                let to = addr(&args, "to")?;
+                let text: String = arg(&args, "text")?;
+                a.send(&me, &to, &text).await.map(|()| json!({ "accepted": true }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("status", "A session's status (idle, running, waiting_for_user, stopped), title and project.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.status(&addr(&args, "target")?).await },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "wait",
+                "Returns when the session's status is one of `until` (default: anything but running), or after `timeout_s` seconds (default 60, at most 600).",
+                json!({
+                    "target": target,
+                    "until": { "type": "array", "items": { "type": "string", "enum": ["idle", "running", "waiting_for_user", "stopped"] } },
+                    "timeout_s": { "type": "integer", "minimum": 1 }
+                }),
+                &["target"],
+            ),
+            |a, _, args| async move {
+                let target = addr(&args, "target")?;
+                let until = opt::<Vec<SessionStatus>>(&args, "until")?.unwrap_or_default();
+                let secs = opt::<u64>(&args, "timeout_s")?.unwrap_or(WAIT_DEFAULT_S).clamp(1, WAIT_MAX_S);
+                a.wait(&target, until, Duration::from_secs(secs)).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("result", "The assistant text of a session's last turn.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.result(&addr(&args, "target")?).await },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "transcript",
+                "A session's recent turns as text. Pass the returned `before_seq` back for older turns.",
+                json!({ "target": target, "turns": { "type": "integer", "minimum": 1 }, "before_seq": { "type": "integer" } }),
+                &["target"],
+            ),
+            |a, _, args| async move {
+                let turns = opt::<u32>(&args, "turns")?.unwrap_or(1).max(1);
+                a.transcript(&addr(&args, "target")?, turns, opt(&args, "before_seq")?).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("interrupt", "Stops a session's running turn. Its queued prompts, including messages others sent it, are dropped.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.interrupt(&addr(&args, "target")?).await.map(|()| json!({ "interrupted": true })) },
+        ))
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    agents: Agents,
+    /// One server per caller address, so `notifications/cancelled` reaches the call it names.
+    servers: Arc<Mutex<HashMap<AgentAddr, SdkMcpServer>>>,
+}
+
+impl Endpoint {
+    fn server(&self, me: &AgentAddr) -> SdkMcpServer {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        servers
+            .entry(me.clone())
+            .or_insert_with(|| tools(&self.agents, me))
+            .clone()
+    }
+
+    async fn answer(&self, me: AgentAddr, message: Value) -> Response {
+        let reply = self.server(&me).handle(&message).await;
+        if message.get("id").is_none() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        Json(reply).into_response()
+    }
+}
+
+async fn host_route(State(ep): State<Endpoint>, Json(message): Json<Value>) -> Response {
+    match ep.agents.self_name().await {
+        Ok(host) => {
+            ep.answer(
+                AgentAddr {
+                    host,
+                    session: None,
+                },
+                message,
+            )
+            .await
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn session_route(
+    State(ep): State<Endpoint>,
+    Path(session): Path<String>,
+    Json(message): Json<Value>,
+) -> Response {
+    let host = match ep.agents.self_name().await {
+        Ok(h) => h,
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
+    let me = AgentAddr {
+        host,
+        session: Some(SessionId(session)),
+    };
+    match ep.agents.status(&me).await {
+        Ok(_) => ep.answer(me, message).await,
+        Err(AgentError::NotFound(m)) => (StatusCode::NOT_FOUND, m).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+/// Serves the endpoint on `addr`; returns the bound address and the server task.
+pub async fn serve(
+    addr: SocketAddr,
+    agents: Agents,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let ep = Endpoint {
+        agents,
+        servers: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let app = axum::Router::new()
+        .route("/mcp", post(host_route))
+        .route("/mcp/{session}", post(session_route))
+        .with_state(ep);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!(error = %e, "the agents' MCP endpoint stopped");
+        }
+    });
+    tracing::info!(%bound, "agents' MCP endpoint listening");
+    Ok((bound, task))
+}

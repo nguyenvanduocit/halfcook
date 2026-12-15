@@ -45,6 +45,8 @@ pub enum DaemonError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Net(#[from] NetError),
+    #[error("agents' MCP endpoint: {0}")]
+    Mcp(#[from] std::io::Error),
 }
 
 /// Path of the local control socket under `state_dir`.
@@ -83,6 +85,7 @@ pub struct Daemon {
 pub struct DaemonHandle {
     daemon: Arc<Daemon>,
     server: ServerHandle,
+    mcp: Option<(SocketAddr, JoinHandle<()>)>,
 }
 
 impl DaemonHandle {
@@ -92,7 +95,16 @@ impl DaemonHandle {
         crate::agents::Agents::new(Arc::downgrade(&self.daemon))
     }
 
+    /// Where the agents' MCP endpoint listens, when it runs.
+    #[must_use]
+    pub fn mcp_addr(&self) -> Option<SocketAddr> {
+        self.mcp.as_ref().map(|(a, _)| *a)
+    }
+
     pub async fn stop(self) {
+        if let Some((_, task)) = &self.mcp {
+            task.abort();
+        }
         self.server.stop();
         self.daemon.stop_tailnet().await;
         let handles: Vec<SessionHandle> = self.daemon.sessions().drain().map(|(_, h)| h).collect();
@@ -144,7 +156,17 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     if daemon.node_name.is_some() {
         daemon.start_tailnet(None).await?;
     }
-    Ok(DaemonHandle { daemon, server })
+    let mcp = match cfg.mcp_addr {
+        Some(addr) => Some(
+            crate::mcp::serve(addr, crate::agents::Agents::new(Arc::downgrade(&daemon))).await?,
+        ),
+        None => None,
+    };
+    Ok(DaemonHandle {
+        daemon,
+        server,
+        mcp,
+    })
 }
 
 /// Runs until SIGINT or SIGTERM (Ctrl+C, Ctrl+Break or the console closing on Windows).

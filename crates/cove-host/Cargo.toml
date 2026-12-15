@@ -24,11 +24,13 @@ cove-net.workspace = true
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rpassword = "7"
+axum = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
 claude-code-agent = { version = "0.14", features = ["simulator"] }
 tokio-tungstenite = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

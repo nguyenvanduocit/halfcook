@@ -14,6 +14,7 @@ pub mod images;
 pub mod launchd;
 pub mod launcher;
 pub mod mapping;
+pub mod mcp;
 pub mod peers;
 pub mod procscan;
 #[cfg(windows)]
