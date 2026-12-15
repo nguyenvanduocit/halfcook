@@ -11,7 +11,7 @@ mod notify_rules;
 mod present;
 mod view;
 
-fn main() {
+fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -20,5 +20,14 @@ fn main() {
         .init();
     // A host on this machine through its unix socket, instead of Tailscale (development and tests).
     let local = std::env::var_os("COVE_HOST_SOCKET").map(std::path::PathBuf::from);
-    gui::run("cove", move || app::setup(local), gui::RunOptions::default())
+    // Closing the window hides it and cove runs on, so notifications keep coming; a click on the Dock icon
+    // shows it again, ⌘Q quits.
+    let hooks = gui::window::WindowHooks { close: gui::window::CloseAction::Hide, ..Default::default() };
+    match gui::run_until_closed_with("cove", move || app::setup(local), gui::RunOptions::default(), hooks) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(%e, "the window could not run");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

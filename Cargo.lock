@@ -143,6 +143,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -870,7 +871,7 @@ dependencies = [
 [[package]]
 name = "chatcn"
 version = "0.1.0"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 dependencies = [
  "gui",
  "primitives",
@@ -2112,13 +2113,13 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
 name = "gui"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2160,7 +2161,7 @@ dependencies = [
 [[package]]
 name = "gui-display"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -2178,7 +2179,7 @@ dependencies = [
 [[package]]
 name = "gui-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 dependencies = [
  "gui",
  "miniz_oxide 0.9.1",
@@ -2189,7 +2190,7 @@ dependencies = [
 [[package]]
 name = "gui-tls"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 
 [[package]]
 name = "guillotiere"
@@ -2467,7 +2468,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -4519,7 +4520,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 [[package]]
 name = "primitives"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 dependencies = [
  "fixed_decimal",
  "gui",
@@ -5176,7 +5177,7 @@ dependencies = [
 [[package]]
 name = "shadcn"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43#cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=d3dae73370d5fe5a6833970fda2e51a110c608b8#d3dae73370d5fe5a6833970fda2e51a110c608b8"
 dependencies = [
  "gui",
  "gui-telemetry",
@@ -5538,7 +5539,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

@@ -18,9 +18,9 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 mac-usernotifications = "0.3"
 similar = "2"
-gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43" }
-shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43" }
-chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43" }
+gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "d3dae73370d5fe5a6833970fda2e51a110c608b8" }
+shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "d3dae73370d5fe5a6833970fda2e51a110c608b8" }
+chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "d3dae73370d5fe5a6833970fda2e51a110c608b8" }
 
 [dev-dependencies]
 tempfile = "3"

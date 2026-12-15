@@ -41,11 +41,15 @@ impl Dialer {
                 "localhost".to_owned(),
             ),
             Dialer::Tailnet(node, host) => {
+                let started = std::time::Instant::now();
                 let peer = node
                     .peer_by_name(host)
                     .await?
                     .ok_or_else(|| NetError::HostNotFound(host.clone()))?;
-                let stream = node.device().tcp_connect((peer.ipv4, PORT).into()).await?;
+                tracing::debug!(%host, ip = %peer.ipv4, %path, ms = started.elapsed().as_millis(), "dial: peer found, tcp connect");
+                let stream = node.device().tcp_connect((peer.ipv4, PORT).into()).await;
+                tracing::debug!(%host, %path, ms = started.elapsed().as_millis(), ok = stream.is_ok(), "dial: tcp connect ended");
+                let stream = stream?;
                 (Box::new(stream), format!("{host}:{PORT}"))
             }
         };
@@ -392,7 +396,11 @@ async fn supervise(
         if control.is_closed() {
             return;
         }
-        match Control::connect(&dialer).await {
+        let started = std::time::Instant::now();
+        tracing::debug!(attempt, "control connect: start");
+        let connected = Control::connect(&dialer).await;
+        tracing::debug!(attempt, ms = started.elapsed().as_millis(), ok = connected.is_ok(), "control connect: end");
+        match connected {
             Ok(c) => {
                 attempt = 0;
                 let c = Arc::new(c);
