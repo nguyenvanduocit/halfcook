@@ -23,6 +23,7 @@ sysinfo = "0.37"
 cove-net.workspace = true
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+rpassword = "7"
 
 [dev-dependencies]
 tempfile = "3"

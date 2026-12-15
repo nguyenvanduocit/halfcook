@@ -1,4 +1,4 @@
-//! Settings for pool membership. Only the host handles credentials.
+//! Per-host pool settings. Credentials never go on the shared control connection.
 use std::collections::{BTreeMap, BTreeSet};
 
 use gui::component::dynamic_view;
@@ -81,8 +81,7 @@ pub(crate) fn describe(
     rows
 }
 
-pub(crate) fn panel(s: State) -> Div {
-    let pool_host = Signal::new(THIS_MAC.to_owned());
+pub(crate) fn panel(s: State, host_name: String, isolated: bool) -> Div {
     let query = Signal::new(String::new());
     let selected = Signal::new(None::<(String, String)>);
     let t = theme();
@@ -94,50 +93,19 @@ pub(crate) fn panel(s: State) -> Div {
                 .text_size(13.0)
                 .text_color(t.muted_foreground),
         )
-        .child(dynamic_view(
-            move || {
-                (
-                    s.hosts.with(|hs| {
-                        hs.iter()
-                            .filter(|h| h.name == THIS_MAC || !h.pool.is_empty())
-                            .map(|h| h.name.clone())
-                            .collect::<Vec<_>>()
-                    }),
-                    pool_host.get(),
-                )
-            },
-            move |(hosts, active)| {
-                let mut tabs = row(6.0).overflow_x(Overflow::Scroll);
-                for host in hosts {
-                    let name = host.clone();
-                    let style = if host == active {
-                        ButtonVariant::Default
-                    } else {
-                        ButtonVariant::Outline
-                    };
-                    tabs = tabs.child(button(style, ButtonSize::Sm).child(host_label(host).to_owned()).on_click(
-                        move |_| {
-                            selected.set(None);
-                            pool_host.set(name.clone());
-                        },
-                    ));
-                }
-                tabs.into_element()
-            },
-        ))
         .child(input().model(query).placeholder("Search email or seat ID"))
         .child(dynamic_view(
             move || {
-                let host = pool_host.get();
+                let host = host_name.clone();
                 let pool = s.hosts.with(|hs| {
                     hs.iter()
                         .find(|h| h.name == host && h.up)
-                        .map(|h| (h.pool.clone(), h.accounts.clone()))
+                        .map(|h| (h.pool.clone(), h.accounts.clone(), h.platform.clone()))
                 });
                 (host, pool, query.get(), selected.get())
             },
             move |(host, pool, q, active)| {
-                let Some((summary, seats)) = pool else {
+                let Some((summary, seats, platform)) = pool else {
                     return text("Host disconnected. Reconnect to see its accounts.").into_element();
                 };
                 let q = q.trim().to_lowercase();
@@ -165,7 +133,7 @@ pub(crate) fn panel(s: State) -> Div {
                     && target == host
                     && seats.iter().any(|x| x.id == *id)
                 {
-                    body = body.child(setup(host, id, selected));
+                    body = body.child(setup(host, id, platform, isolated, selected));
                 }
                 let mut list = column(0.0)
                     .max_height(312.0)
@@ -215,70 +183,132 @@ pub(crate) fn panel(s: State) -> Div {
         ))
 }
 
-fn setup(host: &str, id: &str, selected: Signal<Option<(String, String)>>) -> Element {
-    let local = host == THIS_MAC;
-    let id = id.to_owned();
-    let copied = Signal::new(false);
-    let command = if local {
-        format!("claude setup-token && \"$HOME/.cargo/bin/cove-host\" account add -- {id}")
+fn setup(host: &str, id: &str, platform: &str, isolated: bool, selected: Signal<Option<(String, String)>>) -> Element {
+    let mut box_view = column(10.0)
+        .padding(14.0)
+        .border(1.0)
+        .border_color(theme().border)
+        .radius(10.0)
+        .child(
+            row(8.0)
+                .child(
+                    text(format!("Set up {id}"))
+                        .text_size(13.0)
+                        .font_weight(600)
+                        .flex_grow(1.0)
+                        .truncate(true),
+                )
+                .child(
+                    button(ButtonVariant::Ghost, ButtonSize::Xs)
+                        .child("Close")
+                        .on_click(move |_| selected.set(None)),
+                ),
+        );
+    if isolated {
+        return box_view
+            .child(text("Setup is disabled for a custom development socket."))
+            .into_element();
+    }
+    if host == THIS_MAC {
+        let entry = Signal::new(String::new());
+        let id = id.to_owned();
+        let saved = Signal::new(false);
+        box_view = box_view
+            .child(
+                text("Paste a Claude Code OAuth setup token for this account. Saving replaces its local token on this Mac.")
+                    .text_size(13.0),
+            )
+            .child(
+                row(8.0)
+                    .child(
+                        div().flex_grow(1.0).min_width(0.0).child(
+                            input()
+                                .input_type(gui::InputType::Password)
+                                .model(entry)
+                                .placeholder("OAuth setup token"),
+                        ),
+                    )
+                    .child(
+                        button(ButtonVariant::Default, ButtonSize::Sm)
+                            .child("Save on this Mac")
+                            .disabled(move || entry.with(|value| value.trim().is_empty()))
+                            .on_click(move |_| {
+                                let mut value = String::new();
+                                entry.update(|v| value = std::mem::take(v));
+                                saved.set(false);
+                                if value.trim().chars().any(char::is_whitespace)
+                                    || value.trim().is_empty()
+                                    || value.trim().starts_with(['{', '['])
+                                {
+                                    fail("Enter one setup token, without spaces or JSON.");
+                                    return;
+                                }
+                                match save_local(&id, value.trim()) {
+                                    Ok(()) => saved.set(true),
+                                    Err(_) => fail("Could not save the token. Check the local cove-host installation."),
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                gui::text_bound(move || {
+                    if saved.get() {
+                        "Saved locally. The host checks authorization on the next Claude launch.".to_owned()
+                    } else {
+                        "Need a new token? Run claude setup-token in Terminal.".to_owned()
+                    }
+                })
+                .text_size(12.0)
+                .text_color(theme().muted_foreground),
+            );
     } else {
-        format!(
-            "claude setup-token\nif ($LASTEXITCODE -eq 0) {{ & \"$HOME\\cove-bin\\cove-host.exe\" account add -- {id} }}"
-        )
-    };
-    let launch = command.clone();
-    let shell = if local { "Terminal" } else { "PowerShell" };
-    column(8.0).padding(12.0).border(1.0).border_color(theme().border).radius(10.0)
-        .child(row(8.0).child(text(format!("Set up {id}")).text_size(13.0).font_weight(600).flex_grow(1.0).truncate(true))
-            .child(button(ButtonVariant::Ghost,ButtonSize::Xs).child("Close").on_click(move |_|selected.set(None))))
-        .child(text(format!("Run the setup command in {shell} on {}. Sign in with Claude, then paste the new setup token at the host prompt. This list refreshes automatically.",host_label(host))).text_size(13.0))
-        .child(row(8.0).when(local, |r| r.child(button(ButtonVariant::Default,ButtonSize::Sm)
-            .child("Open Terminal")
-            .on_click(move |_| {
-                if open_terminal(&launch).is_err() {
-                    fail("Could not open Terminal. Copy the command and run it manually.");
-                }
-            }))).child(button(ButtonVariant::Outline,ButtonSize::Sm)
-            .child(gui::text_bound(move || if copied.get(){"Copied".to_owned()}else{format!("Copy {shell} command")}))
-            .on_click(move |_|{
-                match arboard::Clipboard::new().and_then(|mut c| c.set_text(command.clone())) {
+        let (shell, command) = match platform {
+            "windows" => (
+                "PowerShell",
+                format!(r#"& "$HOME\cove-bin\cove-host.exe" account add -- {id}"#),
+            ),
+            "macos" => ("Terminal", format!(r#""$HOME/cove-bin/cove-host" account add -- {id}"#)),
+            _ => {
+                return box_view
+                    .child(text("Update cove-host on this machine to enable setup."))
+                    .into_element();
+            }
+        };
+        let copied = Signal::new(false);
+        box_view=box_view
+            .child(text(format!("On {}, run this command in {shell}. Paste the OAuth setup token at the hidden prompt. To create one, run claude setup-token first.",host_label(host))).text_size(13.0))
+            .child(crate::app::mono(command.clone()))
+            .child(row(8.0).child(button(ButtonVariant::Outline,ButtonSize::Sm)
+                .child(gui::text_bound(move ||if copied.get(){"Copied".to_owned()}else{format!("Copy {shell} command")}))
+                .on_click(move |_|match arboard::Clipboard::new().and_then(|mut c|c.set_text(command.clone())){
                     Ok(())=>copied.set(true),
-                    Err(_)=>fail("Could not copy setup command."),
-                }
-            })))
-        .into_element()
+                    Err(_)=>fail("Could not copy the setup command."),
+                })));
+    }
+    box_view.into_element()
 }
 
-// A user click opens an ordinary interactive Claude login. No credential is returned to the app.
-fn open_terminal(command: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = crate::hosts::state_dir().join("setup");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("sign-in-{}.command", std::process::id()));
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
-    let mut script = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&path)?;
-    writeln!(
-        script,
-        r#"#!/bin/zsh -l
-/bin/rm -f -- "$0"
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-{command}"#
-    )?;
-    drop(script);
-    let status = std::process::Command::new("/usr/bin/open")
-        .args(["-a", "Terminal"])
-        .arg(&path)
-        .status()?;
-    if status.success() {
+/// Reuse the installed CLI's validation and private storage. Never place input in argv or logs.
+fn save_local(id: &str, value: &str) -> std::io::Result<()> {
+    use std::io::{Error, Write};
+    use std::process::{Command, Stdio};
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::other("no home"))?;
+    let mut child = Command::new(std::path::PathBuf::from(home).join(".cargo/bin/cove-host"))
+        .args(["account", "add", "--", id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::other("stdin unavailable"))
+        .and_then(|mut pipe| writeln!(pipe, "{value}"));
+    let result = child.wait()?;
+    written?;
+    if result.success() {
         Ok(())
     } else {
-        Err(std::io::Error::other("Terminal could not open"))
+        Err(Error::other("save failed"))
     }
 }

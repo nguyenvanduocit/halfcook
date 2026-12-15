@@ -387,13 +387,14 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
             println!("pool sharing: {}", roster.group.as_deref().unwrap_or("off"));
         }
         AccountCmd::Add { id, name } => {
-            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                eprintln!("paste the token from `claude setup-token`, then press Enter:");
-            }
-            let mut token = String::new();
-            std::io::stdin()
-                .read_line(&mut token)
-                .map_err(|e| e.to_string())?;
+            let token = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                rpassword::prompt_password(format!("Claude setup token for {id} (hidden): "))
+                    .map_err(|_| "could not read the setup token")?
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map_err(|_| "could not read the setup token")?;
+                line
+            };
             let added =
                 accounts::Account::new(&id, &name, token.trim()).map_err(|e| e.to_string())?;
             let replaced = current.iter().any(|a| a.id == id);

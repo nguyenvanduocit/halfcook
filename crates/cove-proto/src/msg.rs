@@ -258,6 +258,8 @@ pub enum Response {
         min_supported: u32,
     },
     Pool {
+        #[serde(default)]
+        platform: String,
         local: BTreeMap<String, u32>,
         configured: usize,
         pending: usize,

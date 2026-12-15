@@ -52,7 +52,9 @@ cove-host account share off  # leave the group
 
 Sharing defaults to off. Set the same group on trusted hosts to share imported seat IDs and coordinate the load of accounts configured on multiple machines. A connected Cove client relays these updates every eight seconds. Emails and tokens stay on their original host. Group names select peers and do not authenticate clients. Only enable sharing if all clients with access to the host are trusted.
 
-Open **Settings → Account Pool**. Choose a host, search by email or seat ID and select **Set up**. On this Mac, **Open Terminal** starts Claude’s interactive setup. On the Windows desktop, **Copy PowerShell command** provides the command to run there. The commands assume the Mac host is installed in `~/.cargo/bin` and the Windows host in `~/cove-bin`. Complete setup on the selected host. “Configured” means the host has a local entry and does not verify that Claude accepted it.
+In **Settings → Hosts**, select **Manage** beside a machine. Its page shows the connection, platform, project count, session count and Account Pool. Search by email or seat ID, then select **Set up**. On This Mac, paste a Claude Code setup token in the masked field and select **Save on this Mac**. The app uses the installed `~/.cargo/bin/cove-host` CLI. On other hosts, copy the displayed command to Terminal (macOS) or PowerShell (Windows) on the target machine and enter the token at its hidden prompt. These commands assume the remote host was installed in `~/cove-bin`. If you need a new token, run `claude setup-token` on that machine.
+
+“Configured” means the host has a local entry. Claude checks authorization when it launches. Tokens stay on the machine where they were entered.
 
 Account Pool displays configured and pending counts including pending IDs from connected peers. Remote entries are temporary. The CLI lists local entries only. Scheduling is best effort. Concurrent launches may pick the same account, and the latest client update replaces previous load estimates. Hosts discard estimates after 30 seconds without an update.
 

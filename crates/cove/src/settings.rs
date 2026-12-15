@@ -12,7 +12,7 @@ use crate::present;
 
 pub(crate) fn settings(app: App) -> Element {
     let s = app.s;
-    let (list, add) = (app.clone(), app.clone());
+    let page = gui::Signal::new(None::<String>);
     div()
         .named("settings")
         .size(pct(100.0))
@@ -20,7 +20,7 @@ pub(crate) fn settings(app: App) -> Element {
         .on_key_down(move |e: &KeyEvent| {
             let esc = matches!(e.key, Key::Named(NamedKey::Escape));
             if esc {
-                s.settings_open.set(false);
+                if page.get_untracked().is_some() { page.set(None); } else { s.settings_open.set(false); }
             }
             esc
         })
@@ -32,30 +32,53 @@ pub(crate) fn settings(app: App) -> Element {
                     .padding_x(28.0)
                     .padding_top(28.0)
                     .padding_bottom(48.0)
-                    .child(
-                        row(10.0)
-                            .child(
-                                button(ButtonVariant::Ghost, ButtonSize::Sm)
+                    .child(dynamic_view(move || page.get(), move |current| {
+                        if let Some(host) = current {
+                            return host_page(s, host, page, app.local);
+                        }
+                        let list = app.clone();
+                        column(28.0)
+                            .child(row(10.0)
+                                .child(button(ButtonVariant::Ghost, ButtonSize::Sm)
                                     .icon_start(icon(Icon::ArrowLeft).size(14.0))
                                     .child("Back")
-                                    .on_click(move |_| s.settings_open.set(false)),
-                            )
-                            .child(text("Settings").text_size(22.0).font_weight(600)),
-                    )
-                    .child(crate::account_pool::panel(s))
-                    .child(section(
-                        "Hosts",
-                        "cove finds the cove-host machines on your tailnet by itself. Add one by its Tailscale name if it is not found.",
-                        column(12.0)
-                            .child(dynamic_view(
-                                move || (s.hosts.get(), s.discovered.get(), s.remembered.with(|r| r.hosts.clone())),
-                                move |(hosts, found, kept)| host_rows(&list, hosts, found, kept),
+                                    .on_click(move |_| s.settings_open.set(false)))
+                                .child(text("Settings").text_size(22.0).font_weight(600)))
+                            .child(section(
+                                "Hosts",
+                                "Choose a host to view its connection, projects and Account Pool.",
+                                column(12.0)
+                                    .child(dynamic_view(
+                                        move || (s.hosts.get(), s.discovered.get(), s.remembered.with(|r| r.hosts.clone())),
+                                        move |(hosts, found, kept)| host_rows(&list, hosts, found, kept, page),
+                                    ))
+                                    .child(add_by_name(&app)),
                             ))
-                            .child(add_by_name(&add)),
-                    ))
-                    .child(section("Tailscale", "This Mac's own node on your tailnet, which reaches the other hosts.", tailscale(s))),
+                            .child(section("Tailscale", "This Mac's own node on your tailnet, which reaches the other hosts.", tailscale(s)))
+                            .into_element()
+                    })),
             ),
         )
+        .into_element()
+}
+
+fn host_page(s: State, host: &str, page: gui::Signal<Option<String>>, isolated: bool) -> Element {
+    let name = host.to_owned();
+    let label = present::host_label(host).to_owned();
+    column(20.0)
+        .named("host-settings")
+        .child(row(8.0).child(button(ButtonVariant::Ghost, ButtonSize::Sm)
+            .icon_start(icon(Icon::ArrowLeft).size(14.0)).child("All hosts")
+            .on_click(move |_| page.set(None))))
+        .child(column(6.0)
+            .child(text(label).text_size(22.0).font_weight(600))
+            .child(text_bound(move || s.hosts.with(|hs| {
+                let Some(h) = hs.iter().find(|h| h.name == name && h.up) else { return "Disconnected".to_owned() };
+                let os = match h.platform.as_str() { "macos" => "macOS", "windows" => "Windows", _ => "Cove host" };
+                let sessions: usize = h.projects.iter().map(|p| p.sessions.len()).sum();
+                format!("Connected · {os} · {} projects · {sessions} sessions", h.projects.len())
+            })).text_size(13.0).text_color(theme().muted_foreground)))
+        .child(crate::account_pool::panel(s, host.to_owned(), isolated))
         .into_element()
 }
 
@@ -69,7 +92,7 @@ fn section(title: &str, about: &str, body: Div) -> Div {
         .child(body)
 }
 
-fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<String>, kept: &[String]) -> Element {
+fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<String>, kept: &[String], page: gui::Signal<Option<String>>) -> Element {
     let t = theme();
     let mut list = column(0.0).radius(10.0).border(1.0).border_color(t.border).overflow(Overflow::Hidden);
     for (i, h) in hosts.iter().enumerate() {
@@ -82,6 +105,7 @@ fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<S
             "added by hand"
         };
         let (a, name) = (app.clone(), h.name.clone());
+        let target = name.clone();
         list = list.child(
             row(12.0)
                 .named("settings-host")
@@ -101,6 +125,8 @@ fn host_rows(app: &App, hosts: &[HostView], found: &std::collections::BTreeSet<S
                                 .truncate(true),
                         ),
                 )
+                .child(button(ButtonVariant::Outline, ButtonSize::Sm)
+                    .named("manage-host").child("Manage").on_click(move |_| page.set(Some(target.clone()))))
                 .when(by_hand && !found.contains(&h.name), |r| {
                     r.child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Remove").on_click(move |_| remove_host(&a, &name)))
                 }),

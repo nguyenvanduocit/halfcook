@@ -318,6 +318,7 @@ impl AccountPool {
             counts,
         });
         Ok(cove_proto::Response::Pool {
+            platform: std::env::consts::OS.to_owned(),
             local,
             configured: accounts.len(),
             pending,

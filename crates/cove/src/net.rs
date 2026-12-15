@@ -58,7 +58,7 @@ pub enum SignIn {
 #[derive(Debug)]
 pub enum Note {
     SignIn(SignIn),
-    Pool { host: String, label: String, accounts: Vec<crate::account_pool::Seat> },
+    Pool { host: String, label: String, platform: String, accounts: Vec<crate::account_pool::Seat> },
     Connected { host: String, up: bool },
     Projects { host: String, projects: Vec<Project> },
     Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
@@ -480,9 +480,11 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, p
         }
         let mut membership = seats.clone();
         let mut accounts = Vec::new();
+        let mut platform = String::new();
         let req = Request::SyncPool { peers, group: group.clone(), seats: seats.into_iter().collect() };
         let label = match r.call(req).await {
-            Ok(Response::Pool { local, configured, pending, group: current, seats }) => {
+            Ok(Response::Pool { local, configured, pending, group: current, seats, platform: os }) => {
+                platform = os;
                 if group != current { membership.clear(); }
                 group = current;
                 membership.extend(seats.iter().cloned());
@@ -497,7 +499,7 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, p
             }
             _ => "Account pool unavailable".to_owned(),
         };
-        notify(Note::Pool { host: host.to_owned(), label, accounts });
+        notify(Note::Pool { host: host.to_owned(), label, platform, accounts });
         tokio::time::sleep(Duration::from_secs(8)).await;
     }
 }

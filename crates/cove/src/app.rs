@@ -39,6 +39,7 @@ pub(crate) struct HostView {
     pub(crate) name: String,
     pub(crate) up: bool,
     pub(crate) pool: String,
+    pub(crate) platform: String,
     pub(crate) accounts: Vec<crate::account_pool::Seat>,
     pub(crate) projects: Vec<ProjectView>,
 }
@@ -159,7 +160,7 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
     let s = State {
         remembered: Signal::new(remembered),
         sign_in: Signal::new(SignIn::Starting(String::new())),
-        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, pool: String::new(), accounts: vec![], projects: vec![] }).collect()),
+        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, pool: String::new(), platform: String::new(), accounts: vec![], projects: vec![] }).collect()),
         open: Signal::new(None),
         transcript: Signal::new(Transcript::default()),
         older_done: Signal::new(false),
@@ -234,8 +235,9 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             h.pool.clear();
             h.accounts.clear();
         }),
-        Note::Pool { host, label, accounts } => with_host(s, &host, |h| {
+        Note::Pool { host, label, platform, accounts } => with_host(s, &host, |h| {
             h.pool = label;
+            h.platform = platform;
             h.accounts = accounts;
         }),
         Note::Projects { host, projects } => with_host(s, &host, |h| {
@@ -372,7 +374,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             s.hosts.update(|hs| {
                 for name in &hosts {
                     if !hs.iter().any(|h| h.name == *name) {
-                        hs.push(HostView { name: name.clone(), up: false, pool: String::new(), accounts: vec![], projects: vec![] });
+                        hs.push(HostView { name: name.clone(), up: false, pool: String::new(), platform: String::new(), accounts: vec![], projects: vec![] });
                     }
                 }
             });
@@ -560,7 +562,7 @@ pub(crate) fn add_host(app: &App) -> bool {
     gui::batch(|| {
         s.hosts.update(|hs| {
             if !hs.iter().any(|h| h.name == name) {
-                hs.push(HostView { name: name.clone(), up: false, pool: String::new(), accounts: vec![], projects: vec![] });
+                hs.push(HostView { name: name.clone(), up: false, pool: String::new(), platform: String::new(), accounts: vec![], projects: vec![] });
             }
         });
         s.new_host.set(String::new());
