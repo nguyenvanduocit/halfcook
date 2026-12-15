@@ -56,6 +56,8 @@ In **Settings → Hosts**, select **Manage** beside a machine. Its page shows th
 
 “Configured” means the host has a local entry. Claude checks authorization when it launches. Tokens stay on the machine where they were entered.
 
+The chat header shows the assigned seat during a turn and the last seat afterward. Existing history without a recorded seat shows “Not recorded”. The host uses the Rust SDK’s multi-account manager to register local accounts and disable rejected credentials. Streaming turns still use the session API for attachments and permission requests. The host never automatically resends a failed prompt.
+
 Account Pool displays configured and pending counts including pending IDs from connected peers. Remote entries are temporary. The CLI lists local entries only. Scheduling is best effort. Concurrent launches may pick the same account, and the latest client update replaces previous load estimates. Hosts discard estimates after 30 seconds without an update.
 
 ## Run the app

@@ -18,6 +18,7 @@ pub(crate) struct Seat {
     label: String,
     status: String,
     configured: bool,
+    unavailable: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -40,6 +41,7 @@ pub(crate) fn describe(
     group: Option<&str>,
     mut ids: BTreeSet<String>,
     counts: &BTreeMap<String, u32>,
+    unavailable: &BTreeMap<String, cove_proto::ErrorKind>,
 ) -> Vec<Seat> {
     let roster: Roster = production
         .then(|| std::fs::read(cove_net::default_host_dir().join("pool.json")).ok())
@@ -62,23 +64,33 @@ pub(crate) fn describe(
             } else {
                 String::new()
             };
-            let load = matching.and_then(|name| counts.get(&format!("{:x}", Sha256::digest(format!("{name}\0{id}")))));
-            let status = match load {
-                Some(0) => "Configured".to_owned(),
-                Some(n) => format!("In use · {n}"),
-                None if matching.is_some() => "Needs setup".to_owned(),
-                None => "Status unavailable".to_owned(),
+            let key = matching.map(|name| format!("{:x}", Sha256::digest(format!("{name}\0{id}"))));
+            let load = key.as_ref().and_then(|key| counts.get(key));
+            let problem = key.as_ref().and_then(|key| unavailable.get(key));
+            let status = match (problem, load) {
+                (Some(cove_proto::ErrorKind::AuthExpired), _) => "Sign in again".to_owned(),
+                (Some(cove_proto::ErrorKind::RateLimited), _) => "Rate limited".to_owned(),
+                (_, Some(0)) => "Configured".to_owned(),
+                (_, Some(n)) => format!("In use · {n}"),
+                (_, None) if matching.is_some() => "Needs setup".to_owned(),
+                _ => "Status unavailable".to_owned(),
             };
             Seat {
                 id,
                 label,
                 status,
                 configured: load.is_some(),
+                unavailable: problem.is_some(),
             }
         })
         .collect();
     rows.sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
     rows
+}
+
+pub(crate) fn display_name(seats: &[Seat], id: &str) -> String {
+    seats.iter().find(|seat| seat.id == id && !seat.label.is_empty())
+        .map_or_else(|| id.to_owned(), |seat| seat.label.clone())
 }
 
 pub(crate) fn panel(s: State, host_name: String, isolated: bool) -> Div {
@@ -155,7 +167,7 @@ pub(crate) fn panel(s: State, host_name: String, isolated: bool) -> Div {
                             .height(52.0)
                             .flex_shrink(0.0)
                             .when(i > 0, |r| r.border_top(1.0).border_color(theme().border))
-                            .child(dot(Color::hex(if seat.configured { GREEN } else { AMBER }), 7.0))
+                            .child(dot(Color::hex(if seat.configured && !seat.unavailable { GREEN } else { AMBER }), 7.0))
                             .child(
                                 column(2.0)
                                     .flex_grow(1.0)

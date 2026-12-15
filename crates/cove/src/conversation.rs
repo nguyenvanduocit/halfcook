@@ -234,6 +234,23 @@ fn open_session_info(s: State) -> Option<(cove_proto::SessionInfo, cove_proto::P
     s.hosts.with(|hs| find_session(hs, &host, &id))
 }
 
+/// A seat belongs to a specific CLI process. Never infer it from the pool's current load.
+fn account_caption(s: State) -> String {
+    let account = s.transcript.with(|t| t.header().account.clone());
+    let active = matches!(status_of(s), Some(SessionStatus::Running | SessionStatus::WaitingForUser));
+    let prefix = if active { "Account" } else { "Last account" };
+    let label = match account {
+        Some(cove_proto::SessionAccount::HostLogin) => "Host login".to_owned(),
+        Some(cove_proto::SessionAccount::Seat(id)) => {
+            let host = s.open.with(|o| o.as_ref().map(|(h, _)| h.clone()));
+            s.hosts.with(|hosts| hosts.iter().find(|h| Some(&h.name) == host.as_ref())
+                .map_or_else(|| id.clone(), |h| crate::account_pool::display_name(&h.accounts, &id)))
+        }
+        None => return "Account · Not recorded".to_owned(),
+    };
+    format!("{prefix} · {label}")
+}
+
 fn header(app: &App) -> Div {
     let t = theme();
     let s = app.s;
@@ -276,6 +293,12 @@ fn header(app: &App) -> Div {
                             .truncate(true),
                         ),
                 )
+                .child(tooltip(
+                    div().max_width(pct(38.0)).min_width(0.0).child(
+                        text_bound(move || account_caption(s)).text_size(12.0).text_color(t.muted_foreground).truncate(true),
+                    ),
+                    text_bound(move || account_caption(s)),
+                ))
                 // Only a session doing something, or waiting for the user, gets a badge: idle is the normal state.
                 .child(dynamic_view(move || status_of(s), |st: &Option<SessionStatus>| match st {
                     Some(st @ (SessionStatus::Running | SessionStatus::WaitingForUser)) => status_badge(*st).into_element(),

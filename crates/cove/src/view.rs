@@ -34,6 +34,7 @@ pub enum Item {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Header {
     pub status: Option<SessionStatus>,
+    pub account: Option<cove_proto::SessionAccount>,
     pub running_tasks: Vec<TaskInfo>,
     pub rate_limit_until: Option<String>,
     pub last_error: Option<(ErrorKind, String)>,
@@ -60,7 +61,10 @@ impl Transcript {
                 self.header.running_tasks = tasks.into_iter().filter(TaskInfo::is_running).collect();
             }
             EventKind::RateLimited { resets_at } => self.header.rate_limit_until = resets_at,
-            EventKind::StatusChanged { status } => {
+            EventKind::StatusChanged { status, account } => {
+                if account.is_some() {
+                    self.header.account = account;
+                }
                 if status == SessionStatus::Stopped {
                     // No claude process, so none of its background tasks either.
                     self.header.running_tasks.clear();
@@ -73,6 +77,7 @@ impl Transcript {
             kind => {
                 match &kind {
                     EventKind::UserPrompt { .. } => {
+                        self.header.account = None;
                         self.header.last_error = None;
                         self.header.rate_limit_until = None;
                     }
@@ -273,7 +278,7 @@ mod tests {
         let task = TaskInfo { id: "t1".into(), description: "server".into(), status: "running".into() };
         t.apply(ev(1, EventKind::BackgroundTasks { tasks: vec![task] }));
         assert_eq!(t.header().running_tasks.len(), 1);
-        t.apply(ev(2, EventKind::StatusChanged { status: SessionStatus::Stopped }));
+        t.apply(ev(2, EventKind::StatusChanged { status: SessionStatus::Stopped, account: None }));
         assert!(t.header().running_tasks.is_empty(), "claude is gone, and its tasks with it");
     }
 

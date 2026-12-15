@@ -121,7 +121,7 @@ pub fn result_text(content: &Value) -> String {
 pub fn error_action(kind: ErrorKind, host: &str) -> Option<String> {
     match kind {
         ErrorKind::Generic => None,
-        ErrorKind::AuthExpired => Some(format!("Run `claude login` on {host}, then send again.")),
+        ErrorKind::AuthExpired => Some(format!("Check the account on {host} in Settings → Hosts → Manage.")),
         ErrorKind::RateLimited => Some("Rate limited: send again after the reset time.".to_owned()),
         ErrorKind::Disk => Some(format!("The disk on {host} is full: free space, then send again.")),
         ErrorKind::ProjectMissing => Some(format!("The project folder is missing on {host}: restore it or remove the project.")),

@@ -181,7 +181,8 @@ fn idle(k: &EventKind) -> bool {
     matches!(
         k,
         EventKind::StatusChanged {
-            status: SessionStatus::Idle
+            status: SessionStatus::Idle,
+            ..
         }
     )
 }
@@ -388,7 +389,8 @@ async fn spawn_failure_is_reported() {
         matches!(
             k,
             EventKind::StatusChanged {
-                status: SessionStatus::Stopped
+                status: SessionStatus::Stopped,
+                ..
             }
         )
     })
@@ -641,4 +643,25 @@ async fn rate_limited_account_hands_the_next_start_to_another() {
         *f.launcher.tokens.lock().unwrap(),
         [Some("token-a".to_owned()), Some("token-b".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn revoked_oauth_is_reported_on_the_assigned_seat() {
+    let failure = Turn::new().result(json!({
+        "subtype": "success", "is_error": true,
+        "result": "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."
+    }));
+    let sim = Simulator::new(Script::new().turn(failure));
+    let f = fixture(&sim, None, None, LONG);
+    let account = cove_host::accounts::Account::new("sample", "", "fixture-only").unwrap();
+    cove_host::accounts::save(&cove_host::accounts::file_path(f.state.path()), &[account]).unwrap();
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("hi".into(), vec![]).await.unwrap();
+    let events = until(&mut rx, idle).await;
+    assert!(events.iter().any(|e| matches!(e, EventKind::StatusChanged {
+        status: SessionStatus::Running, account: Some(cove_proto::SessionAccount::Seat(id))
+    } if id == "sample")));
+    assert!(events.iter().any(|e| matches!(e, EventKind::Error { kind: ErrorKind::AuthExpired, .. })), "{events:?}");
+    assert!(!serde_json::to_string(&events).unwrap().contains("fixture-only"));
 }

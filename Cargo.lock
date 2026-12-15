@@ -971,6 +971,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0ed7d2964c171b88167c1aa0af9f141025273584aa07ba21988024ca7d4417f"
 dependencies = [
  "async-stream",
+ "chrono",
  "dashmap",
  "nix 0.32.0",
  "serde",

@@ -483,12 +483,12 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, p
         let mut platform = String::new();
         let req = Request::SyncPool { peers, group: group.clone(), seats: seats.into_iter().collect() };
         let label = match r.call(req).await {
-            Ok(Response::Pool { local, configured, pending, group: current, seats, platform: os }) => {
+            Ok(Response::Pool { local, configured, pending, group: current, seats, platform: os, unavailable }) => {
                 platform = os;
                 if group != current { membership.clear(); }
                 group = current;
                 membership.extend(seats.iter().cloned());
-                accounts = crate::account_pool::describe(host, production, group.as_deref(), membership, &local);
+                accounts = crate::account_pool::describe(host, production, group.as_deref(), membership, &local, &unavailable);
                 keys = local.clone();
                 let snapshot = PoolSnapshot { at: std::time::Instant::now(), counts: local, group: group.clone(), seats };
                 pools.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), snapshot);

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use claude_code_agent::multi_account::{AccountConfig, AccountManager};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -35,6 +36,8 @@ pub enum AccountError {
     InvalidId,
     #[error("the token is empty or contains whitespace")]
     InvalidToken,
+    #[error("could not register the local accounts with the Claude SDK")]
+    Registration,
     #[error("no account `{0}`")]
     NoSuchAccount(String),
     #[error("{}: {source}", path.display())]
@@ -206,12 +209,71 @@ pub fn save(path: &Path, accounts: &[Account]) -> Result<(), AccountError> {
     std::fs::rename(&tmp, path).map_err(io)
 }
 
+/// The SDK owns admission state. The CLI sessions still stream through Agent::watch.
+/// Keep registrations across file reads so a rejected credential stays disabled.
+struct Registry {
+    manager: AccountManager,
+    versions: BTreeMap<String, [u8; 32]>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            manager: AccountManager::new(Default::default()),
+            versions: BTreeMap::new(),
+        }
+    }
+}
+
+impl Registry {
+    fn reconcile(&mut self, accounts: &[Account]) -> Result<(), AccountError> {
+        let versions: BTreeMap<_, _> = accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.fingerprint()))
+            .collect();
+        if versions.len() != accounts.len() {
+            return Err(AccountError::Registration);
+        }
+        if self.versions == versions {
+            return Ok(());
+        }
+        let manager = AccountManager::new(Default::default());
+        let previous = self.manager.list();
+        for a in accounts {
+            let mut config = AccountConfig::new(&a.id, &a.name, &a.token);
+            if self.versions.get(&a.id) == versions.get(&a.id)
+                && previous.iter().any(|s| s.id == a.id && !s.enabled)
+            {
+                config.enabled = false;
+            }
+            manager
+                .add(config)
+                .map_err(|_| AccountError::Registration)?;
+        }
+        self.manager = manager;
+        self.versions = versions;
+        Ok(())
+    }
+
+    fn snapshot(&self, usage: &BTreeMap<String, Usage>) -> BTreeMap<String, Usage> {
+        let mut copy = usage.clone();
+        for status in self.manager.list() {
+            if !status.enabled {
+                copy.entry(status.id.clone()).or_default().rejected =
+                    self.versions.get(&status.id).copied();
+            }
+        }
+        copy
+    }
+}
+
 /// The daemon's view of the accounts: the file plus load and cooldowns.
 #[derive(Clone)]
 pub struct AccountPool {
     path: PathBuf,
     peers: Arc<Mutex<Option<PeerLoad>>>,
     usage: Arc<Mutex<BTreeMap<String, Usage>>>,
+    registry: Arc<Mutex<Registry>>,
 }
 
 /// An account a `claude` process runs on. Dropping it frees the account's slot.
@@ -221,6 +283,7 @@ pub struct Lease {
     token: String,
     fingerprint: [u8; 32],
     usage: Arc<Mutex<BTreeMap<String, Usage>>>,
+    registry: Arc<Mutex<Registry>>,
 }
 
 impl Drop for Lease {
@@ -250,19 +313,27 @@ impl Lease {
     /// Stops using this token until the account is added again with another one.
     pub fn rejected(&self) {
         tracing::warn!(account = %self.id, "account token rejected");
-        lock(&self.usage)
-            .entry(self.id.clone())
-            .or_default()
-            .rejected = Some(self.fingerprint);
+        let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if registry.versions.get(&self.id) == Some(&self.fingerprint)
+            && registry.manager.disable(&self.id).is_err()
+        {
+            tracing::warn!("SDK could not disable the rejected account");
+        }
     }
 
     /// Whether new work should go elsewhere: the account is cooling down or its token was rejected.
     #[must_use]
     pub fn unusable(&self) -> bool {
-        lock(&self.usage).get(&self.id).is_some_and(|u| {
-            u.rejected == Some(self.fingerprint)
-                || u.cooldown_until.is_some_and(|t| t > SystemTime::now())
-        })
+        let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        registry.versions.get(&self.id) != Some(&self.fingerprint)
+            || !registry
+                .manager
+                .list()
+                .iter()
+                .any(|s| s.id == self.id && s.enabled)
+            || lock(&self.usage)
+                .get(&self.id)
+                .is_some_and(|u| u.cooldown_until.is_some_and(|t| t > SystemTime::now()))
     }
 }
 
@@ -288,7 +359,9 @@ impl AccountPool {
     ) -> Result<cove_proto::Response, String> {
         let roster =
             crate::roster::Roster::load(self.path.parent().ok_or("missing pool directory")?)?;
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         let accounts = load(&self.path).map_err(|_| "cannot read accounts")?;
+        registry.reconcile(&accounts).map_err(|e| e.to_string())?;
         let group = roster
             .group
             .as_ref()
@@ -302,13 +375,22 @@ impl AccountPool {
             .filter(|id| !accounts.iter().any(|a| &a.id == *id))
             .count();
         let mut local = BTreeMap::new();
+        let mut unavailable = BTreeMap::new();
+        let now = SystemTime::now();
         let mut counts = BTreeMap::new();
-        let usage = lock(&self.usage);
+        let usage = registry.snapshot(&lock(&self.usage));
         if let Some(group) = &roster.group {
             for a in &accounts {
                 let key = format!("{:x}", Sha256::digest(format!("{group}\0{}", a.id)));
                 if let Some(n) = peers.get(&key) {
                     counts.insert(a.id.clone(), (*n).min(10000) as usize);
+                }
+                if let Some(u) = usage.get(&a.id) {
+                    if u.rejected == Some(a.fingerprint()) {
+                        unavailable.insert(key.clone(), cove_proto::ErrorKind::AuthExpired);
+                    } else if u.cooldown_until.is_some_and(|until| until > now) {
+                        unavailable.insert(key.clone(), cove_proto::ErrorKind::RateLimited);
+                    }
                 }
                 local.insert(key, usage.get(&a.id).map_or(0, |u| u.in_use as u32));
             }
@@ -319,6 +401,7 @@ impl AccountPool {
         });
         Ok(cove_proto::Response::Pool {
             platform: std::env::consts::OS.to_owned(),
+            unavailable,
             local,
             configured: accounts.len(),
             pending,
@@ -337,14 +420,17 @@ impl AccountPool {
             path: file_path(state_dir),
             peers: Arc::default(),
             usage: Arc::default(),
+            registry: Arc::default(),
         }
     }
 
     /// Reads the file and takes a slot on the least loaded usable account.
     pub fn checkout(&self) -> Result<Checkout, AccountError> {
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         let accounts = load(&self.path)?;
+        registry.reconcile(&accounts)?;
         let mut usage = lock(&self.usage);
-        let mut combined = usage.clone();
+        let mut combined = registry.snapshot(&usage);
         if let Some(peer) = self
             .peers
             .lock()
@@ -370,6 +456,7 @@ impl AccountPool {
                     token: a.token.clone(),
                     fingerprint: a.fingerprint(),
                     usage: Arc::clone(&self.usage),
+                    registry: Arc::clone(&self.registry),
                 })
             }
         };
@@ -403,6 +490,23 @@ mod tests {
 
     fn acct(id: &str, token: &str) -> Result<Account, AccountError> {
         Account::new(id, "", token)
+    }
+
+    #[test]
+    fn sdk_disables_a_rejected_registration_until_replaced() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = file_path(dir.path());
+        let pool = AccountPool::new(dir.path());
+        save(&file, &[acct("a", "old")?])?;
+        let Checkout::Account(old) = pool.checkout()? else { return Err("missing seat".into()) };
+        old.rejected();
+        assert!(old.unusable());
+        assert!(matches!(pool.checkout()?, Checkout::Exhausted { .. }));
+        save(&file, &[acct("a", "new")?])?;
+        let Checkout::Account(new) = pool.checkout()? else { return Err("replacement disabled".into()) };
+        old.rejected();
+        assert!(!new.unusable());
+        Ok(())
     }
 
     #[test]

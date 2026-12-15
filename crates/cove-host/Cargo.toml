@@ -18,7 +18,7 @@ tokio.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
-claude-code-agent = "0.14"
+claude-code-agent = { version = "0.14", features = ["multi-account"] }
 sysinfo = "0.37"
 cove-net.workspace = true
 clap = { version = "4", features = ["derive"] }

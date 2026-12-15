@@ -958,8 +958,8 @@ impl Actor {
                 ) => {
                     lease.rejected();
                     *message = format!(
-                        "the token of Claude account `{}` was rejected: replace it with `cove-host account add {}` on {}",
-                        lease.id, lease.id, self.ctx.host_name
+                        "Claude rejected account `{}` on {}. Reconnect it in Settings → Hosts → Manage.",
+                        lease.id, self.ctx.host_name
                     );
                 }
                 _ => {}
@@ -1136,7 +1136,11 @@ impl Actor {
             return;
         }
         self.status = status;
-        self.emit(EventKind::StatusChanged { status });
+        let account = self.claude.as_ref().map(|_| match &self.account {
+            Some(lease) => cove_proto::SessionAccount::Seat(lease.id.clone()),
+            None => cove_proto::SessionAccount::HostLogin,
+        });
+        self.emit(EventKind::StatusChanged { status, account });
         let _ = self
             .ctx
             .store()

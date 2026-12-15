@@ -260,6 +260,8 @@ pub enum Response {
     Pool {
         #[serde(default)]
         platform: String,
+        #[serde(default)]
+        unavailable: BTreeMap<String, ErrorKind>,
         local: BTreeMap<String, u32>,
         configured: usize,
         pending: usize,
@@ -364,6 +366,14 @@ pub struct SessionEvent {
     pub kind: EventKind,
 }
 
+/// Account used by the running CLI. Only a seat ID is recorded in session history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAccount {
+    HostLogin,
+    Seat(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum EventKind {
@@ -434,5 +444,7 @@ pub enum EventKind {
     },
     StatusChanged {
         status: SessionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<SessionAccount>,
     },
 }
