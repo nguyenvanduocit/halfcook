@@ -39,6 +39,20 @@ impl Launcher for SimLauncher {
     }
 }
 
+/// Takes a second to start Claude, like the real CLI.
+struct SlowLauncher(Simulator);
+
+#[async_trait]
+impl Launcher for SlowLauncher {
+    async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError> {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.0
+            .connect(opts, Initialize::default())
+            .await
+            .map_err(|e| LaunchError(e.to_string()))
+    }
+}
+
 struct NoScan;
 
 impl ProcScan for NoScan {
@@ -70,9 +84,24 @@ async fn pair(a: Script, b: Script) -> (Host, Host) {
 }
 
 async fn host_in(state: TempDir, name: &'static str, peer: (&str, &Path), script: Script) -> Host {
+    host_with(
+        state,
+        name,
+        peer,
+        Arc::new(SimLauncher(Simulator::new(script))),
+    )
+    .await
+}
+
+async fn host_with(
+    state: TempDir,
+    name: &'static str,
+    peer: (&str, &Path),
+    launcher: Arc<dyn Launcher>,
+) -> Host {
     let daemon = cove_host::daemon::start(DaemonConfig {
         state_dir: state.path().to_owned(),
-        launcher: Arc::new(SimLauncher(Simulator::new(script))),
+        launcher,
         procscan: Arc::new(NoScan),
         env: vec![],
         idle: Duration::from_secs(3600),
@@ -290,4 +319,19 @@ async fn unknown_session_is_not_found() {
     let (a, _b) = pair(Script::new(), Script::new()).await;
     let r = a.agents().status(&"B/nope".parse().unwrap()).await;
     assert!(matches!(r, Err(AgentError::NotFound(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn send_then_wait_waits_for_the_turn() {
+    let sa = tempfile::tempdir().unwrap();
+    let sb = tempfile::tempdir().unwrap();
+    let (pa, pb) = (sa.path().to_owned(), sb.path().to_owned());
+    let a = host_in(sa, "A", ("B", &pb), Script::new()).await;
+    let slow = SlowLauncher(Simulator::new(Script::new().turn(Turn::reply("answer"))));
+    let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    a.agents().send(&s1, &s2, "question").await.unwrap();
+    wait_idle(&a.agents(), &s2).await;
+    assert_eq!(a.agents().result(&s2).await.unwrap(), "answer");
 }

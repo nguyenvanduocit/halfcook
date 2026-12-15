@@ -49,6 +49,9 @@ pub enum DaemonError {
     Mcp(#[from] std::io::Error),
 }
 
+/// How long a delivery to an idle session waits for its turn to start before answering anyway.
+const DELIVER_START_WAIT: Duration = Duration::from_secs(60);
+
 /// Path of the local control socket under `state_dir`.
 #[must_use]
 pub fn socket_path(state_dir: &Path) -> PathBuf {
@@ -278,6 +281,33 @@ impl Daemon {
 
     pub(crate) fn peers(&self) -> &Peers {
         &self.peers
+    }
+
+    /// Queues a delivered prompt. When the session was idle, answers once its status has moved
+    /// (the turn started, or failed to), so a status read right after `send` never sees the idle
+    /// state from before the message. A busy session answers at once.
+    async fn deliver(&self, session: &SessionId, prompt: String) -> Result<Response, Response> {
+        let handle = self.handle(session)?;
+        let mut pushes = self.ctx.pushes.subscribe();
+        handle
+            .prompt(prompt, vec![])
+            .await
+            .map_err(|e| session_error(&e))?;
+        let moved = async {
+            loop {
+                match pushes.recv().await {
+                    Ok(ControlPush::StatusChanged { session: s, .. }) if s == *session => return,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        };
+        let idle = matches!(handle.status().await, Ok((SessionStatus::Idle, _)));
+        if idle {
+            let _ = tokio::time::timeout(DELIVER_START_WAIT, moved).await;
+        }
+        Ok(Response::Ok)
     }
 
     fn push(&self, push: ControlPush) {
@@ -585,7 +615,7 @@ impl Daemon {
                     ));
                 }
                 let prompt = crate::deliver::prompt_text(&from, &text);
-                done(self.handle(&session)?.prompt(prompt, vec![]).await)
+                self.deliver(&session, prompt).await?
             }
             Request::AnswerPermission {
                 session,

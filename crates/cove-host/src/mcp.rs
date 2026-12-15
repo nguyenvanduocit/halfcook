@@ -226,6 +226,8 @@ impl Endpoint {
     }
 
     async fn answer(&self, me: AgentAddr, message: Value) -> Response {
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        tracing::debug!(%me, method, "mcp request");
         let reply = self.server(&me).handle(&message).await;
         if message.get("id").is_none() {
             return StatusCode::ACCEPTED.into_response();
@@ -270,6 +272,14 @@ async fn session_route(
     }
 }
 
+/// Logs every HTTP request with its answer, including ones refused before a handler runs.
+async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+    let resp = next.run(req).await;
+    tracing::debug!(%method, path, status = resp.status().as_u16(), "mcp http");
+    resp
+}
+
 /// Binds the endpoint's listener, so its address is known before the daemon starts sessions.
 pub async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(addr).await
@@ -287,7 +297,8 @@ pub fn serve(
     let app = axum::Router::new()
         .route("/mcp", post(host_route))
         .route("/mcp/{session}", post(session_route))
-        .with_state(ep);
+        .with_state(ep)
+        .layer(axum::middleware::from_fn(log_request));
     let bound = listener.local_addr()?;
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
