@@ -10,7 +10,7 @@ use shadcn::{
 };
 
 use crate::app::{
-    App, GREEN, HostView, ProjectView, column, current_project, dot, new_project, new_session, now_unix, open_session,
+    App, GREEN, HostView, ProjectView, column, current_project, dot, new_project, new_session, open_session,
     open_url, row, status_color,
 };
 use crate::net::SignIn;
@@ -197,15 +197,14 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
         if p.sessions.is_empty() {
             c = c.child(text("No sessions yet").text_size(12.0).text_color(t.muted_foreground).padding_left(52.0).padding_y(3.0));
         }
-        let now = now_unix();
         for x in &p.sessions {
-            c = c.child(session_row(app, host, x, now));
+            c = c.child(session_row(app, host, x));
         }
     }
     c
 }
 
-fn session_row(app: &App, host: &str, x: &SessionInfo, now: i64) -> Div {
+fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
     let t = theme();
     let open = app.s.open;
     let key = (host.to_owned(), x.id.clone());
@@ -229,7 +228,11 @@ fn session_row(app: &App, host: &str, x: &SessionInfo, now: i64) -> Div {
                 .child(text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() }).text_size(13.0).truncate(true))
                 .when(busy, |c| c.child(text(present::status_word(x.status)).text_size(11.0).text_color(status_color(x.status)))),
         )
-        .child(text(present::ago(&x.created_at, now)).text_size(11.0).text_color(t.muted_foreground).flex_shrink(0.0))
+        .child({
+            let (now, at) = (app.s.now, x.created_at.clone());
+            text_bound(move || present::ago(&at, now.get()))
+        }
+        .text_size(11.0).text_color(t.muted_foreground).flex_shrink(0.0))
 }
 
 /// Add host, and this Mac's Tailscale sign-in: the host on this Mac works without it.

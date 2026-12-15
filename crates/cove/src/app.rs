@@ -95,6 +95,8 @@ pub(crate) struct State {
     pub(crate) deleting: Signal<Option<(String, ProjectId, String)>>,
     /// The session open when cove last ran: opened once its host lists it, forgotten if the host doesn't.
     pub(crate) reopen: Signal<Option<(String, SessionId)>>,
+    /// Unix seconds, renewed every minute: the sidebar's session ages read it.
+    pub(crate) now: Signal<i64>,
 }
 
 /// A prompt the host did not get, all of it, and why.
@@ -166,7 +168,13 @@ fn start(local: Option<PathBuf>) -> App {
         undelivered: Signal::new(None),
         deleting: Signal::new(None),
         reopen: Signal::new(last),
+        now: Signal::new(now_unix()),
     };
+    // Each run sets the next minute's timer; a run made by that timer disposes the previous one with it.
+    gui::Effect::new(move || {
+        let _ = s.now.get();
+        gui::clock::after(std::time::Duration::from_secs(60), move || s.now.set(now_unix()));
+    });
     let (tx, rx): (UnboundedSender<Cmd>, UnboundedReceiver<Cmd>) = unbounded_channel();
     let next_image = Rc::new(Cell::new(0));
     let picked = {
