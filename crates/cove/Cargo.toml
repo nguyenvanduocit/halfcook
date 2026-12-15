@@ -18,6 +18,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 mac-usernotifications = "0.3"
 similar = "2"
+sha2 = "0.10"
 gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "0397f5140af57fa66a3b26f36f3cf5614557eef3" }
 shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "0397f5140af57fa66a3b26f36f3cf5614557eef3" }
 chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "0397f5140af57fa66a3b26f36f3cf5614557eef3" }

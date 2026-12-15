@@ -42,6 +42,7 @@ pub(crate) fn settings(app: App) -> Element {
                             )
                             .child(text("Settings").text_size(22.0).font_weight(600)),
                     )
+                    .child(crate::account_pool::panel(s))
                     .child(section(
                         "Hosts",
                         "cove finds the cove-host machines on your tailnet by itself. Add one by its Tailscale name if it is not found.",

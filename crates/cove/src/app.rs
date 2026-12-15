@@ -39,6 +39,7 @@ pub(crate) struct HostView {
     pub(crate) name: String,
     pub(crate) up: bool,
     pub(crate) pool: String,
+    pub(crate) accounts: Vec<crate::account_pool::Seat>,
     pub(crate) projects: Vec<ProjectView>,
 }
 
@@ -75,6 +76,7 @@ pub(crate) struct State {
     pub(crate) folded: Signal<BTreeSet<String>>,
     /// Settings shows in the main area while this holds.
     pub(crate) settings_open: Signal<bool>,
+    pub(crate) pool_host: Signal<String>,
     /// The host name typed in Settings' "Add host by name".
     pub(crate) new_host: Signal<String>,
     /// The cove hosts the tailnet listed last (`Note::Discovered`).
@@ -158,7 +160,7 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
     let s = State {
         remembered: Signal::new(remembered),
         sign_in: Signal::new(SignIn::Starting(String::new())),
-        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, pool: String::new(), projects: vec![] }).collect()),
+        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, pool: String::new(), accounts: vec![], projects: vec![] }).collect()),
         open: Signal::new(None),
         transcript: Signal::new(Transcript::default()),
         older_done: Signal::new(false),
@@ -167,6 +169,7 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
         loading_older: Signal::new(false),
         composer: Signal::new(String::new()),
         folded: Signal::new(BTreeSet::new()),
+        pool_host: Signal::new(THIS_MAC.to_owned()),
         settings_open: Signal::labeled("settings_open", false),
         new_host: Signal::new(String::new()),
         discovered: Signal::new(BTreeSet::new()),
@@ -231,8 +234,12 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         Note::Connected { host, up } => with_host(s, &host, |h| {
             h.up = up;
             h.pool.clear();
+            h.accounts.clear();
         }),
-        Note::Pool { host, label } => with_host(s, &host, |h| h.pool = label),
+        Note::Pool { host, label, accounts } => with_host(s, &host, |h| {
+            h.pool = label;
+            h.accounts = accounts;
+        }),
         Note::Projects { host, projects } => with_host(s, &host, |h| {
             let old = std::mem::take(&mut h.projects);
             h.projects = projects
@@ -367,7 +374,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             s.hosts.update(|hs| {
                 for name in &hosts {
                     if !hs.iter().any(|h| h.name == *name) {
-                        hs.push(HostView { name: name.clone(), up: false, pool: String::new(), projects: vec![] });
+                        hs.push(HostView { name: name.clone(), up: false, pool: String::new(), accounts: vec![], projects: vec![] });
                     }
                 }
             });
@@ -555,7 +562,7 @@ pub(crate) fn add_host(app: &App) -> bool {
     gui::batch(|| {
         s.hosts.update(|hs| {
             if !hs.iter().any(|h| h.name == name) {
-                hs.push(HostView { name: name.clone(), up: false, pool: String::new(), projects: vec![] });
+                hs.push(HostView { name: name.clone(), up: false, pool: String::new(), accounts: vec![], projects: vec![] });
             }
         });
         s.new_host.set(String::new());

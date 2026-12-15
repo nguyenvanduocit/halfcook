@@ -58,7 +58,7 @@ pub enum SignIn {
 #[derive(Debug)]
 pub enum Note {
     SignIn(SignIn),
-    Pool { host: String, label: String },
+    Pool { host: String, label: String, accounts: Vec<crate::account_pool::Seat> },
     Connected { host: String, up: bool },
     Projects { host: String, projects: Vec<Project> },
     Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
@@ -133,6 +133,7 @@ struct PoolSnapshot {
 type Pools = Arc<std::sync::Mutex<HashMap<String, PoolSnapshot>>>;
 
 struct Net {
+    production: bool,
     pools: Pools,
     listeners: HashMap<String, JoinHandle<()>>,
     notify: Notify,
@@ -142,7 +143,8 @@ struct Net {
 }
 
 async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
-    let mut net = Net { pools: Pools::default(), listeners: HashMap::new(), notify: notify.clone(), hosts: HashMap::new(), attached: None };
+    let production = local.is_none();
+    let mut net = Net { production, pools: Pools::default(), listeners: HashMap::new(), notify: notify.clone(), hosts: HashMap::new(), attached: None };
     // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
     let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
@@ -280,6 +282,7 @@ impl Net {
         let mut connected = r.connected();
         let lister = r.clone();
         let pools = self.pools.clone();
+        let production = self.production;
         let listener = tokio::spawn(async move {
             loop {
                 let up = connected.borrow_and_update().is_some();
@@ -287,7 +290,7 @@ impl Net {
                 let supported = up && list_host(&lister, &h, &notify).await;
                 if supported {
                     tokio::select! {
-                        _ = share_pool(&lister, &h, &notify, &pools) => return,
+                        _ = share_pool(&lister, &h, &notify, &pools, production) => return,
                         change = connected.changed() => if change.is_err() { return; },
                     }
                     pools.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
@@ -457,7 +460,7 @@ async fn refresh(r: &Resilient, host: &str, notify: &Notify) {
     list_host(r, host, notify).await;
 }
 
-async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools) {
+async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, production: bool) {
     let mut keys = Counts::new();
     let mut group = None;
     loop {
@@ -475,21 +478,26 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools) {
                 }
             }
         }
+        let mut membership = seats.clone();
+        let mut accounts = Vec::new();
         let req = Request::SyncPool { peers, group: group.clone(), seats: seats.into_iter().collect() };
         let label = match r.call(req).await {
             Ok(Response::Pool { local, configured, pending, group: current, seats }) => {
+                if group != current { membership.clear(); }
                 group = current;
+                membership.extend(seats.iter().cloned());
+                accounts = crate::account_pool::describe(host, production, group.as_deref(), membership, &local);
                 keys = local.clone();
                 let snapshot = PoolSnapshot { at: std::time::Instant::now(), counts: local, group: group.clone(), seats };
                 pools.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), snapshot);
                 let shared = group.is_some();
                 let kind = if shared { "Shared pool" } else { "Account pool" };
                 if configured + pending == 0 && !shared { String::new() }
-                else { format!("{kind} · {configured} configured · {pending} pending") }
+                else { format!("{kind} · {configured} configured · {pending} need setup") }
             }
             _ => "Account pool unavailable".to_owned(),
         };
-        notify(Note::Pool { host: host.to_owned(), label });
+        notify(Note::Pool { host: host.to_owned(), label, accounts });
         tokio::time::sleep(Duration::from_secs(8)).await;
     }
 }

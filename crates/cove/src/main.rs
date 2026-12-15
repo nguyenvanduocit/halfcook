@@ -1,6 +1,7 @@
 //! cove: desktop client for Claude Code sessions on cove hosts.
 #![forbid(unsafe_code)]
 
+mod account_pool;
 mod app;
 mod attach_images;
 mod conversation;

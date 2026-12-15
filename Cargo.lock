@@ -1109,6 +1109,7 @@ dependencies = [
  "mac-usernotifications",
  "serde",
  "serde_json",
+ "sha2",
  "shadcn",
  "similar",
  "tempfile",

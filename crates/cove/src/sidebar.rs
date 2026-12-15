@@ -101,6 +101,7 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     let key = format!("h:{name}");
     let hovered = Signal::new(false);
     let (a, host) = (app.clone(), name.clone());
+    let pool_host = name.clone();
     let glyph = if name == crate::hosts::THIS_MAC { Icon::House } else { Icon::Cloud };
     let (k1, k2, k3) = (key.clone(), key.clone(), key);
     let head = row(8.0)
@@ -133,9 +134,14 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     column(1.0)
         .child(head)
         .child(show(move || r.with_item(|h| h.up && !h.pool.is_empty()), move || {
-            div().padding_left(31.0).child(
-                text_bound(move || r.with_item(|h| h.pool.clone())).text_size(11.0).text_color(theme().muted_foreground)
-            )
+            let host = pool_host.clone();
+            button(ButtonVariant::Ghost, ButtonSize::Xs)
+                .named("open-account-pool")
+                .child(text_bound(move || r.with_item(|h| h.pool.clone())).text_size(11.0).text_color(theme().muted_foreground))
+                .on_click(move |_| {
+                    s.pool_host.set(host.clone());
+                    s.settings_open.set(true);
+                })
         }))
         .child(show(move || !is_folded(s, &k3), move || host_projects(&app, r)))
         .into_element()
