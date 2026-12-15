@@ -293,12 +293,12 @@ fn header(app: &App) -> Div {
                             .truncate(true),
                         ),
                 )
-                .child(tooltip(
-                    div().max_width(pct(38.0)).min_width(0.0).child(
+                .child(div().flex_shrink(0.0).max_width(pct(40.0)).child(tooltip(
+                    div().min_width(0.0).child(
                         text_bound(move || account_caption(s)).text_size(12.0).text_color(t.muted_foreground).truncate(true),
                     ),
                     text_bound(move || account_caption(s)),
-                ))
+                )))
                 // Only a session doing something, or waiting for the user, gets a badge: idle is the normal state.
                 .child(dynamic_view(move || status_of(s), |st: &Option<SessionStatus>| match st {
                     Some(st @ (SessionStatus::Running | SessionStatus::WaitingForUser)) => status_badge(*st).into_element(),
