@@ -1,6 +1,8 @@
 //! The program's own Tailscale node (tailscale-rs), with its keys in the state directory.
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 use tailscale::{Config, Device, NodeInfo};
@@ -56,7 +58,7 @@ impl Node {
         let mut config = Config::default_with_key_file(&key_file).await?;
         config.requested_hostname = Some(hostname.to_owned());
         config.client_name = Some("cove".to_owned());
-        let device = Device::new(&config, auth_key).await?;
+        let device = new_device(config, auth_key).await?;
         Ok(Node {
             device,
             hostname: hostname.to_owned(),
@@ -112,4 +114,14 @@ impl Node {
     pub async fn shutdown(self) {
         let _ = self.device.shutdown(Some(Duration::from_secs(5))).await;
     }
+}
+
+/// `Device::new` behind a plain function returning a boxed future, so its body (the whole tailscale-rs
+/// runtime) is compiled once, here. An upstream `async fn` awaited directly is compiled in the crate that
+/// polls it, which put tailscale-rs into every rebuild of the app crate.
+fn new_device(
+    config: Config,
+    auth_key: Option<String>,
+) -> Pin<Box<dyn Future<Output = Result<Device, tailscale::Error>> + Send>> {
+    Box::pin(async move { Device::new(&config, auth_key).await })
 }
