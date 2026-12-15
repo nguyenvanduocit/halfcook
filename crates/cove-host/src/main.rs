@@ -1,4 +1,7 @@
-//! cove-host daemon entry point.
+//! cove-host daemon and CLI.
 #![forbid(unsafe_code)]
 
-fn main() {}
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    cove_host::cli::main().await
+}

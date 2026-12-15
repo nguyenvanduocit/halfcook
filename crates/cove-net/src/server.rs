@@ -77,11 +77,12 @@ impl ServerHandle {
     }
 }
 
-/// Serves the control and data endpoints on `unix_path` and, when `node` is given, on its tailnet address.
+/// Serves the control and data endpoints on `unix_path` when given and, when `node` is given, on its
+/// tailnet address. A host serves the socket at once and the tailnet once its node is signed in.
 pub async fn serve(
     handler: Arc<dyn Handler>,
     node: Option<Arc<Node>>,
-    unix_path: &Path,
+    unix_path: Option<&Path>,
 ) -> Result<ServerHandle, NetError> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let gate = match &node {
@@ -99,25 +100,27 @@ pub async fn serve(
     });
     let mut tasks = Vec::new();
 
-    if let Some(dir) = unix_path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    match tokio::fs::remove_file(unix_path).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let unix = tokio::net::UnixListener::bind(unix_path)?;
-    tokio::fs::set_permissions(unix_path, std::fs::Permissions::from_mode(0o600)).await?;
-    let local = router(Ctx {
-        shared: shared.clone(),
-        tailnet: false,
-    });
-    tasks.push(tokio::spawn(async move {
-        if let Err(e) = axum::serve(unix, local).await {
-            tracing::error!(error = %e, "unix listener stopped");
+    if let Some(unix_path) = unix_path {
+        if let Some(dir) = unix_path.parent() {
+            tokio::fs::create_dir_all(dir).await?;
         }
-    }));
+        match tokio::fs::remove_file(unix_path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let unix = tokio::net::UnixListener::bind(unix_path)?;
+        tokio::fs::set_permissions(unix_path, std::fs::Permissions::from_mode(0o600)).await?;
+        let local = router(Ctx {
+            shared: shared.clone(),
+            tailnet: false,
+        });
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = axum::serve(unix, local).await {
+                tracing::error!(error = %e, "unix listener stopped");
+            }
+        }));
+    }
 
     if let Some(n) = node {
         let ip = n.ipv4().await?;

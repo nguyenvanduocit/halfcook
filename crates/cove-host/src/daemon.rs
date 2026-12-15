@@ -1,0 +1,542 @@
+//! The host daemon: answers cove requests over the unix socket and the tailnet.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use cove_net::{AuthState, Caller, Handler, NetError, Node, ServerHandle, serve};
+use cove_proto::{
+    AttachFrom, ControlPush, ErrorCode, NodeAuth, NodeState, Request, Response, SessionEvent,
+    SessionId, SessionStatus, TitleSource,
+};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::eventlog::EventLog;
+use crate::images::ImageStore;
+use crate::launcher::Launcher;
+use crate::procscan::ProcScan;
+use crate::session::{HostCtx, SessionError, SessionHandle};
+use crate::store::{Store, StoreError};
+
+pub struct DaemonConfig {
+    pub state_dir: PathBuf,
+    pub launcher: Arc<dyn Launcher>,
+    pub procscan: Arc<dyn ProcScan>,
+    pub env: Vec<(String, String)>,
+    pub idle: Duration,
+    /// This machine's name in messages to the owner.
+    pub host_name: String,
+    /// Tailscale node name (`cove-host-<machine>`); `None` serves the unix socket only.
+    pub node_name: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Net(#[from] NetError),
+}
+
+/// Path of the local control socket under `state_dir`.
+#[must_use]
+pub fn socket_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("cove.sock")
+}
+
+/// The line `cove-host status` and the README show about Tailscale key expiry.
+#[must_use]
+pub fn key_expiry_hint(node_name: &str) -> String {
+    format!(
+        "Disable key expiry for {node_name} in the Tailscale admin console, or the host leaves the tailnet when its key expires"
+    )
+}
+
+#[derive(Default)]
+struct Tailnet {
+    node: Option<Arc<Node>>,
+    server: Option<ServerHandle>,
+    bring_up: Option<JoinHandle<()>>,
+}
+
+pub struct Daemon {
+    me: Weak<Daemon>,
+    ctx: Arc<HostCtx>,
+    state_dir: PathBuf,
+    node_name: Option<String>,
+    sessions: Mutex<HashMap<SessionId, SessionHandle>>,
+    tailnet: tokio::sync::Mutex<Tailnet>,
+}
+
+/// A running daemon; `stop` closes listeners, the tailnet node and every Claude process.
+pub struct DaemonHandle {
+    daemon: Arc<Daemon>,
+    server: ServerHandle,
+}
+
+impl DaemonHandle {
+    pub async fn stop(self) {
+        self.server.stop();
+        self.daemon.stop_tailnet().await;
+        let handles: Vec<SessionHandle> = self.daemon.sessions().drain().map(|(_, h)| h).collect();
+        for h in handles {
+            h.shutdown().await;
+        }
+    }
+}
+
+/// Opens the state, starts a task per session, serves the unix socket and, with a node name, brings
+/// the tailnet node up (the tailnet listener starts once the node is signed in).
+pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    let store = Store::open(&cfg.state_dir)?;
+    let (pushes, _) = broadcast::channel(256);
+    let ctx = Arc::new(HostCtx {
+        store: Arc::new(Mutex::new(store)),
+        images: ImageStore::new(&cfg.state_dir),
+        launcher: cfg.launcher,
+        procscan: cfg.procscan,
+        env: cfg.env,
+        idle: cfg.idle,
+        host_name: cfg.host_name,
+        pushes,
+    });
+    let daemon = Arc::new_cyclic(|me| Daemon {
+        me: me.clone(),
+        ctx,
+        state_dir: cfg.state_dir.clone(),
+        node_name: cfg.node_name,
+        sessions: Mutex::new(HashMap::new()),
+        tailnet: tokio::sync::Mutex::new(Tailnet::default()),
+    });
+    let records = daemon.ctx.store().all_sessions();
+    for record in records {
+        let id = record.info.id.clone();
+        match EventLog::open(&cfg.state_dir, &id) {
+            Ok(log) => {
+                daemon
+                    .sessions()
+                    .insert(id, SessionHandle::spawn(daemon.ctx.clone(), record, log));
+            }
+            Err(e) => tracing::error!(session = %id, error = %e, "cannot open the session log"),
+        }
+    }
+    let server = serve(daemon.clone(), None, Some(&socket_path(&cfg.state_dir))).await?;
+    if daemon.node_name.is_some() {
+        daemon.start_tailnet(None).await?;
+    }
+    Ok(DaemonHandle { daemon, server })
+}
+
+/// Runs until SIGINT or SIGTERM.
+pub async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
+    let handle = start(cfg).await?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(NetError::Io)?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    tracing::info!("stopping");
+    handle.stop().await;
+    Ok(())
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> Response {
+    Response::Error {
+        code,
+        message: message.into(),
+    }
+}
+
+fn store_error(e: &StoreError) -> Response {
+    let code = match e {
+        StoreError::InvalidPath { .. } => ErrorCode::InvalidPath,
+        StoreError::InvalidImage(_) => ErrorCode::InvalidImage,
+        StoreError::NotFound(_) => ErrorCode::NotFound,
+        _ => ErrorCode::Internal,
+    };
+    error(code, e.to_string())
+}
+
+fn session_error(e: &SessionError) -> Response {
+    match e {
+        SessionError::NoSuchRequest(_) | SessionError::WrongKind(..) => {
+            error(ErrorCode::NotFound, e.to_string())
+        }
+        SessionError::InvalidImage(_) => error(ErrorCode::InvalidImage, e.to_string()),
+        SessionError::Store(s) => store_error(s),
+        SessionError::Claude(_) | SessionError::Closed => error(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn done(r: Result<(), SessionError>) -> Response {
+    r.map_or_else(|e| session_error(&e), |()| Response::Ok)
+}
+
+impl Daemon {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionHandle>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handle(&self, id: &SessionId) -> Result<SessionHandle, Response> {
+        self.sessions()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| error(ErrorCode::NotFound, format!("session {id} not found")))
+    }
+
+    fn push(&self, push: ControlPush) {
+        let _ = self.ctx.pushes.send(push);
+    }
+
+    async fn start_tailnet(&self, auth_key: Option<String>) -> Result<(), NetError> {
+        let Some(name) = &self.node_name else {
+            return Ok(());
+        };
+        let node = Arc::new(Node::start(&self.state_dir, name, auth_key).await?);
+        let me = self.me.clone();
+        let waiting = node.clone();
+        let bring_up = tokio::spawn(async move {
+            if let Err(e) = waiting.wait_authorized(Duration::from_secs(2)).await {
+                tracing::error!(error = %e, "tailnet sign-in failed");
+                return;
+            }
+            let Some(daemon) = me.upgrade() else { return };
+            match serve(daemon.clone(), Some(waiting), None).await {
+                Ok(server) => daemon.tailnet.lock().await.server = Some(server),
+                Err(e) => tracing::error!(error = %e, "tailnet listener failed"),
+            }
+        });
+        let mut t = self.tailnet.lock().await;
+        t.node = Some(node);
+        t.bring_up = Some(bring_up);
+        Ok(())
+    }
+
+    async fn stop_tailnet(&self) {
+        let mut t = self.tailnet.lock().await;
+        if let Some(task) = t.bring_up.take() {
+            task.abort();
+        }
+        if let Some(server) = t.server.take() {
+            server.stop();
+        }
+        if let Some(node) = t.node.take()
+            && let Ok(node) = Arc::try_unwrap(node)
+        {
+            node.shutdown().await;
+        }
+    }
+
+    async fn node_state(&self) -> NodeState {
+        let hostname = self.node_name.clone().unwrap_or_default();
+        let key_expiry_hint = key_expiry_hint(&hostname);
+        let node = self.tailnet.lock().await.node.clone();
+        let Some(node) = node else {
+            return NodeState {
+                state: NodeAuth::Off,
+                hostname,
+                tailnet: None,
+                login_url: None,
+                key_expiry_hint,
+            };
+        };
+        match node.auth_state().await {
+            Ok(AuthState::Authorized) => NodeState {
+                state: NodeAuth::Authorized,
+                hostname,
+                tailnet: node.tailnet().await.ok().flatten(),
+                login_url: None,
+                key_expiry_hint,
+            },
+            Ok(AuthState::NeedsLogin(url)) => NodeState {
+                state: NodeAuth::NeedsLogin,
+                hostname,
+                tailnet: None,
+                login_url: Some(url.to_string()),
+                key_expiry_hint,
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "tailnet state unknown");
+                NodeState {
+                    state: NodeAuth::NeedsLogin,
+                    hostname,
+                    tailnet: None,
+                    login_url: None,
+                    key_expiry_hint,
+                }
+            }
+        }
+    }
+
+    async fn node_login(&self, auth_key: Option<String>) -> Response {
+        if self.node_name.is_none() {
+            return error(
+                ErrorCode::Forbidden,
+                "the tailnet is off (cove-host run --no-tailnet)",
+            );
+        }
+        let state = self.node_state().await;
+        if let (NodeAuth::NeedsLogin, Some(key)) = (state.state, auth_key) {
+            self.stop_tailnet().await;
+            if let Err(e) = self.start_tailnet(Some(key)).await {
+                return error(ErrorCode::Internal, e.to_string());
+            }
+            return Response::Node {
+                node: self.node_state().await,
+            };
+        }
+        Response::Node { node: state }
+    }
+
+    async fn node_logout(&self) -> Response {
+        if self.node_name.is_none() {
+            return error(
+                ErrorCode::Forbidden,
+                "the tailnet is off (cove-host run --no-tailnet)",
+            );
+        }
+        self.stop_tailnet().await;
+        if let Err(e) = std::fs::remove_file(Node::key_file(&self.state_dir))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return error(ErrorCode::Internal, e.to_string());
+        }
+        if let Err(e) = self.start_tailnet(None).await {
+            return error(ErrorCode::Internal, e.to_string());
+        }
+        Response::Node {
+            node: self.node_state().await,
+        }
+    }
+
+    async fn delete_project(&self, project: &cove_proto::ProjectId) -> Response {
+        let records = self.ctx.store().sessions(project, true);
+        if records.iter().any(|r| {
+            matches!(
+                r.info.status,
+                SessionStatus::Running | SessionStatus::WaitingForUser
+            )
+        }) {
+            return error(
+                ErrorCode::Forbidden,
+                "a turn is running in this project; stop it first",
+            );
+        }
+        for r in &records {
+            let handle = self.sessions().remove(&r.info.id);
+            if let Some(h) = handle {
+                h.shutdown().await;
+            }
+        }
+        match self.ctx.store().delete_project(project) {
+            Ok(()) => Response::Ok,
+            Err(e) => store_error(&e),
+        }
+    }
+
+    async fn dispatch(&self, caller: &Caller, req: Request) -> Result<Response, Response> {
+        let by = caller.name();
+        Ok(match req {
+            Request::Hello { .. } => Response::Ok,
+            Request::ListProjects => Response::Projects {
+                projects: self.ctx.store().projects(),
+            },
+            Request::CreateProject {
+                name,
+                path,
+                create_dir,
+            } => {
+                let project = self
+                    .ctx
+                    .store()
+                    .create_project(&name, &path, create_dir)
+                    .map_err(|e| store_error(&e))?;
+                Response::Project { project }
+            }
+            Request::DeleteProject { project } => self.delete_project(&project).await,
+            Request::ListSessions {
+                project,
+                include_archived,
+            } => {
+                let store = self.ctx.store();
+                if store.project(&project).is_none() {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("project {project} not found"),
+                    ));
+                }
+                Response::Sessions {
+                    sessions: store
+                        .sessions(&project, include_archived)
+                        .into_iter()
+                        .map(|r| r.info)
+                        .collect(),
+                }
+            }
+            Request::CreateSession { project, title } => {
+                let record = self
+                    .ctx
+                    .store()
+                    .create_session(&project, title)
+                    .map_err(|e| store_error(&e))?;
+                let log = EventLog::open(&self.state_dir, &record.info.id)
+                    .map_err(|e| store_error(&e))?;
+                let info = record.info.clone();
+                self.sessions().insert(
+                    info.id.clone(),
+                    SessionHandle::spawn(self.ctx.clone(), record, log),
+                );
+                self.push(ControlPush::SessionsChanged { project });
+                Response::Session { session: info }
+            }
+            Request::RenameSession { session, title } => {
+                let record = self
+                    .ctx
+                    .store()
+                    .update_session(&session, |r| {
+                        r.info.title = title.trim().to_owned();
+                        r.info.title_source = TitleSource::User;
+                    })
+                    .map_err(|e| store_error(&e))?;
+                self.push(ControlPush::SessionsChanged {
+                    project: record.info.project_id.clone(),
+                });
+                Response::Session {
+                    session: record.info,
+                }
+            }
+            Request::ArchiveSession { session, archived } => {
+                done(self.handle(&session)?.archive(archived).await)
+            }
+            Request::DeleteSession { session } => {
+                let handle = self.handle(&session)?;
+                handle.shutdown().await;
+                self.sessions().remove(&session);
+                let project = self
+                    .ctx
+                    .store()
+                    .session(&session)
+                    .map(|r| r.info.project_id);
+                self.ctx
+                    .store()
+                    .delete_session(&session)
+                    .map_err(|e| store_error(&e))?;
+                if let Some(project) = project {
+                    self.push(ControlPush::SessionsChanged { project });
+                }
+                Response::Ok
+            }
+            Request::Attach { session, .. } => {
+                self.handle(&session)?;
+                Response::Ok
+            }
+            Request::LoadBefore {
+                session,
+                before_seq,
+                turns,
+            } => {
+                let events = self
+                    .handle(&session)?
+                    .load_before(before_seq, turns)
+                    .await
+                    .map_err(|e| session_error(&e))?;
+                Response::Events { events }
+            }
+            Request::GetImage { session, image } => {
+                let (media_type, bytes) = self
+                    .ctx
+                    .images
+                    .get(&session, &image)
+                    .map_err(|e| store_error(&e))?;
+                Response::Image {
+                    media_type,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                }
+            }
+            Request::Prompt {
+                session,
+                text,
+                images,
+            } => done(self.handle(&session)?.prompt(text, images).await),
+            Request::Interrupt { session } => done(self.handle(&session)?.interrupt().await),
+            Request::AnswerPermission {
+                session,
+                request_id,
+                decision,
+            } => done(
+                self.handle(&session)?
+                    .answer_permission(request_id, decision, by)
+                    .await,
+            ),
+            Request::AnswerQuestion {
+                session,
+                request_id,
+                answers,
+            } => done(
+                self.handle(&session)?
+                    .answer_question(request_id, answers, by)
+                    .await,
+            ),
+            Request::AnswerPlan {
+                session,
+                request_id,
+                approve,
+                mode_after,
+            } => done(
+                self.handle(&session)?
+                    .answer_plan(request_id, approve, mode_after, by)
+                    .await,
+            ),
+            Request::AnswerElicitation {
+                session,
+                request_id,
+                action,
+            } => done(
+                self.handle(&session)?
+                    .answer_elicitation(request_id, action, by)
+                    .await,
+            ),
+            Request::SetPermissionMode { session, mode } => {
+                done(self.handle(&session)?.set_permission_mode(mode).await)
+            }
+            Request::SetModel { session, model } => {
+                done(self.handle(&session)?.set_model(model).await)
+            }
+            Request::NodeStatus => Response::Node {
+                node: self.node_state().await,
+            },
+            Request::NodeLogin { auth_key } => self.node_login(auth_key).await,
+            Request::NodeLogout => self.node_logout().await,
+        })
+    }
+}
+
+#[async_trait]
+impl Handler for Daemon {
+    async fn call(&self, caller: &Caller, req: Request) -> Response {
+        self.dispatch(caller, req).await.unwrap_or_else(|e| e)
+    }
+
+    async fn open_events(
+        &self,
+        _caller: &Caller,
+        session: &SessionId,
+        from: AttachFrom,
+    ) -> Result<mpsc::Receiver<SessionEvent>, ErrorCode> {
+        let handle = self.handle(session).map_err(|_| ErrorCode::NotFound)?;
+        handle
+            .subscribe(from)
+            .await
+            .map_err(|_| ErrorCode::NotFound)
+    }
+
+    fn pushes(&self) -> broadcast::Receiver<ControlPush> {
+        self.ctx.pushes.subscribe()
+    }
+}

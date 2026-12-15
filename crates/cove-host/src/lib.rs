@@ -1,9 +1,12 @@
 //! cove-host: runs Claude Code sessions for cove clients.
 #![forbid(unsafe_code)]
 
+pub mod cli;
+pub mod daemon;
 pub mod envcap;
 pub mod eventlog;
 pub mod images;
+pub mod launchd;
 pub mod launcher;
 pub mod mapping;
 pub mod procscan;

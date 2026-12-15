@@ -127,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pushes,
             });
             let sock = state.join("cove.sock");
-            let _server = serve(echo, n, &sock).await?;
+            let _server = serve(echo, n, Some(&sock)).await?;
             println!("serving; unix socket {}", sock.display());
             tokio::signal::ctrl_c().await?;
         }

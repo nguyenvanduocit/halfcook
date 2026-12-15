@@ -1,0 +1,268 @@
+//! `cove-host` commands. Everything but `run` talks to the running daemon over the unix socket.
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use cove_net::{Control, Dialer};
+use cove_proto::{NodeAuth, NodeState, Request, Response};
+
+use crate::daemon::{DaemonConfig, key_expiry_hint, socket_path};
+use crate::launcher::{Launcher as _, RealLauncher};
+
+#[derive(Parser)]
+#[command(
+    name = "cove-host",
+    about = "Runs Claude Code sessions for cove clients"
+)]
+struct Cli {
+    /// State directory (projects, sessions, logs, Tailscale keys).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the daemon in the foreground.
+    Run {
+        /// Serve the unix socket only.
+        #[arg(long)]
+        no_tailnet: bool,
+        /// Stop an idle Claude process after this many minutes.
+        #[arg(long, default_value_t = 30)]
+        idle_minutes: u64,
+    },
+    /// Show the daemon and tailnet state.
+    Status,
+    /// Sign the host's tailnet node in (browser URL, or an auth key from a file or stdin).
+    Login {
+        /// File holding a Tailscale auth key; `-` reads stdin.
+        #[arg(long)]
+        auth_key_file: Option<PathBuf>,
+    },
+    /// Sign the host's tailnet node out and forget its keys.
+    Logout,
+    /// Install and start the LaunchAgent.
+    Install,
+    /// Restart the daemon so it captures the login-shell environment again.
+    Reload,
+    /// Start Claude Code in a project the way cove does and print what it loaded.
+    Doctor { project_path: PathBuf },
+}
+
+fn default_state_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("Library/Application Support/cove/host")
+}
+
+/// This machine's name: the macOS local host name, else `hostname -s`.
+fn machine_name() -> String {
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    run("scutil", &["--get", "LocalHostName"])
+        .or_else(|| run("hostname", &["-s"]))
+        .unwrap_or_else(|| "host".into())
+}
+
+fn node_name() -> String {
+    format!("cove-host-{}", machine_name())
+}
+
+pub async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let state = cli.state_dir.unwrap_or_else(default_state_dir);
+    let result = match cli.cmd {
+        Cmd::Run {
+            no_tailnet,
+            idle_minutes,
+        } => run(&state, no_tailnet, idle_minutes).await,
+        Cmd::Status => status(&state).await,
+        Cmd::Login { auth_key_file } => login(&state, auth_key_file.as_deref()).await,
+        Cmd::Logout => node_call(&state, Request::NodeLogout)
+            .await
+            .map(|n| print_node(&n)),
+        Cmd::Install => crate::launchd::install(&state)
+            .map(|p| {
+                println!(
+                    "installed {} and started cove-host\n{}",
+                    p.display(),
+                    key_expiry_hint(&node_name())
+                )
+            })
+            .map_err(|e| e.to_string()),
+        Cmd::Reload => crate::launchd::reload()
+            .map(|()| println!("restarted cove-host"))
+            .map_err(|e| e.to_string()),
+        Cmd::Doctor { project_path } => doctor(&project_path).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cove-host: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), String> {
+    tracing_subscriber::fmt()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let env = crate::envcap::capture_login_env().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "could not capture the login-shell environment; using the daemon's");
+        vec![]
+    });
+    let cfg = DaemonConfig {
+        state_dir: state.to_owned(),
+        launcher: Arc::new(RealLauncher::new(&env)),
+        procscan: Arc::new(crate::procscan::SysinfoScan),
+        env,
+        idle: Duration::from_secs(idle_minutes.saturating_mul(60)),
+        host_name: machine_name(),
+        node_name: (!no_tailnet).then(node_name),
+    };
+    crate::daemon::run(cfg).await.map_err(|e| e.to_string())
+}
+
+async fn connect(state: &Path) -> Result<Control, String> {
+    let sock = socket_path(state);
+    Control::connect(&Dialer::Unix(sock.clone()))
+        .await
+        .map_err(|e| format!("cove-host is not running (socket {}): {e}", sock.display()))
+}
+
+async fn node_call(state: &Path, req: Request) -> Result<NodeState, String> {
+    match connect(state)
+        .await?
+        .call(req)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Response::Node { node } => Ok(node),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
+fn print_node(n: &NodeState) {
+    match n.state {
+        NodeAuth::Authorized => {
+            println!(
+                "tailnet: signed in as {} ({})",
+                n.hostname,
+                n.tailnet.as_deref().unwrap_or("tailnet unknown")
+            );
+        }
+        NodeAuth::NeedsLogin => match &n.login_url {
+            Some(url) => println!("tailnet: {} needs sign-in: open {url}", n.hostname),
+            None => println!("tailnet: {} is not signed in yet", n.hostname),
+        },
+        NodeAuth::Off => println!("tailnet: off (unix socket only)"),
+    }
+    if n.state != NodeAuth::Off {
+        println!("{}", n.key_expiry_hint);
+    }
+}
+
+async fn status(state: &Path) -> Result<(), String> {
+    let control = connect(state).await?;
+    let Response::Projects { projects } = control
+        .call(Request::ListProjects)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("unexpected reply to ListProjects".into());
+    };
+    println!(
+        "cove-host: running (socket {})",
+        socket_path(state).display()
+    );
+    println!("projects: {}", projects.len());
+    for p in &projects {
+        println!(
+            "  {} {}{}",
+            p.name,
+            p.path,
+            if p.missing { " (missing)" } else { "" }
+        );
+    }
+    match control
+        .call(Request::NodeStatus)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Response::Node { node } => print_node(&node),
+        other => return Err(format!("unexpected reply: {other:?}")),
+    }
+    Ok(())
+}
+
+async fn login(state: &Path, key_file: Option<&Path>) -> Result<(), String> {
+    let auth_key = match key_file {
+        None => None,
+        Some(p) if p == Path::new("-") => {
+            let mut key = String::new();
+            std::io::stdin()
+                .read_to_string(&mut key)
+                .map_err(|e| e.to_string())?;
+            Some(key.trim().to_owned())
+        }
+        Some(p) => Some(
+            std::fs::read_to_string(p)
+                .map_err(|e| format!("{}: {e}", p.display()))?
+                .trim()
+                .to_owned(),
+        ),
+    };
+    let node = node_call(state, Request::NodeLogin { auth_key }).await?;
+    print_node(&node);
+    Ok(())
+}
+
+async fn doctor(project: &Path) -> Result<(), String> {
+    let project =
+        std::fs::canonicalize(project).map_err(|e| format!("{}: {e}", project.display()))?;
+    let env = crate::envcap::capture_login_env().map_err(|e| e.to_string())?;
+    let opts = claude_code_agent::SessionOptions {
+        cwd: Some(project.clone()),
+        setting_sources: Some(vec!["user".into(), "project".into(), "local".into()]),
+        clear_env: !env.is_empty(),
+        env: env.clone(),
+        ..claude_code_agent::SessionOptions::default()
+    };
+    let session = RealLauncher::new(&env)
+        .launch(opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("project: {}", project.display());
+    if let Some(init) = session.initialize_response() {
+        println!(
+            "initialize: {}",
+            serde_json::to_string_pretty(init).unwrap_or_default()
+        );
+    }
+    match session.mcp_status().await {
+        Ok(mcp) => println!(
+            "mcp servers: {}",
+            serde_json::to_string_pretty(&mcp).unwrap_or_default()
+        ),
+        Err(e) => println!("mcp servers: unavailable ({e})"),
+    }
+    session.close().await;
+    Ok(())
+}
