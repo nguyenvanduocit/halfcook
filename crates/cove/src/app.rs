@@ -28,21 +28,18 @@ pub(crate) const AMBER: u32 = 0xf59e0b;
 pub(crate) const VIOLET: u32 = 0xa78bfa;
 pub(crate) const RED: u32 = 0xf87171;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectView {
     pub(crate) project: Project,
     pub(crate) sessions: Vec<SessionInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostView {
     pub(crate) name: String,
     pub(crate) up: bool,
     pub(crate) projects: Vec<ProjectView>,
 }
-
-// Strings, bools and enums only: equality is total.
-impl Eq for HostView {}
 
 /// An image of a sent message, by its id.
 #[derive(Debug, Clone, PartialEq)]

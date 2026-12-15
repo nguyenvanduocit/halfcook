@@ -17,7 +17,7 @@ macro_rules! id_type {
 }
 id_type!(ProjectId, SessionId, RequestId, Ticket, ImageId);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
@@ -42,7 +42,7 @@ pub enum SessionStatus {
     Stopped,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
     pub project_id: ProjectId,

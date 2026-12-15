@@ -1,7 +1,7 @@
 //! The sidebar: "New session", hosts → projects → sessions, and at the foot "Add host" and this Mac's Tailscale
 //! sign-in.
-use cove_proto::{SessionInfo, SessionStatus};
-use gui::component::{dynamic_view, show};
+use cove_proto::{ProjectId, SessionId, SessionInfo, SessionStatus};
+use gui::component::{Row, dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, Signal, div, icon, text, text_bound};
 use shadcn::{
@@ -10,7 +10,7 @@ use shadcn::{
 };
 
 use crate::app::{
-    App, GREEN, HostView, ProjectView, archive_session, column, current_project, dot, new_project, new_session,
+    App, HostView, ProjectView, archive_session, column, current_project, dot, new_project, new_session,
     open_session, row, status_color,
 };
 use crate::net::SignIn;
@@ -20,8 +20,6 @@ pub(crate) const WIDTH: f32 = 280.0;
 
 pub(crate) fn sidebar(app: App) -> Element {
     let t = theme();
-    let s = app.s;
-    let list = app.clone();
     column(0.0)
         .named("sidebar")
         .width(WIDTH)
@@ -38,7 +36,7 @@ pub(crate) fn sidebar(app: App) -> Element {
                 .overflow_y(Overflow::Scroll)
                 .padding_x(8.0)
                 .padding_bottom(12.0)
-                .child(dynamic_view(move || (s.hosts.get(), s.folded.get()), move |(hosts, _)| host_list(&list, hosts))),
+                .child(host_list(&app)),
         )
         .child(footer(app))
         .into_element()
@@ -83,23 +81,27 @@ fn chevron(folded: bool) -> Element {
     icon(if folded { Icon::ChevronRight } else { Icon::ChevronDown }).size(14.0).text_color(theme().muted_foreground).into_element()
 }
 
-fn host_list(app: &App, hosts: &[HostView]) -> Element {
-    let mut list = column(2.0);
-    for h in hosts {
-        list = list.child(host_section(app, h));
-    }
-    list.into_element()
+/// One row per host, kept by name: a write to `hosts` updates the rows in place, and only a host that comes or
+/// goes mounts or leaves.
+fn host_list(app: &App) -> Element {
+    let (s, app) = (app.s, app.clone());
+    column(2.0).child(each(move || s.hosts.get(), |h: &HostView| h.name.clone(), move |r| host_section(&app, r))).into_element()
 }
 
-fn host_section(app: &App, h: &HostView) -> Element {
+/// Whether the sidebar section `key` is folded. Tracks `folded`.
+fn is_folded(s: crate::app::State, key: &str) -> bool {
+    s.folded.with(|f| f.contains(key))
+}
+
+fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     let t = theme();
     let s = app.s;
-    let key = format!("h:{}", h.name);
-    let folded = s.folded.with_untracked(|f| f.contains(&key));
+    let name = r.key();
+    let key = format!("h:{name}");
     let hovered = Signal::new(false);
-    let (dot_color, word) = if h.up { (Color::hex(GREEN), "connected") } else { (t.muted_foreground.opacity(0.6), "connecting…") };
-    let (a, name) = (app.clone(), h.name.clone());
-    let glyph = if h.name == crate::hosts::THIS_MAC { Icon::House } else { Icon::Cloud };
+    let (a, host) = (app.clone(), name.clone());
+    let glyph = if name == crate::hosts::THIS_MAC { Icon::House } else { Icon::Cloud };
+    let (k1, k2, k3) = (key.clone(), key.clone(), key);
     let head = row(8.0)
         .padding_left(8.0)
         .padding_right(4.0)
@@ -111,43 +113,62 @@ fn host_section(app: &App, h: &HostView) -> Element {
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .cursor(Cursor::Pointer)
-                .on_click(move |_| toggle(s, &key))
+                .on_click(move |_| toggle(s, &k1))
                 .child(icon(glyph).size(15.0).text_color(t.muted_foreground))
-                .child(text(present::host_label(&h.name)).text_size(13.0).font_weight(600).truncate(true).min_width(0.0))
+                .child(text(present::host_label(&name)).text_size(13.0).font_weight(600).truncate(true).min_width(0.0))
                 // Only a host that is not answering says so.
-                .when(!h.up, |r| r.child(tooltip(div().padding(2.0).child(dot(dot_color, 6.0)), text(word))))
-                .when(folded, |r| r.child(chevron(true)))
+                .child(show(
+                    move || !r.with_item(|h| h.up),
+                    move || tooltip(div().padding(2.0).child(dot(theme().muted_foreground.opacity(0.6), 6.0)), text("connecting…")),
+                ))
+                .child(show(move || is_folded(s, &k2), || chevron(true)))
                 .child(div().flex_grow(1.0).height(20.0)),
         )
         .child(tooltip(
-            hover_action(hovered, Icon::Plus).named("host-new-project").on_click(move |_| new_project(&a, &name)),
+            hover_action(hovered, Icon::Plus).named("host-new-project").on_click(move |_| new_project(&a, &host)),
             text("New project"),
         ));
-    let mut c = column(1.0).child(head);
-    if folded {
-        return c.into_element();
-    }
-    if h.projects.is_empty() {
-        let (a, name) = (app.clone(), h.name.clone());
-        let muted = t.muted_foreground;
-        c = c.child(if h.up {
-            row(8.0)
-                .padding_left(8.0)
-                .height(30.0)
-                .radius(6.0)
-                .cursor(Cursor::Pointer)
-                .text_color(muted)
-                .on_click(move |_| new_project(&a, &name))
-                .child(icon(Icon::Plus).size(15.0))
-                .child(text("New project").text_size(13.0))
-        } else {
-            row(0.0).padding_left(8.0).height(30.0).child(text("Not connected").text_size(13.0).text_color(muted))
-        });
-    }
-    for p in &h.projects {
-        c = c.child(project_section(app, &h.name, p));
-    }
-    c.into_element()
+    let app = app.clone();
+    column(1.0)
+        .child(head)
+        .child(show(move || !is_folded(s, &k3), move || host_projects(&app, r)))
+        .into_element()
+}
+
+/// An unfolded host's projects, kept by id; "New project" or "Not connected" while it has none.
+fn host_projects(app: &App, r: Row<HostView, String>) -> Div {
+    let host = r.key();
+    let (a, name) = (app.clone(), host.clone());
+    let app = app.clone();
+    column(1.0)
+        .child(show(
+            move || r.with_item(|h| h.projects.is_empty()),
+            move || {
+                let (a, name) = (a.clone(), name.clone());
+                dynamic_view(move || r.with_item(|h| h.up), move |up| {
+                    let muted = theme().muted_foreground;
+                    if *up {
+                        let (a, name) = (a.clone(), name.clone());
+                        row(8.0)
+                            .padding_left(8.0)
+                            .height(30.0)
+                            .radius(6.0)
+                            .cursor(Cursor::Pointer)
+                            .text_color(muted)
+                            .on_click(move |_| new_project(&a, &name))
+                            .child(icon(Icon::Plus).size(15.0))
+                            .child(text("New project").text_size(13.0))
+                    } else {
+                        row(0.0).padding_left(8.0).height(30.0).child(text("Not connected").text_size(13.0).text_color(muted))
+                    }
+                })
+            },
+        ))
+        .child(each(
+            move || r.with_item(|h| h.projects.clone()),
+            |p: &ProjectView| p.project.id.clone(),
+            move |p| project_section(&app, &host, p),
+        ))
 }
 
 fn toggle(s: crate::app::State, key: &str) {
@@ -158,14 +179,15 @@ fn toggle(s: crate::app::State, key: &str) {
     });
 }
 
-fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
+fn project_section(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div {
     let t = theme();
     let s = app.s;
-    let key = format!("p:{host}/{}", p.project.id.0);
-    let folded = s.folded.with_untracked(|f| f.contains(&key));
+    let id = r.key();
+    let key = format!("p:{host}/{}", id.0);
     let hovered = Signal::new(false);
-    let (a, h1, id1) = (app.clone(), host.to_owned(), p.project.id.clone());
-    let del = (host.to_owned(), p.project.id.clone(), p.project.name.clone());
+    let (a, h1, id1) = (app.clone(), host.to_owned(), id.clone());
+    let (h2, id2) = (host.to_owned(), id);
+    let (k1, k2, k3) = (key.clone(), key.clone(), key);
     let head = row(6.0)
         .padding_left(8.0)
         .padding_right(4.0)
@@ -177,9 +199,9 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .cursor(Cursor::Pointer)
-                .on_click(move |_| toggle(s, &key))
+                .on_click(move |_| toggle(s, &k1))
                 .child(
-                    text(p.project.name.clone())
+                    text_bound(move || r.with_item(|p| p.project.name.clone()))
                         .text_size(12.0)
                         .font_weight(500)
                         .text_color(t.muted_foreground)
@@ -187,13 +209,16 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
                         .min_width(0.0)
                         .flex_shrink(1.0),
                 )
-                .when(folded, |r| r.child(chevron(true)))
-                .when(p.project.missing, |r| {
-                    r.child(tooltip(
-                        div().child(icon(Icon::TriangleAlert).size(13.0).text_color(t.destructive)),
-                        text("The folder is missing on the host"),
-                    ))
-                })
+                .child(show(move || is_folded(s, &k2), || chevron(true)))
+                .child(show(
+                    move || r.with_item(|p| p.project.missing),
+                    || {
+                        tooltip(
+                            div().child(icon(Icon::TriangleAlert).size(13.0).text_color(theme().destructive)),
+                            text("The folder is missing on the host"),
+                        )
+                    },
+                ))
                 .child(div().flex_grow(1.0).height(20.0)),
         )
         .child(tooltip(
@@ -206,34 +231,44 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
                 .child(
                     dropdown_menu_content().child(
                         dropdown_menu_item("Delete project", MenuItem::default().variant(MenuItemVariant::Destructive))
-                            .on_select(move |_| s.deleting.set(Some(del.clone())))
+                            .on_select(move |_| {
+                                let name = r.item_untracked().project.name;
+                                s.deleting.set(Some((h2.clone(), id2.clone(), name)));
+                            })
                             .child("Delete project…"),
                     ),
                 ),
         );
-    let mut c = column(1.0).child(head);
-    if !folded {
-        if p.sessions.is_empty() {
-            c = c.child(text("No sessions yet").text_size(12.0).text_color(t.muted_foreground).padding_left(8.0).padding_y(5.0));
-        }
-        for x in &p.sessions {
-            c = c.child(session_row(app, host, x));
-        }
-    }
-    c
+    let (app, host) = (app.clone(), host.to_owned());
+    column(1.0).child(head).child(show(move || !is_folded(s, &k3), move || project_sessions(&app, &host, r)))
+}
+
+/// An unfolded project's sessions, kept by id; "No sessions yet" while it has none.
+fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div {
+    let (app, host) = (app.clone(), host.to_owned());
+    column(1.0)
+        .child(show(
+            move || r.with_item(|p| p.sessions.is_empty()),
+            || text("No sessions yet").text_size(12.0).text_color(theme().muted_foreground).padding_left(8.0).padding_y(5.0),
+        ))
+        .child(each(
+            move || r.with_item(|p| p.sessions.clone()),
+            |x: &SessionInfo| x.id.clone(),
+            move |x| session_row(&app, &host, x),
+        ))
 }
 
 /// A session's row; a right click on it offers "Archive".
-fn session_row(app: &App, host: &str, x: &SessionInfo) -> Element {
+fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element {
     let t = theme();
     let open = app.s.open;
-    let key = (host.to_owned(), x.id.clone());
+    let key = (host.to_owned(), r.key());
     let selected = key.clone();
     let a = app.clone();
-    let busy = matches!(x.status, SessionStatus::Running | SessionStatus::WaitingForUser);
     let selected2 = selected.clone();
     let hovered = Signal::new(false);
     let (archiver, archived) = (app.clone(), key.clone());
+    let (now, at) = (app.s.now, r.item_untracked().created_at);
     let area = row(8.0)
         .named("session-row")
         .flex_grow(1.0)
@@ -262,23 +297,26 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Element {
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
         .child(session_glyph())
         .child(
-            text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() })
+            text_bound(move || r.with_item(|x| if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() }))
                 .text_size(13.0)
                 .truncate(true)
                 .min_width(0.0)
                 .flex_grow(1.0),
         )
-        .child(if busy {
-            row(5.0)
-                .flex_shrink(0.0)
-                .child(dot(status_color(x.status), 6.0))
-                .child(text(present::status_word(x.status)).text_size(11.0).text_color(status_color(x.status)))
-        } else {
-            let (now, at) = (app.s.now, x.created_at.clone());
-            row(0.0)
-                .flex_shrink(0.0)
-                .child(text_bound(move || present::ago(&at, now.get())).text_size(11.0).text_color(t.muted_foreground))
-        });
+        .child(dynamic_view(move || r.with_item(|x| x.status), move |status| {
+            let status = *status;
+            if matches!(status, SessionStatus::Running | SessionStatus::WaitingForUser) {
+                row(5.0)
+                    .flex_shrink(0.0)
+                    .child(dot(status_color(status), 6.0))
+                    .child(text(present::status_word(status)).text_size(11.0).text_color(status_color(status)))
+            } else {
+                let at = at.clone();
+                row(0.0)
+                    .flex_shrink(0.0)
+                    .child(text_bound(move || present::ago(&at, now.get())).text_size(11.0).text_color(theme().muted_foreground))
+            }
+        }));
     context_menu()
         .child(context_menu_trigger(area))
         .child(
