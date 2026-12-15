@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cove-proto"]
+members = ["crates/cove-proto", "crates/cove-net"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,14 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+cove-proto = { path = "crates/cove-proto" }
+cove-net = { path = "crates/cove-net" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+futures-util = { version = "0.3", features = ["sink"] }
+tailscale = { git = "https://github.com/tailscale/tailscale-rs", rev = "850e4b73deeaff22d18c438ae6df59b71c592541", features = ["axum"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

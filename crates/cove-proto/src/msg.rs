@@ -108,31 +108,94 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
-    Hello { api_revision: u32 },
+    Hello {
+        api_revision: u32,
+    },
     ListProjects,
-    CreateProject { name: String, path: String, create_dir: bool },
-    DeleteProject { project: ProjectId },
-    ListSessions { project: ProjectId, include_archived: bool },
-    CreateSession { project: ProjectId, title: Option<String> },
-    RenameSession { session: SessionId, title: String },
-    ArchiveSession { session: SessionId, archived: bool },
-    DeleteSession { session: SessionId },
-    Attach { session: SessionId, from: AttachFrom },
-    LoadBefore { session: SessionId, before_seq: u64, turns: u32 },
-    GetImage { session: SessionId, image: ImageId },
-    Prompt { session: SessionId, text: String, images: Vec<ImageInput> },
-    Interrupt { session: SessionId },
-    AnswerPermission { session: SessionId, request_id: RequestId, decision: PermissionDecision },
+    CreateProject {
+        name: String,
+        path: String,
+        create_dir: bool,
+    },
+    DeleteProject {
+        project: ProjectId,
+    },
+    ListSessions {
+        project: ProjectId,
+        include_archived: bool,
+    },
+    CreateSession {
+        project: ProjectId,
+        title: Option<String>,
+    },
+    RenameSession {
+        session: SessionId,
+        title: String,
+    },
+    ArchiveSession {
+        session: SessionId,
+        archived: bool,
+    },
+    DeleteSession {
+        session: SessionId,
+    },
+    Attach {
+        session: SessionId,
+        from: AttachFrom,
+    },
+    LoadBefore {
+        session: SessionId,
+        before_seq: u64,
+        turns: u32,
+    },
+    GetImage {
+        session: SessionId,
+        image: ImageId,
+    },
+    Prompt {
+        session: SessionId,
+        text: String,
+        images: Vec<ImageInput>,
+    },
+    Interrupt {
+        session: SessionId,
+    },
+    AnswerPermission {
+        session: SessionId,
+        request_id: RequestId,
+        decision: PermissionDecision,
+    },
     /// Question text → chosen label(s), as AskUserQuestion expects.
-    AnswerQuestion { session: SessionId, request_id: RequestId, answers: BTreeMap<String, String> },
-    AnswerPlan { session: SessionId, request_id: RequestId, approve: bool, mode_after: Option<PermissionMode> },
-    AnswerElicitation { session: SessionId, request_id: RequestId, action: ElicitationAction },
-    SetPermissionMode { session: SessionId, mode: PermissionMode },
-    SetModel { session: SessionId, model: Option<String> },
+    AnswerQuestion {
+        session: SessionId,
+        request_id: RequestId,
+        answers: BTreeMap<String, String>,
+    },
+    AnswerPlan {
+        session: SessionId,
+        request_id: RequestId,
+        approve: bool,
+        mode_after: Option<PermissionMode>,
+    },
+    AnswerElicitation {
+        session: SessionId,
+        request_id: RequestId,
+        action: ElicitationAction,
+    },
+    SetPermissionMode {
+        session: SessionId,
+        mode: PermissionMode,
+    },
+    SetModel {
+        session: SessionId,
+        model: Option<String>,
+    },
     /// Local (unix socket) callers only.
     NodeStatus,
     /// Local callers only. The key travels inside the socket, never on argv.
-    NodeLogin { auth_key: Option<String> },
+    NodeLogin {
+        auth_key: Option<String>,
+    },
     /// Local callers only.
     NodeLogout,
 }
@@ -175,22 +238,47 @@ pub struct NodeState {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
     Ok,
-    Hello { revision: u32, min_supported: u32 },
-    Projects { projects: Vec<Project> },
-    Project { project: Project },
-    Sessions { sessions: Vec<SessionInfo> },
-    Session { session: SessionInfo },
-    Attached { ticket: Ticket },
-    Events { events: Vec<SessionEvent> },
-    Image { media_type: String, data_base64: String },
-    Node { node: NodeState },
-    Error { code: ErrorCode, message: String },
+    Hello {
+        revision: u32,
+        min_supported: u32,
+    },
+    Projects {
+        projects: Vec<Project>,
+    },
+    Project {
+        project: Project,
+    },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
+    Session {
+        session: SessionInfo,
+    },
+    Attached {
+        ticket: Ticket,
+    },
+    Events {
+        events: Vec<SessionEvent>,
+    },
+    Image {
+        media_type: String,
+        data_base64: String,
+    },
+    Node {
+        node: NodeState,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ControlPush {
-    SessionsChanged { project: ProjectId },
+    SessionsChanged {
+        project: ProjectId,
+    },
     StatusChanged {
         session: SessionId,
         project: ProjectId,
@@ -219,7 +307,10 @@ impl TaskInfo {
     /// A task still holds the session open while its status is not terminal.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        !matches!(self.status.as_str(), "completed" | "failed" | "killed" | "stopped" | "cancelled")
+        !matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "killed" | "stopped" | "cancelled"
+        )
     }
 }
 
@@ -236,14 +327,39 @@ pub struct SessionEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum EventKind {
-    UserPrompt { text: String, images: Vec<ImageId> },
-    Text { text: String },
-    Thinking { text: String },
-    ToolUse { id: String, name: String, input: Value, server: bool },
-    ToolResult { tool_use_id: String, content: Value, is_error: bool, structured: Option<Value> },
-    Subagent { parent_tool_use_id: String, event: Box<EventKind> },
-    Done { cost_usd: Option<f64> },
-    Error { message: String, kind: ErrorKind },
+    UserPrompt {
+        text: String,
+        images: Vec<ImageId>,
+    },
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        server: bool,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: Value,
+        is_error: bool,
+        structured: Option<Value>,
+    },
+    Subagent {
+        parent_tool_use_id: String,
+        event: Box<EventKind>,
+    },
+    Done {
+        cost_usd: Option<f64>,
+    },
+    Error {
+        message: String,
+        kind: ErrorKind,
+    },
     PermissionRequested {
         request_id: RequestId,
         tool_name: String,
@@ -251,8 +367,14 @@ pub enum EventKind {
         decision_reason: Option<String>,
         suggestions: Option<Value>,
     },
-    QuestionRequested { request_id: RequestId, questions: Value },
-    PlanRequested { request_id: RequestId, plan: String },
+    QuestionRequested {
+        request_id: RequestId,
+        questions: Value,
+    },
+    PlanRequested {
+        request_id: RequestId,
+        plan: String,
+    },
     ElicitationRequested {
         request_id: RequestId,
         server: String,
@@ -260,8 +382,17 @@ pub enum EventKind {
         url: Option<String>,
         schema: Option<Value>,
     },
-    RequestResolved { request_id: RequestId, by: String },
-    BackgroundTasks { tasks: Vec<TaskInfo> },
-    RateLimited { resets_at: Option<String> },
-    StatusChanged { status: SessionStatus },
+    RequestResolved {
+        request_id: RequestId,
+        by: String,
+    },
+    BackgroundTasks {
+        tasks: Vec<TaskInfo>,
+    },
+    RateLimited {
+        resets_at: Option<String>,
+    },
+    StatusChanged {
+        status: SessionStatus,
+    },
 }

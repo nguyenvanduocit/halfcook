@@ -47,9 +47,15 @@ fn cap_kind(kind: &mut EventKind, max: usize) -> bool {
         | EventKind::Thinking { text }
         | EventKind::Error { message: text, .. }
         | EventKind::PlanRequested { plan: text, .. } => cap_string(text, max),
-        EventKind::ToolUse { input, .. } | EventKind::PermissionRequested { input, .. } => cap_value(input, max),
+        EventKind::ToolUse { input, .. } | EventKind::PermissionRequested { input, .. } => {
+            cap_value(input, max)
+        }
         EventKind::QuestionRequested { questions, .. } => cap_value(questions, max),
-        EventKind::ToolResult { content, structured, .. } => {
+        EventKind::ToolResult {
+            content,
+            structured,
+            ..
+        } => {
             let a = cap_value(content, max);
             let b = structured.as_mut().is_some_and(|s| cap_value(s, max));
             a || b
@@ -87,7 +93,11 @@ fn cap_value(v: &mut Value, max: usize) -> bool {
 /// Session title from its first prompt: the first non-empty line, at most 60 characters.
 #[must_use]
 pub fn auto_title(prompt: &str) -> String {
-    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if line.is_empty() {
         return "New session".to_owned();
     }
@@ -102,7 +112,13 @@ mod tests {
     use serde_json::json;
 
     fn ev(kind: EventKind) -> SessionEvent {
-        SessionEvent { session: SessionId("s1".into()), seq: 7, at: "2026-12-15T00:00:00Z".into(), truncated: false, kind }
+        SessionEvent {
+            session: SessionId("s1".into()),
+            seq: 7,
+            at: "2026-12-15T00:00:00Z".into(),
+            truncated: false,
+            kind,
+        }
     }
 
     #[test]
@@ -112,7 +128,10 @@ mod tests {
             body: Request::Prompt {
                 session: SessionId("s1".into()),
                 text: "hi".into(),
-                images: vec![ImageInput { media_type: "image/png".into(), data_base64: "AA==".into() }],
+                images: vec![ImageInput {
+                    media_type: "image/png".into(),
+                    data_base64: "AA==".into(),
+                }],
             },
         };
         let text = encode(&req).unwrap();
@@ -121,21 +140,35 @@ mod tests {
 
         let nested = ev(EventKind::Subagent {
             parent_tool_use_id: "tu1".into(),
-            event: Box::new(EventKind::ToolUse { id: "x".into(), name: "Read".into(), input: json!({"file_path": "/a"}), server: false }),
+            event: Box::new(EventKind::ToolUse {
+                id: "x".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "/a"}),
+                server: false,
+            }),
         });
         let text = encode(&nested).unwrap();
         assert_eq!(decode::<SessionEvent>(&text).unwrap(), nested);
 
-        let push = ServerMsg::Push { push: ControlPush::SessionsChanged { project: ProjectId("p".into()) } };
+        let push = ServerMsg::Push {
+            push: ControlPush::SessionsChanged {
+                project: ProjectId("p".into()),
+            },
+        };
         assert_eq!(decode::<ServerMsg>(&encode(&push).unwrap()).unwrap(), push);
     }
 
     #[test]
     fn too_large_rejected() {
-        let big = ev(EventKind::Text { text: "x".repeat(MAX_MESSAGE + 1) });
+        let big = ev(EventKind::Text {
+            text: "x".repeat(MAX_MESSAGE + 1),
+        });
         assert!(matches!(encode(&big), Err(CodecError::TooLarge(n)) if n > MAX_MESSAGE));
         let huge = format!("\"{}\"", "y".repeat(MAX_MESSAGE + 1));
-        assert!(matches!(decode::<String>(&huge), Err(CodecError::TooLarge(_))));
+        assert!(matches!(
+            decode::<String>(&huge),
+            Err(CodecError::TooLarge(_))
+        ));
     }
 
     #[test]
@@ -155,20 +188,37 @@ mod tests {
         });
         cap_fields(&mut e, MAX_FIELD);
         assert!(e.truncated);
-        let EventKind::ToolResult { content, structured, .. } = &e.kind else { panic!("kind changed") };
+        let EventKind::ToolResult {
+            content,
+            structured,
+            ..
+        } = &e.kind
+        else {
+            panic!("kind changed")
+        };
         assert!(content.as_str().unwrap().len() <= MAX_FIELD);
         assert!(serde_json::to_string(structured).unwrap().len() <= MAX_FIELD + 64);
 
-        let mut small = ev(EventKind::Text { text: "short".into() });
+        let mut small = ev(EventKind::Text {
+            text: "short".into(),
+        });
         cap_fields(&mut small, MAX_FIELD);
         assert!(!small.truncated);
-        assert_eq!(small.kind, EventKind::Text { text: "short".into() });
+        assert_eq!(
+            small.kind,
+            EventKind::Text {
+                text: "short".into()
+            }
+        );
     }
 
     #[test]
     fn auto_title_first_line_60() {
         assert_eq!(auto_title("fix login\nmore"), "fix login");
-        assert_eq!(auto_title("\n\n  why does it fail  \nx"), "why does it fail");
+        assert_eq!(
+            auto_title("\n\n  why does it fail  \nx"),
+            "why does it fail"
+        );
         assert_eq!(auto_title(&"a".repeat(80)).chars().count(), 60);
         assert_eq!(auto_title(&"ư".repeat(80)).chars().count(), 60);
         assert_eq!(auto_title("   "), "New session");
