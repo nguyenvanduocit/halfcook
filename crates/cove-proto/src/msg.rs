@@ -171,6 +171,12 @@ pub enum Request {
     Interrupt {
         session: SessionId,
     },
+    /// A message from another agent: queued as a prompt that starts with `From: <from>`.
+    Deliver {
+        session: SessionId,
+        from: crate::AgentAddr,
+        text: String,
+    },
     AnswerPermission {
         session: SessionId,
         request_id: RequestId,

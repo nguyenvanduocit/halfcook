@@ -64,7 +64,10 @@ pub fn map_event(e: &AgentEvent, host: &str) -> Option<EventKind> {
         },
         AgentEvent::Error(err)
             if (err.kind == TurnErrorKind::Api && is_auth_failure(&err.message))
-                || err.message.to_ascii_lowercase().contains("oauth token revoked") =>
+                || err
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("oauth token revoked") =>
         {
             EventKind::Error {
                 kind: ErrorKind::AuthExpired,

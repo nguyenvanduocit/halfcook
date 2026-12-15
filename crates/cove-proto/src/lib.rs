@@ -1,9 +1,11 @@
 //! cove wire protocol: message types, JSON codec, API revision range. Pure: no I/O.
 #![forbid(unsafe_code)]
 
+pub mod addr;
 pub mod codec;
 pub mod msg;
 
+pub use addr::{AddrError, AgentAddr};
 pub use codec::{CodecError, MAX_FIELD, MAX_MESSAGE, auto_title, cap_fields, decode, encode};
 pub use msg::*;
 

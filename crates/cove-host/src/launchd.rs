@@ -32,7 +32,11 @@ pub fn plist(exe: &Path, state_dir: &Path, log: &Path, no_tailnet: bool) -> Stri
         exe = esc(exe),
         state = esc(state_dir),
         log = esc(log),
-        flag = if no_tailnet { "<string>--no-tailnet</string>" } else { "" },
+        flag = if no_tailnet {
+            "<string>--no-tailnet</string>"
+        } else {
+            ""
+        },
     )
 }
 
@@ -73,7 +77,12 @@ pub fn install(state_dir: &Path, no_tailnet: bool) -> io::Result<PathBuf> {
     std::fs::create_dir_all(state_dir)?;
     std::fs::write(
         &path,
-        plist(&exe, state_dir, &state_dir.join("cove-host.log"), no_tailnet),
+        plist(
+            &exe,
+            state_dir,
+            &state_dir.join("cove-host.log"),
+            no_tailnet,
+        ),
     )?;
     let domain = domain()?;
     // Not loaded yet is fine.

@@ -500,6 +500,20 @@ impl Daemon {
                 images,
             } => done(self.handle(&session)?.prompt(text, images).await),
             Request::Interrupt { session } => done(self.handle(&session)?.interrupt().await),
+            Request::Deliver {
+                session,
+                from,
+                text,
+            } => {
+                if !crate::deliver::allowed(caller, &from) {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        format!("{by} may not send as {from}"),
+                    ));
+                }
+                let prompt = crate::deliver::prompt_text(&from, &text);
+                done(self.handle(&session)?.prompt(prompt, vec![]).await)
+            }
             Request::AnswerPermission {
                 session,
                 request_id,
@@ -545,7 +559,8 @@ impl Daemon {
             }
             Request::ListFolders { path } => {
                 let home = crate::folders::home_dir();
-                crate::folders::list(path.as_deref(), &home).map_err(|e| error(ErrorCode::InvalidPath, e))?
+                crate::folders::list(path.as_deref(), &home)
+                    .map_err(|e| error(ErrorCode::InvalidPath, e))?
             }
             Request::NodeStatus => Response::Node {
                 node: self.node_state().await,

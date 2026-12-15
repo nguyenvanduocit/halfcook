@@ -9,8 +9,8 @@ use std::time::Duration;
 use claude_code_agent::protocol::ImageSource;
 use claude_code_agent::{
     Agent, AgentEvent, AgentStream, CanUseTool, CanUseToolRequest, ContentBlock,
-    ElicitationRequest, ElicitationResponse, OnElicitation, Session, SessionOptions, ThinkingDisplay, ToolDecision,
-    UserMessage,
+    ElicitationRequest, ElicitationResponse, OnElicitation, Session, SessionOptions,
+    ThinkingDisplay, ToolDecision, UserMessage,
 };
 use cove_proto::{
     AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, ImageId, ImageInput,
@@ -940,7 +940,11 @@ impl Actor {
             }
             _ => {}
         }
-        let mut mapped = match self.interrupted.then(|| map_stopped_turn_end(&ev)).flatten() {
+        let mut mapped = match self
+            .interrupted
+            .then(|| map_stopped_turn_end(&ev))
+            .flatten()
+        {
             Some(done) => Some(done),
             None => map_event(&ev, &self.ctx.host_name),
         };
@@ -992,7 +996,8 @@ impl Actor {
             AgentEvent::Error(e) => e.result.as_ref(),
             _ => None,
         };
-        let (Some(started), Some(ms)) = (self.turn_started, result.and_then(|r| r.duration_ms)) else {
+        let (Some(started), Some(ms)) = (self.turn_started, result.and_then(|r| r.duration_ms))
+        else {
             return false;
         };
         self.turn_running && Duration::from_millis(ms) > started.elapsed() + STALE_SLACK

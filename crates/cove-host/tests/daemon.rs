@@ -273,3 +273,47 @@ async fn attach_tail_then_load_before() {
     );
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn deliver_queues_a_prompt_with_from_line() {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let sim = Simulator::new(Script::new().turn(Turn::reply("ok")));
+    let daemon = start(state.path(), &sim).await;
+    let client = Resilient::start(Dialer::local(cove_net::host_socket(state.path())));
+    let session = new_session(&client.control().await.unwrap(), work.path()).await;
+    let mut rx = client.attach(session.clone(), AttachFrom::Seq { seq: 1 });
+    let r = client
+        .call(Request::Deliver {
+            session: session.clone(),
+            from: "other/01X".parse().unwrap(),
+            text: "hi".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r, Response::Ok);
+    loop {
+        if let EventKind::UserPrompt { text, .. } = next(&mut rx).await.kind {
+            assert_eq!(text, "From: other/01X\n\nhi");
+            break;
+        }
+    }
+    let missing = client
+        .call(Request::Deliver {
+            session: SessionId("nope".into()),
+            from: "other/01X".parse().unwrap(),
+            text: "hi".into(),
+        })
+        .await;
+    assert!(
+        matches!(
+            missing,
+            Err(cove_net::NetError::Refused {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ),
+        "{missing:?}"
+    );
+    daemon.stop().await;
+}

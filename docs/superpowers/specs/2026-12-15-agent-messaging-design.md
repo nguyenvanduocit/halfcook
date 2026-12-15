@@ -45,7 +45,7 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 **Addressing**
 - `AgentAddr { host: String, session: SessionId }`, written `<host>/<session>`. Session ids are ULIDs, unique per host only, hence the host part.
 - `host` is the name the Tailscale control server assigned to the node (the first label of `self_node()`), not the requested `cove-host-<machine>` (`crates/cove-host/src/daemon.rs:32`). Control may de-duplicate a name (`cove-host-mac-1`), and the receiving host's `Caller::Tailnet { hostname }` is the assigned name (`crates/cove-net/src/server.rs:224-228`). The two must match, or every `Deliver` is refused. *(my call)*
-- A host started with `--no-tailnet` has no node, addresses itself by its requested name, and sees only itself. *(my call)*
+- A host started with `--no-tailnet` has no node, addresses itself by its machine name, and sees only itself. *(my call)*
 
 **`tailscale-rs` fork**
 - Add `Device::peers() -> Vec<NodeInfo>`, backed by a new `PeerTracker` message that returns every peer, waiting for the first state update like `peer_by_name` does. Bump the fork rev in `Cargo.toml`.
@@ -63,7 +63,7 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 - Session start (`crates/cove-host/src/session.rs:746`): pass an MCP config `{"mcpServers":{"cove":{"type":"http","url":"http://127.0.0.1:7444/mcp/<session>"}}}`, and add `mcp__cove__*` to `allowed_tools`. Without that, every `send` or `wait` in a `Default`-mode session would wait for someone to answer in the app, and the feature would not work with the app closed.
 
 **Host (`cove-host`)**
-- `Deliver` handler: for a `Caller::Tailnet { hostname }`, refuse unless `from.host == hostname`; for `Caller::Local`, refuse unless `from.host` is this host. Then `session.prompt("From: {from}\n\n{text}", vec![])` — the existing queue (`crates/cove-host/src/session.rs:593-605`) gives "now if idle, after the turn if busy".
+- `Deliver` handler: for a `Caller::Tailnet { hostname }`, refuse unless `from.host == hostname`; a `Caller::Local` is trusted, since it already holds every local request. Then `session.prompt("From: {from}\n\n{text}", vec![])` — the existing queue (`crates/cove-host/src/session.rs:593-605`) gives "now if idle, after the turn if busy".
 - `peers` module: the set of other cove hosts from `Node::peers()` (names starting `cove-host-`, self excluded), with one lazily opened `Resilient` connection per host.
 - `agents` module: one function per tool, taking the caller's address. A target on this host goes straight to the daemon; a target elsewhere goes through `peers`.
 

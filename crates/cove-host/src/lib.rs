@@ -4,9 +4,10 @@
 pub mod accounts;
 pub mod cli;
 pub mod daemon;
+pub mod deliver;
 pub mod envcap;
-pub mod folders;
 pub mod eventlog;
+pub mod folders;
 pub mod images;
 #[cfg(not(windows))]
 pub mod launchd;

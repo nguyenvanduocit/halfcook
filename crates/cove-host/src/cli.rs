@@ -11,9 +11,9 @@ use cove_net::{Control, Dialer};
 use cove_proto::{NodeAuth, NodeState, Request, Response};
 
 use crate::daemon::{DaemonConfig, key_expiry_hint, socket_path};
-use crate::launcher::{Launcher as _, RealLauncher};
 #[cfg(not(windows))]
 use crate::launchd as autostart;
+use crate::launcher::{Launcher as _, RealLauncher};
 #[cfg(windows)]
 use crate::schtask as autostart;
 
@@ -196,9 +196,8 @@ async fn run(
     if no_tailnet {
         return Err(crate::schtask::NO_TAILNET.into());
     }
-    let filter = || {
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
-    };
+    let filter =
+        || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     match log_file {
         Some(path) => {
             if let Some(dir) = path.parent() {
@@ -392,7 +391,9 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
                     .map_err(|_| "could not read the setup token")?
             } else {
                 let mut line = String::new();
-                std::io::stdin().read_line(&mut line).map_err(|_| "could not read the setup token")?;
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|_| "could not read the setup token")?;
                 line
             };
             let added =

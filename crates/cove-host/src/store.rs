@@ -350,12 +350,16 @@ mod tests {
             let p = s
                 .create_project("w", work.path().to_str().unwrap(), false)
                 .unwrap();
-            let auto = s.create_session(&p.id, None, PermissionMode::Default).unwrap();
+            let auto = s
+                .create_session(&p.id, None, PermissionMode::Default)
+                .unwrap();
             assert_eq!(
                 (auto.info.title.as_str(), auto.info.title_source),
                 ("New session", TitleSource::Auto)
             );
-            let named = s.create_session(&p.id, Some("mine".into()), PermissionMode::Default).unwrap();
+            let named = s
+                .create_session(&p.id, Some("mine".into()), PermissionMode::Default)
+                .unwrap();
             assert_eq!(named.info.title_source, TitleSource::User);
             assert!(!s.set_auto_title(&named.info.id, "other").unwrap());
             assert!(s.set_auto_title(&auto.info.id, "fix login").unwrap());

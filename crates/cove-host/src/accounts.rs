@@ -493,17 +493,22 @@ mod tests {
     }
 
     #[test]
-    fn sdk_disables_a_rejected_registration_until_replaced() -> Result<(), Box<dyn std::error::Error>> {
+    fn sdk_disables_a_rejected_registration_until_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let file = file_path(dir.path());
         let pool = AccountPool::new(dir.path());
         save(&file, &[acct("a", "old")?])?;
-        let Checkout::Account(old) = pool.checkout()? else { return Err("missing seat".into()) };
+        let Checkout::Account(old) = pool.checkout()? else {
+            return Err("missing seat".into());
+        };
         old.rejected();
         assert!(old.unusable());
         assert!(matches!(pool.checkout()?, Checkout::Exhausted { .. }));
         save(&file, &[acct("a", "new")?])?;
-        let Checkout::Account(new) = pool.checkout()? else { return Err("replacement disabled".into()) };
+        let Checkout::Account(new) = pool.checkout()? else {
+            return Err("replacement disabled".into());
+        };
         old.rejected();
         assert!(!new.unusable());
         Ok(())

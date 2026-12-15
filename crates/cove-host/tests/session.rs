@@ -128,7 +128,11 @@ impl Fixture {
     ) -> cove_host::store::SessionRecord {
         let mut store = self.ctx.store.lock().unwrap();
         let r = store
-            .create_session(&self.project, title.map(str::to_owned), PermissionMode::Default)
+            .create_session(
+                &self.project,
+                title.map(str::to_owned),
+                PermissionMode::Default,
+            )
             .unwrap();
         store
             .update_session(&r.info.id, |r| {
@@ -331,7 +335,8 @@ async fn ask_user_question_returns_answers() {
 
 #[tokio::test]
 async fn stopped_turn_ends_without_error() {
-    let sim = Simulator::new(Script::new().turn(Turn::new().delay(Duration::from_secs(10)).text("late")));
+    let sim =
+        Simulator::new(Script::new().turn(Turn::new().delay(Duration::from_secs(10)).text("late")));
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
@@ -429,7 +434,14 @@ async fn stale_result_on_resume_does_not_end_the_turn() {
     let kinds = until(&mut rx, idle).await;
     assert_eq!(
         kinds.iter().map(tag).collect::<Vec<_>>(),
-        ["status_changed", "user_prompt", "status_changed", "text", "done", "status_changed"]
+        [
+            "status_changed",
+            "user_prompt",
+            "status_changed",
+            "text",
+            "done",
+            "status_changed"
+        ]
     );
 }
 
@@ -662,6 +674,19 @@ async fn revoked_oauth_is_reported_on_the_assigned_seat() {
     assert!(events.iter().any(|e| matches!(e, EventKind::StatusChanged {
         status: SessionStatus::Running, account: Some(cove_proto::SessionAccount::Seat(id))
     } if id == "sample")));
-    assert!(events.iter().any(|e| matches!(e, EventKind::Error { kind: ErrorKind::AuthExpired, .. })), "{events:?}");
-    assert!(!serde_json::to_string(&events).unwrap().contains("fixture-only"));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            EventKind::Error {
+                kind: ErrorKind::AuthExpired,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("fixture-only")
+    );
 }

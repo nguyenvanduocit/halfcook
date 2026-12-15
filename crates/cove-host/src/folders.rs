@@ -27,7 +27,9 @@ const SEPARATORS: &[char] = &['/', '\\'];
 pub fn list(path: Option<&str>, home: &Path) -> Result<Response, String> {
     let dir = match path.map(str::trim).filter(|p| !p.is_empty()) {
         None => home.to_owned(),
-        Some(p) if p.starts_with('~') => home.join(p.trim_start_matches('~').trim_start_matches(SEPARATORS)),
+        Some(p) if p.starts_with('~') => {
+            home.join(p.trim_start_matches('~').trim_start_matches(SEPARATORS))
+        }
         Some(p) => PathBuf::from(p),
     };
     if !dir.is_absolute() {
@@ -41,7 +43,11 @@ pub fn list(path: Option<&str>, home: &Path) -> Result<Response, String> {
         .filter(|n| !n.starts_with('.'))
         .collect();
     folders.sort_by_key(|n| n.to_lowercase());
-    let recent = if path.is_none() { recent_projects(&home.join(".claude/projects"), RECENT_LIMIT) } else { vec![] };
+    let recent = if path.is_none() {
+        recent_projects(&home.join(".claude/projects"), RECENT_LIMIT)
+    } else {
+        vec![]
+    };
     Ok(Response::Folders {
         path: dir.to_string_lossy().into_owned(),
         parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
@@ -53,7 +59,9 @@ pub fn list(path: Option<&str>, home: &Path) -> Result<Response, String> {
 /// Working folders of Claude Code transcripts under `projects_dir`, newest first, existing ones only.
 #[must_use]
 pub fn recent_projects(projects_dir: &Path, limit: usize) -> Vec<String> {
-    let Ok(dirs) = std::fs::read_dir(projects_dir) else { return vec![] };
+    let Ok(dirs) = std::fs::read_dir(projects_dir) else {
+        return vec![];
+    };
     let mut found: Vec<(SystemTime, String)> = dirs
         .filter_map(Result::ok)
         .filter_map(|d| newest_transcript(&d.path()))
@@ -87,9 +95,17 @@ fn newest_transcript(dir: &Path) -> Option<(SystemTime, PathBuf)> {
 fn cwd_of(file: &Path) -> Option<String> {
     use std::io::BufRead as _;
     let f = std::fs::File::open(file).ok()?;
-    std::io::BufReader::new(f).lines().take(50).map_while(Result::ok).find_map(|line| {
-        serde_json::from_str::<serde_json::Value>(&line).ok()?.get("cwd")?.as_str().map(str::to_owned)
-    })
+    std::io::BufReader::new(f)
+        .lines()
+        .take(50)
+        .map_while(Result::ok)
+        .find_map(|line| {
+            serde_json::from_str::<serde_json::Value>(&line)
+                .ok()?
+                .get("cwd")?
+                .as_str()
+                .map(str::to_owned)
+        })
 }
 
 #[cfg(test)]
@@ -107,22 +123,49 @@ mod tests {
         let app = h.join("code/app");
         let t = h.join(".claude/projects/-code-app");
         std::fs::create_dir_all(&t).unwrap();
-        std::fs::write(t.join("a.jsonl"), format!("{{\"type\":\"summary\"}}\n{{\"cwd\":{:?}}}\n", app.to_str().unwrap())).unwrap();
+        std::fs::write(
+            t.join("a.jsonl"),
+            format!(
+                "{{\"type\":\"summary\"}}\n{{\"cwd\":{:?}}}\n",
+                app.to_str().unwrap()
+            ),
+        )
+        .unwrap();
         let gone = h.join(".claude/projects/-gone");
         std::fs::create_dir_all(&gone).unwrap();
         std::fs::write(gone.join("b.jsonl"), "{\"cwd\":\"/no/such/dir\"}\n").unwrap();
 
-        let Ok(Response::Folders { path, folders, recent, .. }) = list(None, h) else { panic!() };
+        let Ok(Response::Folders {
+            path,
+            folders,
+            recent,
+            ..
+        }) = list(None, h)
+        else {
+            panic!()
+        };
         assert_eq!(path, h.to_str().unwrap());
         assert_eq!(folders, ["code", "Zeta"]);
         assert_eq!(recent, [app.to_str().unwrap()]);
 
-        let Ok(Response::Folders { folders, recent, parent, .. }) = list(Some("~/code"), h) else { panic!() };
+        let Ok(Response::Folders {
+            folders,
+            recent,
+            parent,
+            ..
+        }) = list(Some("~/code"), h)
+        else {
+            panic!()
+        };
         assert_eq!(folders, ["app", "lib"]);
         assert!(recent.is_empty());
         assert_eq!(parent.as_deref(), h.to_str());
 
         assert!(list(Some("relative/x"), h).is_err());
-        assert!(list(Some(h.join("nope").to_str().unwrap()), h).unwrap_err().contains("nope"));
+        assert!(
+            list(Some(h.join("nope").to_str().unwrap()), h)
+                .unwrap_err()
+                .contains("nope")
+        );
     }
 }
