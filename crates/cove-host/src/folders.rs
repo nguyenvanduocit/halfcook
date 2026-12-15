@@ -44,7 +44,7 @@ pub fn recent_projects(projects_dir: &Path, limit: usize) -> Vec<String> {
         .filter_map(|(at, file)| Some((at, cwd_of(&file)?)))
         .filter(|(_, cwd)| Path::new(cwd).is_dir())
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut out: Vec<String> = Vec::new();
     for (_, cwd) in found {
         if !out.contains(&cwd) {

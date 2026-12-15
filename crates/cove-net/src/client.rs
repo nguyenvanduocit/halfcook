@@ -73,6 +73,12 @@ impl Dialer {
 
 type Pending = oneshot::Sender<Result<Response, NetError>>;
 
+/// How often a client pings the host. A tunnel to a restarted host can stay "open" with nothing
+/// behind it, so silence is the only sign it died.
+pub const PING_EVERY: Duration = Duration::from_secs(10);
+/// A connection that has heard nothing from the host for this long is closed (and redialed).
+pub const DEAD_AFTER: Duration = Duration::from_secs(30);
+
 /// One control connection. Requests are answered out of order by id; pushes fan out to subscribers.
 pub struct Control {
     calls: mpsc::Sender<(Request, Pending)>,
@@ -145,8 +151,19 @@ async fn control_actor(
     let (mut sink, mut stream) = ws.split();
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut next_id: u64 = 1;
+    let mut ping = tokio::time::interval(PING_EVERY);
+    let mut heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if heard.elapsed() >= DEAD_AFTER {
+                    tracing::info!("host stopped answering; closing the control connection");
+                    break;
+                }
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             call = calls.recv() => {
                 let Some((req, reply)) = call else { break };
                 let id = next_id;
@@ -165,6 +182,7 @@ async fn control_actor(
                 pending.insert(id, reply);
             }
             msg = stream.next() => {
+                heard = tokio::time::Instant::now();
                 let text = match msg {
                     Some(Ok(Message::Text(t))) => t,
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -223,10 +241,20 @@ impl Attachment {
             .await?;
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(async move {
+            let mut ping = tokio::time::interval(PING_EVERY);
+            let mut heard = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     () = tx.closed() => break,
+                    _ = ping.tick() => {
+                        if heard.elapsed() >= DEAD_AFTER
+                            || ws.send(Message::Ping(Vec::new().into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
                     msg = ws.next() => {
+                        heard = tokio::time::Instant::now();
                         let text = match msg {
                             Some(Ok(Message::Text(t))) => t,
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,

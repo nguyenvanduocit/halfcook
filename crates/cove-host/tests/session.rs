@@ -389,6 +389,24 @@ async fn restart_marks_stopped_and_resumes() {
 }
 
 #[tokio::test]
+async fn stale_result_on_resume_does_not_end_the_turn() {
+    // Seen live: a resumed CLI sent the previous turn's result (its duration, its cost) 10 ms
+    // after the new prompt; it ended the new turn before the reply arrived.
+    let stale = json!({"type": "result", "subtype": "success", "is_error": false, "duration_ms": 60_000,
+        "total_cost_usd": 0.5, "result": "old", "session_id": "$session_id"});
+    let sim = Simulator::new(Script::new().turn(Turn::new().emit(stale).text("fresh")));
+    let f = fixture(&sim, None, None, LONG);
+    let s = f.start(f.record(None, Some("prev-1")));
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("again".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, idle).await;
+    assert_eq!(
+        kinds.iter().map(tag).collect::<Vec<_>>(),
+        ["status_changed", "user_prompt", "status_changed", "text", "done", "status_changed"]
+    );
+}
+
+#[tokio::test]
 async fn idle_stop_waits_for_background_tasks() {
     let running = json!({"type": "system", "subtype": "background_tasks_changed", "session_id": "$session_id",
         "tasks": [{"task_id": "t1", "task_type": "local_bash", "description": "build"}]});

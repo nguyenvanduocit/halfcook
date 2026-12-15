@@ -60,7 +60,13 @@ impl Transcript {
                 self.header.running_tasks = tasks.into_iter().filter(TaskInfo::is_running).collect();
             }
             EventKind::RateLimited { resets_at } => self.header.rate_limit_until = resets_at,
-            EventKind::StatusChanged { status } => self.header.status = Some(status),
+            EventKind::StatusChanged { status } => {
+                if status == SessionStatus::Stopped {
+                    // No claude process, so none of its background tasks either.
+                    self.header.running_tasks.clear();
+                }
+                self.header.status = Some(status);
+            }
             EventKind::RequestResolved { request_id, .. } => {
                 self.items.retain(|i| !matches!(i, Item::Pending { request_id: r, .. } if *r == request_id));
             }
@@ -246,6 +252,16 @@ mod tests {
         let Item::Tool { id, result, .. } = &children[1] else { panic!("{children:?}") };
         assert_eq!((id.as_str(), result.as_ref().map(|r| r.is_error)), ("t2", Some(false)));
         assert_eq!(t.items()[1], Item::Assistant { markdown: "after".into() });
+    }
+
+    #[test]
+    fn stopped_session_has_no_running_tasks() {
+        let mut t = Transcript::default();
+        let task = TaskInfo { id: "t1".into(), description: "server".into(), status: "running".into() };
+        t.apply(ev(1, EventKind::BackgroundTasks { tasks: vec![task] }));
+        assert_eq!(t.header().running_tasks.len(), 1);
+        t.apply(ev(2, EventKind::StatusChanged { status: SessionStatus::Stopped }));
+        assert!(t.header().running_tasks.is_empty(), "claude is gone, and its tasks with it");
     }
 
     #[test]

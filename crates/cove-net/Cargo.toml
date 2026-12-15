@@ -22,6 +22,8 @@ url = "2"
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

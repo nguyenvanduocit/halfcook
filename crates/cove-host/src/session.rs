@@ -22,6 +22,9 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
+/// Clock slack when comparing a result's own duration with the turn's.
+const STALE_SLACK: Duration = Duration::from_secs(2);
+
 use crate::eventlog::EventLog;
 use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
 use crate::launcher::Launcher;
@@ -174,6 +177,7 @@ impl SessionHandle {
             asks_tx,
             queue: VecDeque::new(),
             turn_running: false,
+            turn_started: None,
             pending: BTreeMap::new(),
             tasks_running: false,
             idle_since: None,
@@ -345,6 +349,8 @@ struct Actor {
     asks_tx: mpsc::UnboundedSender<Ask>,
     queue: VecDeque<Queued>,
     turn_running: bool,
+    /// When the running turn's prompt was sent.
+    turn_started: Option<Instant>,
     pending: BTreeMap<RequestId, Pending>,
     /// The last `BackgroundTasks` event listed a task.
     tasks_running: bool,
@@ -588,6 +594,7 @@ impl Actor {
             UserMessage::blocks(blocks)
         };
         self.turn_running = true;
+        self.turn_started = Some(Instant::now());
         self.set_status(SessionStatus::Running, None);
         let sent = match &self.claude {
             Some(c) => c.send_prompt(&message).await.map_err(|e| e.to_string()),
@@ -875,6 +882,10 @@ impl Actor {
     }
 
     async fn on_agent_event(&mut self, ev: AgentEvent) {
+        if self.is_stale_result(&ev) {
+            tracing::warn!(session = %self.id.0, "dropped a result that predates this turn");
+            return;
+        }
         match &ev {
             AgentEvent::BackgroundTasks(tasks) => {
                 self.tasks_running = tasks.iter().any(|t| t.ambient != Some(true))
@@ -899,6 +910,20 @@ impl Actor {
             self.set_status(SessionStatus::Idle, reason);
             self.pump().await;
         }
+    }
+
+    /// A result whose own duration is longer than the running turn: a resumed CLI repeating the
+    /// previous turn's result, which must not end this one.
+    fn is_stale_result(&self, ev: &AgentEvent) -> bool {
+        let result = match ev {
+            AgentEvent::Done(r) => Some(r),
+            AgentEvent::Error(e) => e.result.as_ref(),
+            _ => None,
+        };
+        let (Some(started), Some(ms)) = (self.turn_started, result.and_then(|r| r.duration_ms)) else {
+            return false;
+        };
+        self.turn_running && Duration::from_millis(ms) > started.elapsed() + STALE_SLACK
     }
 
     fn remember_claude_id(&mut self, id: Option<String>) {
