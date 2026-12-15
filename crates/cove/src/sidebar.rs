@@ -48,9 +48,9 @@ pub(crate) fn sidebar(app: App) -> Element {
 fn top(app: &App) -> Div {
     let s = app.s;
     let a = app.clone();
-    let start = button(ButtonVariant::Outline, ButtonSize::Sm)
-        .icon_start(icon(Icon::Plus).size(14.0))
-        .child("New session")
+    let start = button(ButtonVariant::Ghost, ButtonSize::IconSm)
+        .named("new-session")
+        .child(icon(Icon::Pencil).size(15.0))
         .disabled(move || current_project(s).is_none())
         .on_click(move |_| {
             if let Some((host, project)) = current_project(a.s) {
@@ -58,14 +58,18 @@ fn top(app: &App) -> Div {
             }
         });
     row(8.0)
-        .padding_x(16.0)
+        .padding_left(16.0)
+        .padding_right(10.0)
         .padding_top(14.0)
-        .padding_bottom(10.0)
-        .child(text("cove").font_weight(600).text_size(16.0).flex_grow(1.0))
-        .child(
-            tooltip(div().child(start), text("Open a session first: a new one starts in its project"))
-                .enabled_when(move || current_project(s).is_none()),
-        )
+        .padding_bottom(6.0)
+        .child(text("cove").font_weight(600).text_size(15.0).flex_grow(1.0))
+        .child(tooltip(
+            div().child(start),
+            text_bound(move || {
+                if current_project(s).is_some() { "New session" } else { "Open a session first: a new one starts in its project" }
+                    .to_owned()
+            }),
+        ))
 }
 
 /// A small icon button that shows only while `hovered` holds.
@@ -96,9 +100,10 @@ fn host_section(app: &App, h: &HostView) -> Element {
     let (dot_color, word) = if h.up { (Color::hex(GREEN), "connected") } else { (t.muted_foreground.opacity(0.6), "connecting…") };
     let (a, name) = (app.clone(), h.name.clone());
     let head = row(6.0)
-        .padding_x(8.0)
-        .padding_y(4.0)
-        .margin_top(10.0)
+        .padding_left(8.0)
+        .padding_right(4.0)
+        .height(28.0)
+        .margin_top(14.0)
         .on_hover(move |on| hovered.set(on))
         .child(
             row(6.0)
@@ -106,9 +111,16 @@ fn host_section(app: &App, h: &HostView) -> Element {
                 .min_width(0.0)
                 .cursor(Cursor::Pointer)
                 .on_click(move |_| toggle(s, &key))
-                .child(chevron(folded))
-                .child(text(present::host_label(&h.name).to_owned()).text_size(12.0).font_weight(600).text_color(t.muted_foreground).truncate(true).min_width(0.0))
-                .child(tooltip(div().padding(3.0).child(dot(dot_color, 7.0)), text(word)))
+                .child(
+                    text(present::host_label(&h.name).to_uppercase())
+                        .text_size(11.0)
+                        .font_weight(600)
+                        .text_color(t.muted_foreground)
+                        .truncate(true)
+                        .min_width(0.0),
+                )
+                .child(tooltip(div().padding(2.0).child(dot(dot_color, 6.0)), text(word)))
+                .when(folded, |r| r.child(chevron(true)))
                 .child(div().flex_grow(1.0).height(20.0)),
         )
         .child(tooltip(
@@ -121,15 +133,20 @@ fn host_section(app: &App, h: &HostView) -> Element {
     }
     if h.projects.is_empty() {
         let (a, name) = (app.clone(), h.name.clone());
-        c = c.child(
-            row(6.0)
-                .padding_left(30.0)
-                .padding_y(4.0)
-                .child(text(if h.up { "No projects yet." } else { "Not connected." }).text_size(13.0).text_color(t.muted_foreground))
-                .when(h.up, |r| {
-                    r.child(button(ButtonVariant::Link, ButtonSize::Xs).child("New project").on_click(move |_| new_project(&a, &name)))
-                }),
-        );
+        let muted = t.muted_foreground;
+        c = c.child(if h.up {
+            row(8.0)
+                .padding_left(8.0)
+                .height(30.0)
+                .radius(6.0)
+                .cursor(Cursor::Pointer)
+                .text_color(muted)
+                .on_click(move |_| new_project(&a, &name))
+                .child(icon(Icon::Plus).size(15.0))
+                .child(text("New project").text_size(13.0))
+        } else {
+            row(0.0).padding_left(8.0).height(30.0).child(text("Not connected").text_size(13.0).text_color(muted))
+        });
     }
     for p in &h.projects {
         c = c.child(project_section(app, &h.name, p));
@@ -156,19 +173,18 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
     let head = row(6.0)
         .padding_left(8.0)
         .padding_right(4.0)
-        .padding_y(4.0)
+        .height(30.0)
         .radius(6.0)
         .background(move || hovered.get().then(|| theme().sidebar_accent.opacity(0.6)))
         .on_hover(move |on| hovered.set(on))
         .child(
-            row(6.0)
+            row(8.0)
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .cursor(Cursor::Pointer)
                 .on_click(move |_| toggle(s, &key))
-                .child(chevron(folded))
-                .child(icon(Icon::Folder).size(14.0).text_color(t.muted_foreground))
-                .child(text(p.project.name.clone()).font_weight(500).truncate(true).min_width(0.0).flex_shrink(1.0))
+                .child(icon(if folded { Icon::Folder } else { Icon::FolderCode }).size(15.0).text_color(t.muted_foreground))
+                .child(text(p.project.name.clone()).text_size(13.0).font_weight(500).truncate(true).min_width(0.0).flex_shrink(1.0))
                 .when(p.project.missing, |r| {
                     r.child(tooltip(
                         div().child(icon(Icon::TriangleAlert).size(13.0).text_color(t.destructive)),
@@ -195,7 +211,7 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
     let mut c = column(1.0).child(head);
     if !folded {
         if p.sessions.is_empty() {
-            c = c.child(text("No sessions yet").text_size(12.0).text_color(t.muted_foreground).padding_left(52.0).padding_y(3.0));
+            c = c.child(text("No sessions yet").text_size(12.0).text_color(t.muted_foreground).padding_left(31.0).padding_y(5.0));
         }
         for x in &p.sessions {
             c = c.child(session_row(app, host, x));
@@ -212,27 +228,31 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
     let a = app.clone();
     let busy = matches!(x.status, SessionStatus::Running | SessionStatus::WaitingForUser);
     row(8.0)
-        .margin_left(22.0)
-        .padding_left(10.0)
+        .padding_left(31.0)
         .padding_right(8.0)
-        .padding_y(5.0)
+        .height(30.0)
         .radius(6.0)
         .cursor(Cursor::Pointer)
         .background(move || open.with(|o| o.as_ref() == Some(&selected)).then(|| theme().sidebar_accent))
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
-        .child(dot(if busy { status_color(x.status) } else { t.muted_foreground.opacity(0.35) }, 6.0))
         .child(
-            column(0.0)
-                .flex_grow(1.0)
+            text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() })
+                .text_size(13.0)
+                .truncate(true)
                 .min_width(0.0)
-                .child(text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() }).text_size(13.0).truncate(true))
-                .when(busy, |c| c.child(text(present::status_word(x.status)).text_size(11.0).text_color(status_color(x.status)))),
+                .flex_grow(1.0),
         )
-        .child({
+        .child(if busy {
+            row(5.0)
+                .flex_shrink(0.0)
+                .child(dot(status_color(x.status), 6.0))
+                .child(text(present::status_word(x.status)).text_size(11.0).text_color(status_color(x.status)))
+        } else {
             let (now, at) = (app.s.now, x.created_at.clone());
-            text_bound(move || present::ago(&at, now.get()))
-        }
-        .text_size(11.0).text_color(t.muted_foreground).flex_shrink(0.0))
+            row(0.0)
+                .flex_shrink(0.0)
+                .child(text_bound(move || present::ago(&at, now.get())).text_size(11.0).text_color(t.muted_foreground))
+        })
 }
 
 /// Settings, and this Mac's Tailscale sign-in while it needs the user.
