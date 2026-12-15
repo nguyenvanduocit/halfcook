@@ -237,7 +237,7 @@ fn open_session_info(s: State) -> Option<(cove_proto::SessionInfo, cove_proto::P
 fn header(app: &App) -> Div {
     let t = theme();
     let s = app.s;
-    let (mode_app, stop_app) = (app.clone(), app.clone());
+    let stop_app = app.clone();
     column(6.0)
         .padding_x(24.0)
         .padding_y(12.0)
@@ -271,19 +271,11 @@ fn header(app: &App) -> Div {
                             .truncate(true),
                         ),
                 )
+                // Only a session doing something, or waiting for the user, gets a badge: idle is the normal state.
                 .child(dynamic_view(move || status_of(s), |st: &Option<SessionStatus>| match st {
-                    Some(st) => status_badge(*st).into_element(),
-                    None => Element::Empty,
+                    Some(st @ (SessionStatus::Running | SessionStatus::WaitingForUser)) => status_badge(*st).into_element(),
+                    _ => Element::Empty,
                 }))
-                .child(
-                    native_select(present::MODES.iter().map(|(_, v, label)| native_select_option(v, label)).collect::<Vec<_>>())
-                        .model(s.mode)
-                        .on_change(move |v: String| {
-                            if let Some(mode) = present::mode_of(&v) {
-                                send_open(&mode_app, |session| Request::SetPermissionMode { session, mode });
-                            }
-                        }),
-                )
                 .child(show(
                     move || status_of(s) == Some(SessionStatus::Running),
                     move || {
@@ -456,13 +448,26 @@ fn composer(app: App) -> Element {
             .attachments(move || !s.attached.with(Vec::is_empty), move || attachment_tray(s))
             .tools(move || {
                 let a = attach.clone();
-                tooltip(
-                    button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                        .named("attach-images")
-                        .child(icon(Icon::Paperclip).size(16.0))
-                        .on_click(move |_| pick_images(&a)),
-                    text("Attach images (or paste one with ⌘V)"),
-                )
+                let mode_app = attach.clone();
+                row(2.0)
+                    .child(tooltip(
+                        button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                            .named("attach-images")
+                            .child(icon(Icon::Paperclip).size(16.0))
+                            .on_click(move |_| pick_images(&a)),
+                        text("Attach images (or paste one with ⌘V)"),
+                    ))
+                    .child(tooltip(
+                        div().child(native_select(present::MODES.iter().map(|(_, v, label)| native_select_option(v, label)).collect::<Vec<_>>())
+                            .model(s.mode)
+                            .class(|select, chevron| (select.border(0.0).background(None::<gui::Color>).height(32.0).text_size(13.0), chevron))
+                            .on_change(move |v: String| {
+                                if let Some(mode) = present::mode_of(&v) {
+                                    send_open(&mode_app, |session| Request::SetPermissionMode { session, mode });
+                                }
+                            })),
+                        text("What Claude may do without asking"),
+                    ))
             })
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
         )
