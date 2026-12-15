@@ -126,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sessions: Mutex::new(HashMap::new()),
                 pushes,
             });
-            let sock = state.join("cove.sock");
+            let sock = cove_net::host_socket(&state);
             let _server = serve(echo, n, Some(&sock)).await?;
             println!("serving; unix socket {}", sock.display());
             tokio::signal::ctrl_c().await?;
@@ -135,7 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let host = arg(3)?;
             let count: usize = arg(4)?.parse()?;
             let dialer = match host.strip_prefix("unix:") {
-                Some(p) => Dialer::Unix(p.into()),
+                Some(p) => Dialer::local(p.into()),
                 None => Dialer::Tailnet(
                     node(&state, &format!("cove-echo-client-{}", machine())).await?,
                     host,

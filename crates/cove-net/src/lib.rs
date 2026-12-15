@@ -4,6 +4,8 @@
 
 pub mod client;
 pub mod node;
+#[cfg(windows)]
+mod pipe;
 pub mod server;
 pub mod tickets;
 
@@ -21,22 +23,46 @@ pub const DATA_PROTOCOL: &str = "cove.data.events.v1";
 pub const PORT: u16 = 7443;
 
 /// The host's default state directory: `~/Library/Application Support/cove/host`.
+#[cfg(not(windows))]
 #[must_use]
 pub fn default_host_dir() -> std::path::PathBuf {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
     home.join("Library/Application Support/cove/host")
 }
 
+/// The host's default state directory on Windows: `%APPDATA%\cove\host`, in the user's own profile.
+#[cfg(windows)]
+#[must_use]
+pub fn default_host_dir() -> std::path::PathBuf {
+    let appdata = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|home| std::path::PathBuf::from(home).join("AppData").join("Roaming"))
+        })
+        .unwrap_or_default();
+    appdata.join("cove").join("host")
+}
+
 /// The host's control socket under its state directory.
+#[cfg(not(windows))]
 #[must_use]
 pub fn host_socket(state_dir: &std::path::Path) -> std::path::PathBuf {
     state_dir.join("cove.sock")
 }
 
+/// The host's local control endpoint on Windows: a named pipe (`\\.\pipe\cove-host-<hash>`) keyed
+/// by the state directory, standing in for the unix socket.
+#[cfg(windows)]
+#[must_use]
+pub fn host_socket(state_dir: &std::path::Path) -> std::path::PathBuf {
+    pipe::name_for(state_dir).into()
+}
+
 /// Who is on the other end of a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Caller {
-    /// Same machine, same user, through the unix socket.
+    /// Same machine, same user, through the unix socket (the named pipe on Windows).
     Local,
     /// A device of the host's tailnet.
     Tailnet { hostname: String },

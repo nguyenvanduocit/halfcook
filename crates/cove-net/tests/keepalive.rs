@@ -8,13 +8,20 @@ use async_trait::async_trait;
 use cove_net::{Attachment, Caller, Control, Dialer, Handler, serve};
 use cove_proto::{AttachFrom, ControlPush, ErrorCode, Request as Req, SessionEvent, SessionId};
 use tokio::sync::{broadcast, mpsc};
-use cove_proto::{API_REVISION, Response, ServerMsg, encode};
+use cove_proto::Response;
+#[cfg(unix)]
+use cove_proto::{API_REVISION, ServerMsg, encode};
+#[cfg(unix)]
 use futures_util::{SinkExt as _, StreamExt as _};
+#[cfg(unix)]
 use tokio::net::UnixListener;
+#[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message;
+#[cfg(unix)]
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response as HsResponse};
 
 /// Accepts one control connection, answers Hello, then never reads again.
+#[cfg(unix)]
 async fn silent_host(listener: UnixListener) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut ws = tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut resp: HsResponse| {
@@ -30,6 +37,8 @@ async fn silent_host(listener: UnixListener) {
     drop(ws);
 }
 
+// Needs a raw listener to play a host that stops answering; unix sockets only.
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn silent_host_closes_the_control_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,10 +75,10 @@ impl Handler for Quiet {
 #[tokio::test(start_paused = true)]
 async fn quiet_host_keeps_both_connections_open() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("q.sock");
+    let sock = cove_net::host_socket(dir.path());
     let quiet = Quiet { pushes: broadcast::channel(4).0, held: std::sync::Mutex::new(Vec::new()) };
     let _server = serve(Arc::new(quiet), None, Some(&sock)).await.unwrap();
-    let dialer = Dialer::Unix(sock);
+    let dialer = Dialer::local(sock);
     let control = Control::connect(&dialer).await.unwrap();
     let mut events = Attachment::open(&control, &dialer, &SessionId("s".into()), AttachFrom::Seq { seq: 1 }).await.unwrap();
     let waited = tokio::time::timeout(Duration::from_secs(120), events.recv()).await;

@@ -2,6 +2,7 @@
 //! (caller = the peer, admitted only from the host's own tailnet).
 use std::collections::HashMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -79,6 +80,7 @@ impl ServerHandle {
 
 /// Serves the control and data endpoints on `unix_path` when given and, when `node` is given, on its
 /// tailnet address. A host serves the socket at once and the tailnet once its node is signed in.
+/// On Windows `unix_path` names a pipe (`host_socket`) and the endpoint is that named pipe.
 pub async fn serve(
     handler: Arc<dyn Handler>,
     node: Option<Arc<Node>>,
@@ -100,6 +102,7 @@ pub async fn serve(
     });
     let mut tasks = Vec::new();
 
+    #[cfg(unix)]
     if let Some(unix_path) = unix_path {
         if let Some(dir) = unix_path.parent() {
             tokio::fs::create_dir_all(dir).await?;
@@ -118,6 +121,20 @@ pub async fn serve(
         tasks.push(tokio::spawn(async move {
             if let Err(e) = axum::serve(unix, local).await {
                 tracing::error!(error = %e, "unix listener stopped");
+            }
+        }));
+    }
+
+    #[cfg(windows)]
+    if let Some(pipe) = unix_path {
+        let listener = crate::pipe::PipeListener::bind(&pipe.to_string_lossy()).await?;
+        let local = router(Ctx {
+            shared: shared.clone(),
+            tailnet: false,
+        });
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, local).await {
+                tracing::error!(error = %e, "pipe listener stopped");
             }
         }));
     }

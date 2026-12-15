@@ -30,14 +30,38 @@ pub enum Dialer {
     /// Through this program's own Tailscale node, to the host's Tailscale name.
     Tailnet(Arc<Node>, String),
     /// Through the host's unix socket (same machine).
+    #[cfg(unix)]
     Unix(PathBuf),
+    /// Through the host's named pipe (same machine): Windows' stand-in for the unix socket.
+    #[cfg(windows)]
+    Pipe(PathBuf),
 }
 
 impl Dialer {
+    /// The same-machine endpoint `host_socket` names: the unix socket, or the named pipe on Windows.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn local(endpoint: PathBuf) -> Dialer {
+        Dialer::Unix(endpoint)
+    }
+
+    /// The same-machine endpoint `host_socket` names: the unix socket, or the named pipe on Windows.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn local(endpoint: PathBuf) -> Dialer {
+        Dialer::Pipe(endpoint)
+    }
+
     async fn open(&self, path: &str, protocol: &str) -> Result<Ws, NetError> {
         let (io, authority): (Box<dyn Io>, String) = match self {
+            #[cfg(unix)]
             Dialer::Unix(p) => (
                 Box::new(tokio::net::UnixStream::connect(p).await?),
+                "localhost".to_owned(),
+            ),
+            #[cfg(windows)]
+            Dialer::Pipe(p) => (
+                Box::new(crate::pipe::connect(p).await?),
                 "localhost".to_owned(),
             ),
             Dialer::Tailnet(node, host) => {
