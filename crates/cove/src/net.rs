@@ -30,6 +30,8 @@ pub enum Cmd {
     GetImage { host: String, session: SessionId, image: ImageId },
     /// A prompt; when it is not delivered the UI hears `Note::Undelivered` with all of it, to offer a retry.
     Prompt { host: String, session: SessionId, text: String, images: Vec<ImageInput> },
+    /// List the host's projects and their sessions again (a project the UI does not know appeared).
+    Refresh { host: String },
     /// Delete a project with its sessions; the host refuses while a turn runs in it.
     DeleteProject { host: String, project: ProjectId },
     /// A request answered by `Ok` or an error: interrupt, answers, mode.
@@ -227,6 +229,7 @@ impl Net {
             | Cmd::GetImage { host, .. }
             | Cmd::Prompt { host, .. }
             | Cmd::DeleteProject { host, .. }
+            | Cmd::Refresh { host }
             | Cmd::Send { host, .. } => host,
         }
         .clone();
@@ -310,6 +313,9 @@ impl Net {
                         notify(Note::Undelivered { host, session, text, images, error: e.to_string() });
                     }
                 });
+            }
+            Cmd::Refresh { .. } => {
+                tokio::spawn(async move { refresh(&r, &host, &notify).await });
             }
             Cmd::DeleteProject { project, .. } => {
                 tokio::spawn(async move {

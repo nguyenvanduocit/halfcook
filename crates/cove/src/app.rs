@@ -210,6 +210,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 .collect();
         }),
         Note::Sessions { host, project, sessions } => {
+            relist_if_unknown(app, &host, &project);
             s.statuses.update(|m| {
                 for x in &sessions {
                     m.entry((host.clone(), x.id.0.clone())).or_insert(x.status);
@@ -235,7 +236,12 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 s.open.set(None);
             }
         }
-        Note::Status { host, push } => status_changed(app, clicks, &host, &push),
+        Note::Status { host, push } => {
+            if let ControlPush::StatusChanged { project, .. } = &push {
+                relist_if_unknown(app, &host, project);
+            }
+            status_changed(app, clicks, &host, &push);
+        }
         Note::ProjectCreated { host, .. } if s.form_host.get_untracked().as_deref() != Some(host.as_str()) => {}
         Note::ProjectCreated { error: Some(e), .. } => s.pf_error.set(Some(e)),
         Note::ProjectCreated { error: None, .. } => gui::batch(|| {
@@ -288,6 +294,17 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
 }
 
 /// A session's status changed: the sidebar shows it, and a notification tells of it when the rules say so.
+/// A push named a project the sidebar does not hold (another client made it): list the host again, which
+/// brings the project and its sessions.
+fn relist_if_unknown(app: &App, host: &str, project: &ProjectId) {
+    let known = app.s.hosts.with_untracked(|hs| {
+        hs.iter().filter(|h| h.name == host).flat_map(|h| &h.projects).any(|p| p.project.id == *project)
+    });
+    if !known {
+        send(app, Cmd::Refresh { host: host.to_owned() });
+    }
+}
+
 fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
     let s = app.s;
     let ControlPush::StatusChanged { session, title, status, .. } = push else { return };
