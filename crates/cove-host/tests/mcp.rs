@@ -172,8 +172,8 @@ async fn lists_all_tools() {
             "delete_session",
             "hosts",
             "interrupt",
-            "list_projects",
-            "list_sessions",
+            "query_projects",
+            "query_sessions",
             "rename_session",
             "result",
             "send",
@@ -332,19 +332,19 @@ async fn tool_value(url: &str, tool: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
-async fn list_sessions_filters_and_pages_through_mcp() {
+async fn query_sessions_filters_and_pages_through_mcp() {
     let f = fixture().await;
     let url = format!("{}/{}", f.base, f.s1);
     let s2 = format!("testhost/{}", f.s2);
     tool_value(&url, "archive_session", json!({"target": s2})).await;
 
-    let visible = tool_value(&url, "list_sessions", json!({})).await;
+    let visible = tool_value(&url, "query_sessions", json!({})).await;
     assert_eq!(visible["total"], 1, "{visible}");
     assert_eq!(visible["items"][0]["address"], format!("testhost/{}", f.s1));
 
     let all = tool_value(
         &url,
-        "list_sessions",
+        "query_sessions",
         json!({"archived": "any", "limit": 1, "sort": "title", "order": "desc"}),
     )
     .await;
@@ -353,13 +353,17 @@ async fn list_sessions_filters_and_pages_through_mcp() {
     let next = all["next_cursor"].as_str().unwrap().to_owned();
     let rest = tool_value(
         &url,
-        "list_sessions",
+        "query_sessions",
         json!({"archived": "any", "limit": 1, "cursor": next}),
     )
     .await;
     assert_eq!(rest["next_cursor"], Value::Null, "{rest}");
 
-    let (_, body) = post(&url, call(2, "list_sessions", json!({"archived": "maybe"}))).await;
+    let (_, body) = post(
+        &url,
+        call(2, "query_sessions", json!({"archived": "maybe"})),
+    )
+    .await;
     assert_eq!(body.unwrap()["result"]["isError"], true);
     f.daemon.stop().await;
 }

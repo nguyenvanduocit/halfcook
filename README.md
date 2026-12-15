@@ -78,7 +78,7 @@ Every session runs with the `cove` MCP tools, so a Claude session can find and r
 |---|---|
 | `whoami` | your own address, host, project and title |
 | `hosts` | this host and the other cove hosts on the tailnet, with whether each answers |
-| `list_projects`, `list_sessions` | projects and sessions of every host at once, with filters (host, project, status, archived, text), sort, order and pages; hosts that do not answer are named in `failed_hosts` |
+| `query_projects`, `query_sessions` | projects and sessions of every host at once, with filters (host, project, status, archived, text), sort, order and pages; hosts that do not answer are named in `failed_hosts` |
 | `create_project`, `delete_project` | add or remove a project on a host |
 | `create_session`, `rename_session`, `archive_session`, `unarchive_session`, `delete_session` | manage a session on any host |
 | `send` | a message to a session; it arrives as a prompt starting with `From: <host>/<session>`, at once if that session is idle, after its current turn otherwise |
@@ -86,7 +86,7 @@ Every session runs with the `cove` MCP tools, so a Claude session can find and r
 | `result`, `transcript` | the last turn's text, or recent turns |
 | `interrupt` | stop a session's turn (its queued prompts, including messages others sent it, are dropped) |
 
-A session's address is `<host>/<session>`; `whoami` and `list_sessions` show it. `send` returns only that the message was accepted: nothing comes back by itself. Read the other session, wait for it, or let it send you something.
+A session's address is `<host>/<session>`; `whoami` and `query_sessions` show it. `send` returns only that the message was accepted: nothing comes back by itself. Read the other session, wait for it, or let it send you something.
 
 Hosts find each other on the tailnet (nodes named `cove-host-…`) and talk directly. The host serves the tools on `127.0.0.1:7444`. Any MCP client on that machine can use them too: `claude mcp add --transport http cove http://127.0.0.1:7444/mcp`. Messages it sends say `From: <host>`, and it cannot receive any.
 

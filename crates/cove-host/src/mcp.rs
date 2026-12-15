@@ -124,7 +124,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             agents,
             me,
             def(
-                "list_projects",
+                "query_projects",
                 "Projects of every cove host (or of `hosts`), with their host, id, name and path. `query` keeps those whose name or path contains it. Sorted by `sort` (host, name or path; default host) in `order` (asc or desc). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
                 json!({
                     "hosts": hosts, "query": { "type": "string" },
@@ -139,14 +139,14 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                     sort: opt(&args, "sort")?.unwrap_or_default(),
                     order: opt(&args, "order")?,
                 };
-                a.list_projects(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
+                a.query_projects(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
             },
         ))
         .tool(tool(
             agents,
             me,
             def(
-                "list_sessions",
+                "query_sessions",
                 "Sessions of every cove host (or of `hosts`), each with its address (<host>/<session>), project, title, status and creation time. Filters: `projects` (ids), `status`, `archived` (false: hide archived, the default; true: only archived; \"any\"), and `query` (a substring of the title or project name). Sorted by `sort` (created_at, title, status or host; default created_at) in `order` (default: newest first for created_at, asc otherwise). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
                 json!({
                     "hosts": hosts,
@@ -172,7 +172,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                     sort: opt(&args, "sort")?.unwrap_or_default(),
                     order: opt(&args, "order")?,
                 };
-                a.list_sessions(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
+                a.query_sessions(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
             },
         ))
         .tool(tool(
@@ -241,7 +241,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
-            def("archive_session", "Archives a session: `list_sessions` hides it unless asked. It can still be messaged and read.", json!({ "target": target }), &["target"]),
+            def("archive_session", "Archives a session: `query_sessions` hides it unless asked. It can still be messaged and read.", json!({ "target": target }), &["target"]),
             |a, _, args| async move { a.archive_session(&addr(&args, "target")?, true).await.map(|()| json!({ "archived": true })) },
         ))
         .tool(tool(

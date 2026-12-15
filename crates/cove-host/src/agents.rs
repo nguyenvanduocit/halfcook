@@ -1,4 +1,4 @@
-//! What agents can do to each other on any cove host: list, send, watch, read.
+//! What agents can do to each other on any cove host: query, send, watch, read.
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -213,7 +213,7 @@ impl Agents {
         Ok(out)
     }
 
-    /// Hosts a listing covers: `hosts` when given, else this host and every discovered one.
+    /// Hosts a query covers: `hosts` when given, else this host and every discovered one.
     async fn targets(&self, hosts: &[String]) -> Result<Vec<String>, AgentError> {
         if !hosts.is_empty() {
             let mut hosts = hosts.to_vec();
@@ -228,11 +228,11 @@ impl Agents {
         Ok(std::iter::once(me).chain(others).collect())
     }
 
-    /// Runs `list` on every host at once; the hosts that failed are named, the rest still count.
+    /// Runs `ask` on every host at once; the hosts that failed are named, the rest still count.
     async fn gather<T, F, Fut>(
         &self,
         hosts: &[String],
-        list: F,
+        ask: F,
     ) -> Result<(Vec<T>, Vec<HostFailure>), AgentError>
     where
         F: Fn(String) -> Fut,
@@ -240,8 +240,8 @@ impl Agents {
     {
         let hosts = self.targets(hosts).await?;
         let answers = join_all(hosts.into_iter().map(|host| {
-            let listing = list(host.clone());
-            async move { (host, listing.await) }
+            let answer = ask(host.clone());
+            async move { (host, answer.await) }
         }))
         .await;
         let (mut items, mut failed) = (vec![], vec![]);
@@ -311,7 +311,7 @@ impl Agents {
     }
 
     /// Projects of `hosts` (every host when empty) that `q` matches, one page of them.
-    pub async fn list_projects(
+    pub async fn query_projects(
         &self,
         hosts: &[String],
         q: &ProjectQuery,
@@ -334,7 +334,7 @@ impl Agents {
     }
 
     /// Sessions of `hosts` (every host when empty) that `q` matches, one page of them.
-    pub async fn list_sessions(
+    pub async fn query_sessions(
         &self,
         hosts: &[String],
         q: &SessionQuery,

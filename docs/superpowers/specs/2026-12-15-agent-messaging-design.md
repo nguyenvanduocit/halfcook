@@ -8,7 +8,7 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 
 ## Principles
 
-- **Mechanism, not policy.** Cove provides as many primitives as it can (send, list, status, wait, result, transcript…) and imposes no roles, no hop or loop limits, no rate limits.
+- **Mechanism, not policy.** Cove provides as many primitives as it can (send, query, status, wait, result, transcript…) and imposes no roles, no hop or loop limits, no rate limits.
 - **Mail, not RPC.** `send` returns only "accepted". There is no reply channel: the sender reads the target's state, or waits for the target to send something back.
 - **A delivered message is a prompt with one header line**: `From: <host>/<session>`, then a blank line, then the body. No other wrapping.
 
@@ -73,8 +73,8 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 |---|---|---|
 | `whoami` | own address, host, project | session state |
 | `hosts` | this host + discovered cove hosts, reachable or not | `peers` |
-| `list_projects(hosts?, query?, sort?, order?, limit?, cursor?)` | projects of every reachable host, filtered by host and by a substring of name or path; sorted by `host` (default), `name` or `path`; paged | `ListProjects` on each host |
-| `list_sessions(hosts?, projects?, status?, archived?, query?, sort?, order?, limit?, cursor?)` | sessions of every reachable host with address, project name, title and status; `archived` is `false` (default), `true` or `any`; `query` matches title or project name; sorted by `created_at` (default, newest first), `title`, `status` or `host`; paged | `ListProjects` + `ListSessions` on each host |
+| `query_projects(hosts?, query?, sort?, order?, limit?, cursor?)` | projects of every reachable host, filtered by host and by a substring of name or path; sorted by `host` (default), `name` or `path`; paged | `ListProjects` on each host |
+| `query_sessions(hosts?, projects?, status?, archived?, query?, sort?, order?, limit?, cursor?)` | sessions of every reachable host with address, project name, title and status; `archived` is `false` (default), `true` or `any`; `query` matches title or project name; sorted by `created_at` (default, newest first), `title`, `status` or `host`; paged | `ListProjects` + `ListSessions` on each host |
 | `create_project(host, name, path, create_dir?)` / `delete_project(host, project)` | add or remove a project on a host | `CreateProject` / `DeleteProject` |
 | `create_session(host, project, title?, mode?)` | new session, returns its address | `CreateSession` |
 | `rename_session(target, title)` | set a session's title | `RenameSession` |
@@ -93,5 +93,5 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 
 - Text rendering of `result` / `transcript` (which `EventKind`s to include, how tool calls look).
 - `wait` timeout default and cap, within Claude Code's MCP tool timeout.
-- How the list tools fan out: every host at once; a host that fails is named in `failed_hosts` and the rest still return. Filtering, sorting and paging run on the calling host, so no wire change; the cursor is an offset into the sorted result, so a page can shift if sessions change between calls. *(my call)*
+- How the query tools fan out: every host at once; a host that fails is named in `failed_hosts` and the rest still return. Filtering, sorting and paging run on the calling host, so no wire change; the cursor is an offset into the sorted result, so a page can shift if sessions change between calls. *(my call)*
 - Logging and error wording.

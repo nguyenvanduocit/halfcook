@@ -365,13 +365,13 @@ fn all_sessions() -> SessionQuery {
 }
 
 #[tokio::test]
-async fn list_sessions_spans_every_host() {
+async fn query_sessions_spans_every_host() {
     let (a, b) = pair(Script::new(), Script::new()).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let page = a
         .agents()
-        .list_sessions(&[], &all_sessions(), &PageRequest::default())
+        .query_sessions(&[], &all_sessions(), &PageRequest::default())
         .await
         .unwrap();
     let mut got: Vec<String> = page.items.iter().map(|s| s.address.clone()).collect();
@@ -383,7 +383,7 @@ async fn list_sessions_spans_every_host() {
 
     let only_b = a
         .agents()
-        .list_sessions(&["B".into()], &all_sessions(), &PageRequest::default())
+        .query_sessions(&["B".into()], &all_sessions(), &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(only_b.items.len(), 1);
@@ -391,13 +391,13 @@ async fn list_sessions_spans_every_host() {
 }
 
 #[tokio::test]
-async fn list_names_a_failed_host_and_returns_the_rest() {
+async fn query_names_a_failed_host_and_returns_the_rest() {
     let ghost = tempfile::tempdir().unwrap();
     let a = host("A", ("ghost", ghost.path()), Script::new()).await;
     let s1 = a.new_session().await;
     let page = a
         .agents()
-        .list_sessions(&[], &all_sessions(), &PageRequest::default())
+        .query_sessions(&[], &all_sessions(), &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -406,7 +406,7 @@ async fn list_names_a_failed_host_and_returns_the_rest() {
     assert_eq!(failed, ["ghost"]);
     let projects = a
         .agents()
-        .list_projects(&[], &ProjectQuery::default(), &PageRequest::default())
+        .query_projects(&[], &ProjectQuery::default(), &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(projects.items.len(), 1);
@@ -423,7 +423,7 @@ async fn manage_projects_and_sessions_on_another_host() {
         .unwrap();
     assert_eq!(project.host, "B");
     let listed = agents
-        .list_projects(
+        .query_projects(
             &["B".into()],
             &ProjectQuery::default(),
             &PageRequest::default(),
@@ -446,7 +446,7 @@ async fn manage_projects_and_sessions_on_another_host() {
 
     agents.archive_session(&s, true).await.unwrap();
     let visible = agents
-        .list_sessions(&[], &SessionQuery::default(), &PageRequest::default())
+        .query_sessions(&[], &SessionQuery::default(), &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(visible.total, 0);
@@ -455,7 +455,7 @@ async fn manage_projects_and_sessions_on_another_host() {
         ..SessionQuery::default()
     };
     let hidden = agents
-        .list_sessions(&[], &archived, &PageRequest::default())
+        .query_sessions(&[], &archived, &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(hidden.items[0].address, s.to_string());
@@ -471,7 +471,7 @@ async fn manage_projects_and_sessions_on_another_host() {
         .await
         .unwrap();
     let after = agents
-        .list_projects(
+        .query_projects(
             &["B".into()],
             &ProjectQuery::default(),
             &PageRequest::default(),
@@ -482,7 +482,7 @@ async fn manage_projects_and_sessions_on_another_host() {
 }
 
 #[tokio::test]
-async fn list_sessions_pages_through_every_host() {
+async fn query_sessions_pages_through_every_host() {
     let (a, b) = pair(Script::new(), Script::new()).await;
     a.new_session().await;
     b.new_session().await;
@@ -492,7 +492,7 @@ async fn list_sessions_pages_through_every_host() {
     loop {
         let page = a
             .agents()
-            .list_sessions(
+            .query_sessions(
                 &[],
                 &all_sessions(),
                 &PageRequest {

@@ -1,4 +1,4 @@
-//! Pure filtering, sorting and paging of the listings gathered from every host.
+//! Pure filtering, sorting and paging of the query results gathered from every host.
 use std::cmp::Ordering;
 
 use cove_proto::{Project, ProjectId, SessionInfo, SessionStatus};
@@ -27,14 +27,14 @@ pub struct SessionEntry {
     pub session: SessionInfo,
 }
 
-/// A host whose listing failed; the other hosts' items are still returned.
+/// A host whose query failed; the other hosts' items are still returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostFailure {
     pub host: String,
     pub error: String,
 }
 
-/// One page of a listing over every host.
+/// One page of a query over every host.
 #[derive(Debug, Clone, Serialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
