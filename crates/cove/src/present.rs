@@ -176,6 +176,18 @@ pub fn cut(s: &str, max: usize) -> String {
     }
 }
 
+/// A folder's last component: the default project name for it.
+#[must_use]
+pub fn folder_name(path: &str) -> String {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+/// The path of sub-folder `name` of `parent`.
+#[must_use]
+pub fn child_path(parent: &str, name: &str) -> String {
+    if parent.ends_with('/') { format!("{parent}{name}") } else { format!("{parent}/{name}") }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -208,6 +220,7 @@ mod tests {
 
     #[test]
     fn summaries_and_names() {
+        assert_eq!((folder_name("/Users/me/code/cove/"), child_path("/", "tmp"), child_path("/tmp", "a")), ("cove".to_owned(), "/tmp".to_owned(), "/tmp/a".to_owned()));
         assert_eq!(tool_summary("Bash", &json!({"command": "ls -la\nrm x"})), "ls -la");
         assert_eq!(tool_summary("Edit", &json!({"file_path": "/a/b.rs", "old_string": "x"})), "/a/b.rs");
         assert_eq!(tool_summary("mcp__x__y", &json!({"q": "hello"})), "hello");

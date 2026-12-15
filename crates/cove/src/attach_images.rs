@@ -1,0 +1,115 @@
+//! Images for a prompt: the clipboard's image (⌘V) checked against the host's limits, with a thumbnail, and the
+//! images of sent messages decoded for display.
+use std::io::Cursor;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use cove_proto::ImageInput;
+use gui::ImageSource;
+
+/// Largest image the host takes, in bytes.
+pub const MAX_BYTES: usize = 5 * 1024 * 1024;
+/// Most images one prompt carries.
+pub const MAX_IMAGES: usize = 10;
+/// Longest side of a composer thumbnail, in pixels.
+const THUMB: u32 = 160;
+/// Longest side of an image shown in a sent message, in pixels.
+const SHOWN: u32 = 640;
+
+/// An image waiting in the composer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attached {
+    pub id: u64,
+    pub input: ImageInput,
+    pub thumb: ImageSource,
+}
+
+// The thumbnail compares by identity (the same decoded pixels), which is an equivalence.
+impl Eq for Attached {}
+
+/// The media type of image bytes by their signature; `None` for a type Claude does not take.
+#[must_use]
+pub fn media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// The media type of `bytes` when one more image may join the `already` waiting; else why not, as shown.
+pub fn check(bytes: &[u8], already: usize) -> Result<&'static str, String> {
+    if already >= MAX_IMAGES {
+        return Err(format!("At most {MAX_IMAGES} images per prompt."));
+    }
+    let media = media_type(bytes).ok_or_else(|| "Only PNG, JPEG, GIF and WebP images can be attached.".to_owned())?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!("The image is {} KiB; the limit is 5 MiB.", bytes.len() / 1024));
+    }
+    Ok(media)
+}
+
+/// `bytes` as an image for the prompt, after `already` others; else why it was refused.
+pub fn attach(bytes: &[u8], already: usize, id: u64) -> Result<Attached, String> {
+    let media = check(bytes, already)?;
+    let thumb = decode(bytes, THUMB)?;
+    Ok(Attached { id, input: ImageInput { media_type: media.to_owned(), data_base64: STANDARD.encode(bytes) }, thumb })
+}
+
+/// A sent message's image (base64) decoded for display.
+pub fn shown(data_base64: &str) -> Result<ImageSource, String> {
+    let bytes = STANDARD.decode(data_base64).map_err(|e| format!("bad image data: {e}"))?;
+    decode(&bytes, SHOWN)
+}
+
+/// `bytes` decoded and scaled to fit `side` pixels.
+fn decode(bytes: &[u8], side: u32) -> Result<ImageSource, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Could not read the image: {e}"))?;
+    let img = if img.width() > side || img.height() > side { img.thumbnail(side, side) } else { img };
+    let rgba = img.to_rgba8();
+    ImageSource::from_rgba(rgba.width(), rgba.height(), rgba.as_raw())
+        .ok_or_else(|| "Could not show the image.".to_owned())
+}
+
+/// The clipboard's image as PNG bytes; `None` when it holds none. Reads the clipboard, never writes it.
+pub fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+    let img = match clipboard.get_image() {
+        Ok(img) => img,
+        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        Err(e) => return Err(format!("clipboard: {e}")),
+    };
+    let (w, h) = (u32::try_from(img.width).map_err(|e| e.to_string())?, u32::try_from(img.height).map_err(|e| e.to_string())?);
+    let rgba = image::RgbaImage::from_raw(w, h, img.bytes.into_owned())
+        .ok_or_else(|| "clipboard: the image's size does not match its pixels".to_owned())?;
+    let mut png = Cursor::new(Vec::new());
+    rgba.write_to(&mut png, image::ImageFormat::Png).map_err(|e| format!("clipboard: {e}"))?;
+    Ok(Some(png.into_inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_and_types() {
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(400, 200).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let a = attach(&png, 0, 7).unwrap();
+        assert_eq!((a.input.media_type.as_str(), a.thumb.size()), ("image/png", (160, 80)));
+        assert_eq!(STANDARD.decode(&a.input.data_base64).unwrap(), png);
+        assert_eq!(check(&png, MAX_IMAGES), Err("At most 10 images per prompt.".to_owned()));
+        assert!(check(b"%PDF-1.7", 0).unwrap_err().starts_with("Only PNG"));
+        assert_eq!(media_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        let mut big = png.clone();
+        big.resize(MAX_BYTES + 1, 0);
+        assert!(check(&big, 0).unwrap_err().contains("limit is 5 MiB"));
+    }
+}

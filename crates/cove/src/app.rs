@@ -1,18 +1,21 @@
 //! The window: the sign-in screen, the sidebar of hosts → projects → sessions, and the open session's
 //! conversation. State lives in signals; the network thread reports through a mailbox.
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use chatcn::composer::{PromptInputProps, PromptSubmit, SendStatus, prompt_input};
+use chatcn::composer::{PromptEditor, PromptInputProps, PromptSubmit, SendStatus, prompt_input};
 use chatcn::content::{MarkdownProps, markdown};
 use cove_proto::{
-    ElicitationAction, PermissionDecision, Project, Request, RequestId, SessionId, SessionInfo, SessionStatus,
+    ControlPush, ElicitationAction, EventKind, ImageId, PermissionDecision, Project, Request, RequestId, SessionEvent,
+    SessionId, SessionInfo, SessionStatus,
 };
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
-use gui::{Color, Div, Element, ScrollHandle, Signal, div, text, text_bound};
+use gui::events::{Key, KeyEvent};
+use gui::mailbox::Sender;
+use gui::{Color, Div, Element, ImageSource, ScrollHandle, Signal, div, image, text, text_bound};
 use serde_json::Value;
 use shadcn::{
     BadgeVariant, ButtonSize, ButtonVariant, badge, button, checkbox, input, native_select, native_select_option,
@@ -22,7 +25,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::diff::{FileDiff, Line, ToolBody};
 use crate::hosts::{Remembered, state_dir};
-use crate::net::{Cmd, Note, SignIn};
+use crate::attach_images::{self, Attached};
+use crate::net::{Cmd, Folders, Note, SignIn};
+use crate::notify_rules;
 use crate::present::{self, Picked};
 use crate::view::{Item, PendingCard, ToolResult, Transcript};
 
@@ -57,6 +62,20 @@ struct Shown(Item);
 
 impl Eq for Shown {}
 
+/// An image of a sent message, by its id.
+#[derive(Debug, Clone, PartialEq)]
+enum Shot {
+    Loading,
+    Ready(ImageSource),
+    Failed(String),
+}
+
+// The pixels compare by identity, which is an equivalence.
+impl Eq for Shot {}
+
+/// Where a notification click asks to go: a host and one of its sessions.
+type Clicks = Sender<(String, SessionId)>;
+
 /// Every signal of the window.
 #[derive(Clone, Copy)]
 struct State {
@@ -75,6 +94,13 @@ struct State {
     pf_path: Signal<String>,
     pf_create: Signal<bool>,
     pf_error: Signal<Option<String>>,
+    /// The folder picker's listing; `None` while it is closed.
+    pf_browse: Signal<Option<Result<Folders, String>>>,
+    /// Images waiting in the composer, and why the last one was refused.
+    attached: Signal<Vec<Attached>>,
+    attach_error: Signal<Option<String>>,
+    /// Images of sent messages, by id.
+    images: Signal<BTreeMap<String, Shot>>,
     new_host: Signal<String>,
 }
 
@@ -85,6 +111,8 @@ struct App {
     remembered_path: Rc<PathBuf>,
     /// Talking to a host on this machine through `COVE_HOST_SOCKET` (no Tailscale).
     local: bool,
+    /// The next composer image's id.
+    next_image: Rc<Cell<u64>>,
 }
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
@@ -122,12 +150,18 @@ fn start(local: Option<PathBuf>) -> App {
         pf_path: Signal::new(String::new()),
         pf_create: Signal::new(true),
         pf_error: Signal::new(None),
+        pf_browse: Signal::new(None),
+        attached: Signal::new(Vec::new()),
+        attach_error: Signal::new(None),
+        images: Signal::new(BTreeMap::new()),
         new_host: Signal::new(String::new()),
     };
     let (tx, rx): (UnboundedSender<Cmd>, UnboundedReceiver<Cmd>) = unbounded_channel();
-    let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some() };
+    let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some(), next_image: Rc::new(Cell::new(0)) };
+    let opener = app.clone();
+    let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| open_session(&opener, host, session));
     let handler = app.clone();
-    let mail = gui::mailbox(move |n: Note| on_note(&handler, n));
+    let mail = gui::mailbox(move |n: Note| on_note(&handler, &clicks, n));
     crate::net::start(local, names, rx, move |n| {
         // The window closed: nothing is listening any more.
         let _ = mail.send(n);
@@ -140,7 +174,7 @@ fn start(local: Option<PathBuf>) -> App {
 
 // ── state changes ────────────────────────────────────────────────────────────
 
-fn on_note(app: &App, n: Note) {
+fn on_note(app: &App, clicks: &Clicks, n: Note) {
     let s = app.s;
     match n {
         Note::SignIn(state) => s.sign_in.set(state),
@@ -160,16 +194,12 @@ fn on_note(app: &App, n: Note) {
                 p.sessions = sessions;
             }
         }),
-        Note::Status { host, session, title, status } => with_host(s, &host, |h| {
-            if let Some(x) = h.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|x| x.id == session) {
-                x.title = title;
-                x.status = status;
-            }
-        }),
+        Note::Status { host, push } => status_changed(app, clicks, &host, &push),
         Note::ProjectCreated { host, .. } if s.form_host.get_untracked().as_deref() != Some(host.as_str()) => {}
         Note::ProjectCreated { error: Some(e), .. } => s.pf_error.set(Some(e)),
         Note::ProjectCreated { error: None, .. } => gui::batch(|| {
             s.form_host.set(None);
+            s.pf_browse.set(None);
             s.pf_name.set(String::new());
             s.pf_path.set(String::new());
             s.pf_error.set(None);
@@ -187,11 +217,13 @@ fn on_note(app: &App, n: Note) {
         }
         Note::Event { host, ev } => {
             if is_open(s, &host, &ev.session) {
+                fetch_images(app, &host, std::slice::from_ref(&ev));
                 s.transcript.update(|t| t.apply(ev));
             }
         }
         Note::Older { host, session, events } => {
             if is_open(s, &host, &session) {
+                fetch_images(app, &host, &events);
                 gui::batch(|| {
                     if events.is_empty() {
                         s.older_done.set(true);
@@ -202,7 +234,61 @@ fn on_note(app: &App, n: Note) {
                 });
             }
         }
+        Note::Folders { host, listing } => {
+            if s.form_host.get_untracked().as_deref() == Some(host.as_str()) {
+                s.pf_browse.set(Some(listing));
+            }
+        }
+        Note::Image { image, shown } => s.images.update(|m| {
+            m.insert(image.0, shown.map_or_else(Shot::Failed, Shot::Ready));
+        }),
         Note::Failed(message) => s.notice.set(Some(message)),
+    }
+}
+
+/// A session's status changed: the sidebar shows it, and a notification tells of it when the rules say so.
+fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
+    let s = app.s;
+    let ControlPush::StatusChanged { session, title, status, .. } = push else { return };
+    let mut prev = None;
+    with_host(s, host, |h| {
+        if let Some(x) = h.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|x| x.id == *session) {
+            prev = Some(x.status);
+            x.title.clone_from(title);
+            x.status = *status;
+        }
+    });
+    let visible = s.open.with_untracked(|o| o.as_ref().filter(|(h, _)| h == host).map(|(_, id)| id.clone()));
+    let Some(note) = prev.and_then(|p| notify_rules::decide(p, push, visible.as_ref(), gui::interact::window_active()))
+    else {
+        return;
+    };
+    let (clicks, host, session) = (clicks.clone(), host.to_owned(), note.session.clone());
+    let posted = crate::notify::post(&note, move || {
+        // The window closed: nothing to open.
+        let _ = clicks.send((host, session));
+    });
+    if let Err(e) = posted {
+        s.notice.set(Some(e));
+    }
+}
+
+/// Asks for the images of user messages among `events` that are not loaded or loading.
+fn fetch_images(app: &App, host: &str, events: &[SessionEvent]) {
+    for ev in events {
+        let EventKind::UserPrompt { images, .. } = &ev.kind else { continue };
+        for id in images {
+            let mut wanted = false;
+            app.s.images.update(|m| {
+                if !m.contains_key(&id.0) {
+                    m.insert(id.0.clone(), Shot::Loading);
+                    wanted = true;
+                }
+            });
+            if wanted {
+                send(app, Cmd::GetImage { host: host.to_owned(), session: ev.session.clone(), image: id.clone() });
+            }
+        }
     }
 }
 
@@ -249,6 +335,8 @@ fn open_session(app: &App, host: String, session: SessionId) {
         s.loading_older.set(false);
         s.notice.set(None);
         s.mode.set("default".to_owned());
+        s.attached.set(Vec::new());
+        s.attach_error.set(None);
         s.open.set(Some((host.clone(), session.clone())));
     });
     s.remembered.update(|r| r.last_session = Some((host.clone(), session.clone())));
@@ -536,7 +624,15 @@ fn project_form(app: App) -> Element {
                         .font_weight(600),
                 )
                 .child(input().model(s.pf_name).placeholder("Name"))
-                .child(input().model(s.pf_path).placeholder("Absolute path on the host"))
+                .child(
+                    row(6.0)
+                        .child(div().flex_grow(1.0).min_width(0.0).child(input().model(s.pf_path).placeholder("Absolute path on the host")))
+                        .child({
+                            let b = app.clone();
+                            button(ButtonVariant::Outline, ButtonSize::Sm).child("Browse…").on_click(move |_| browse(&b, None))
+                        }),
+                )
+                .child(folder_picker(app.clone()))
                 .child(row(8.0).child(checkbox().model(s.pf_create)).child(text("Create the folder if missing").text_size(13.0)))
                 .child(show(
                     move || s.pf_error.get().is_some(),
@@ -553,10 +649,115 @@ fn project_form(app: App) -> Element {
                                 create_dir: s.pf_create.get_untracked(),
                             });
                         }))
-                        .child(button(ButtonVariant::Ghost, ButtonSize::Sm).child("Cancel").on_click(move |_| s.form_host.set(None))),
+                        .child(button(ButtonVariant::Ghost, ButtonSize::Sm).child("Cancel").on_click(move |_| {
+                            gui::batch(|| {
+                                s.form_host.set(None);
+                                s.pf_browse.set(None);
+                            });
+                        })),
                 )
         },
     )
+    .into_element()
+}
+
+/// Lists a folder of the form's host in the picker: `None` for its home and the recent folders.
+fn browse(app: &App, path: Option<String>) {
+    if let Some(host) = app.s.form_host.get_untracked() {
+        send(app, Cmd::ListFolders { host, path });
+    }
+}
+
+/// Fills the form with `path`, naming the project after its last folder when it has no name yet.
+fn use_folder(s: State, path: &str) {
+    gui::batch(|| {
+        if s.pf_name.get_untracked().trim().is_empty() {
+            s.pf_name.set(present::folder_name(path));
+        }
+        s.pf_path.set(path.to_owned());
+        s.pf_browse.set(None);
+    });
+}
+
+/// The host's folders: recent ones, then the current folder with its parent and sub-folders.
+fn folder_picker(app: App) -> Element {
+    let s = app.s;
+    dynamic_view(move || s.pf_browse.get(), move |listing: &Option<Result<Folders, String>>| {
+        let t = theme();
+        let Some(listing) = listing else { return Element::Empty };
+        let close = button(ButtonVariant::Ghost, ButtonSize::Xs).child("Close").on_click(move |_| s.pf_browse.set(None));
+        let mut c = column(6.0).padding(8.0).radius(6.0).border(1.0).border_color(t.border);
+        let f = match listing {
+            Ok(f) => f,
+            Err(e) => {
+                let home = app.clone();
+                return c
+                    .child(text(e.clone()).text_size(12.0).text_color(t.destructive))
+                    .child(
+                        row(6.0)
+                            .child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Home").on_click(move |_| browse(&home, None)))
+                            .child(close),
+                    )
+                    .into_element();
+            }
+        };
+        let pick = |path: String, label: String| {
+            row(0.0)
+                .padding_x(6.0)
+                .padding_y(3.0)
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .child(mono(label).text_size(12.0).truncate(true))
+                .on_click(move |_| use_folder(s, &path))
+        };
+        if !f.recent.is_empty() {
+            c = c.child(text("Recent").text_size(11.0).font_weight(600).text_color(t.muted_foreground));
+            for r in f.recent.iter().take(6) {
+                c = c.child(pick(r.clone(), r.clone()));
+            }
+        }
+        let up = app.clone();
+        let parent = f.parent.clone();
+        c = c.child(
+            row(6.0)
+                .padding_top(4.0)
+                .child(
+                    button(ButtonVariant::Outline, ButtonSize::Xs)
+                        .child("Up")
+                        .disabled(parent.is_none())
+                        .on_click(move |_| browse(&up, parent.clone())),
+                )
+                .child(mono(f.path.clone()).text_size(12.0).flex_grow(1.0).min_width(0.0).truncate(true)),
+        );
+        let mut list = column(0.0);
+        if f.folders.is_empty() {
+            list = list.child(text("No sub-folders").text_size(12.0).text_color(t.muted_foreground).padding_x(6.0));
+        }
+        for name in &f.folders {
+            let (a, path) = (app.clone(), present::child_path(&f.path, name));
+            list = list.child(
+                row(0.0)
+                    .padding_x(6.0)
+                    .padding_y(3.0)
+                    .radius(4.0)
+                    .cursor(Cursor::Pointer)
+                        .child(text(format!("{name}/")).text_size(13.0).truncate(true))
+                    .on_click(move |_| browse(&a, Some(path.clone()))),
+            );
+        }
+        let chosen = f.path.clone();
+        c.child(div().max_height(180.0).overflow_y(Overflow::Scroll).child(list))
+            .child(
+                row(6.0)
+                    .child(
+                        button(ButtonVariant::Default, ButtonSize::Xs)
+                            .child("Use this folder")
+                            .on_click(move |_| use_folder(s, &chosen)),
+                    )
+                    .child(close),
+            )
+            .into_element()
+    })
     .into_element()
 }
 
@@ -774,12 +975,84 @@ fn header(app: &App, host: &str, id: &SessionId) -> Div {
         ))
 }
 
+/// ⌘V.
+fn is_paste(e: &KeyEvent) -> bool {
+    e.modifiers.command && !e.modifiers.shift && matches!(&e.key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+}
+
+/// Attaches the clipboard's image, if it holds one; `true` when it did (the paste is then taken).
+fn paste_image(app: &App) -> bool {
+    match attach_images::clipboard_png() {
+        Ok(Some(png)) => {
+            add_image(app, &png);
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            app.s.attach_error.set(Some(e));
+            false
+        }
+    }
+}
+
+/// Adds image `bytes` to the composer, or says why not.
+fn add_image(app: &App, bytes: &[u8]) {
+    let s = app.s;
+    let id = app.next_image.get();
+    app.next_image.set(id.wrapping_add(1));
+    match attach_images::attach(bytes, s.attached.with_untracked(Vec::len), id) {
+        Ok(a) => gui::batch(|| {
+            s.attached.update(|v| v.push(a));
+            s.attach_error.set(None);
+        }),
+        Err(e) => s.attach_error.set(Some(e)),
+    }
+}
+
+/// `img` in a box `height` pixels high, its width keeping the aspect.
+fn picture(img: &ImageSource, height: f32) -> Div {
+    let (w, h) = img.size();
+    let width = if h == 0 { height } else { height * f32::from(u16::try_from(w).unwrap_or(u16::MAX)) / f32::from(u16::try_from(h).unwrap_or(u16::MAX)) };
+    div().width(width).height(height).radius(6.0).overflow(Overflow::Hidden).child(image(img.clone()).width(width).height(height))
+}
+
+/// The composer's images, each with a remove button.
+fn attachment_tray(s: State) -> Element {
+    row(8.0)
+        .flex_wrap(true)
+        .child(each(
+            move || s.attached.get(),
+            |a: &Attached| a.id,
+            move |r| {
+                dynamic_view(move || r.item(), move |a: &Attached| {
+                    let id = a.id;
+                    row(2.0)
+                        .align_items(Align::Start)
+                        .child(picture(&a.thumb, 64.0))
+                        .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("×").on_click(move |_| {
+                            s.attached.update(|v| v.retain(|x| x.id != id));
+                        }))
+                })
+            },
+        ))
+        .into_element()
+}
+
 fn composer(app: App) -> Element {
     let s = app.s;
     let stop = app.clone();
-    div()
+    let paste = app.clone();
+    column(6.0)
         .padding_x(20.0)
         .padding_y(12.0)
+        .child(show(
+            move || s.attach_error.get().is_some(),
+            move || {
+                row(8.0)
+                    .child(text_bound(move || s.attach_error.get().unwrap_or_default()).text_size(12.0).text_color(theme().destructive).flex_grow(1.0))
+                    .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("Dismiss").on_click(move |_| s.attach_error.set(None)))
+            },
+        ))
         .child(
             prompt_input(
                 PromptInputProps::default()
@@ -787,17 +1060,25 @@ fn composer(app: App) -> Element {
                     // in the header.
                     .status(SendStatus::Idle)
                     .placeholder("Message Claude… (Enter sends, Shift+Enter is a new line)".to_owned())
+                    .has_content(move || !s.attached.with(Vec::is_empty))
                     .on_submit(move |p: PromptSubmit| {
                         let text = p.text.trim().to_owned();
-                        if text.is_empty() {
+                        let images: Vec<_> = s.attached.get_untracked().into_iter().map(|a| a.input).collect();
+                        if text.is_empty() && images.is_empty() {
                             return;
                         }
-                        send_open(&app, |session| Request::Prompt { session, text, images: vec![] });
-                        s.composer.set(String::new());
+                        send_open(&app, |session| Request::Prompt { session, text, images });
+                        gui::batch(|| {
+                            s.composer.set(String::new());
+                            s.attached.set(Vec::new());
+                            s.attach_error.set(None);
+                        });
                     })
                     .on_stop(move || send_open(&stop, |session| Request::Interrupt { session })),
             )
-            .model(s.composer),
+            .model(s.composer)
+            .attachments(move || !s.attached.with(Vec::is_empty), move || attachment_tray(s))
+            .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
         )
         .into_element()
 }
@@ -818,9 +1099,7 @@ fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
                     .radius(12.0)
                     .background(t.muted)
                     .child(text(body.clone()))
-                    .when(!images.is_empty(), |c| {
-                        c.child(text(format!("{} image(s) attached", images.len())).text_size(12.0).text_color(t.muted_foreground))
-                    }),
+                    .when(!images.is_empty(), |c| c.child(sent_images(cx.app.s, images))),
             )
             .into_element(),
         Item::Assistant { markdown: md } => div().child(markdown(MarkdownProps::default().text(md.clone()))).into_element(),
@@ -850,6 +1129,23 @@ fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
             .text_color(t.muted_foreground)
             .into_element(),
     }
+}
+
+/// A sent message's images, each shown once loaded.
+fn sent_images(s: State, ids: &[ImageId]) -> Div {
+    let mut r = row(6.0).flex_wrap(true);
+    for id in ids {
+        let key = id.0.clone();
+        r = r.child(dynamic_view(move || s.images.with(|m| m.get(&key).cloned()), |shot: &Option<Shot>| {
+            let t = theme();
+            match shot {
+                Some(Shot::Ready(img)) => picture(img, 120.0).into_element(),
+                Some(Shot::Failed(e)) => text(format!("image unavailable: {e}")).text_size(12.0).text_color(t.destructive).into_element(),
+                Some(Shot::Loading) | None => text("loading image…").text_size(12.0).text_color(t.muted_foreground).into_element(),
+            }
+        }));
+    }
+    r
 }
 
 /// A clickable title that shows `body` while open; open state is kept by `key` across re-renders.
@@ -1097,7 +1393,7 @@ fn question_card(cx: &Cx, request_id: &RequestId, questions: &Value) -> Element 
         }
         card = card.child(
             column(6.0)
-                .when(!q.header.is_empty(), |c| c.child(badge(BadgeVariant::Secondary).child(q.header.clone())))
+                .when(!q.header.is_empty(), |c| c.child(row(0.0).child(badge(BadgeVariant::Secondary).child(q.header.clone()))))
                 .child(text(q.question.clone()).font_weight(500))
                 .child(text(if q.multi { "Choose any." } else { "Choose one." }).text_size(12.0).text_color(t.muted_foreground))
                 .child(options)
@@ -1117,4 +1413,34 @@ fn question_card(cx: &Cx, request_id: &RequestId, questions: &Value) -> Element 
         answer(&a, |session| Request::AnswerQuestion { session, request_id: rid, answers });
     }))
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Drives the real window headless (no window, no focus taken) against a host's socket, for development:
+    /// `COVE_HOST_SOCKET=… COVE_SCRIPT=<file> cargo test -p cove headless -- --ignored --nocapture`. Each script
+    /// line is a devtools command (`click`, `find`, `screenshot PATH`…), or `sleep MS`: real time for the
+    /// network to answer, then a frame.
+    #[test]
+    #[ignore = "needs a running cove-host"]
+    fn headless() {
+        let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+        let socket = std::env::var_os("COVE_HOST_SOCKET").map(PathBuf::from);
+        let script = std::fs::read_to_string(std::env::var("COVE_SCRIPT").unwrap()).unwrap();
+        let scenario = gui::app::Scenario::measuring(setup(socket), 1280, 852, 1.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(ms) = line.strip_prefix("sleep ") {
+                std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+                let _ = session.run("frame");
+                continue;
+            }
+            let answer = session.run(line).unwrap_or_else(|e| format!("error: {e}"));
+            println!("> {line}\n{}", answer.lines().take(12).collect::<Vec<_>>().join("\n"));
+        }
+    }
 }

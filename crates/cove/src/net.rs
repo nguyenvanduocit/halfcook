@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use cove_net::{AuthState, Dialer, Node, Resilient};
 use cove_proto::{
-    AttachFrom, ControlPush, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
-    SessionStatus,
+    AttachFrom, ControlPush, ImageId, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -25,6 +24,10 @@ pub enum Cmd {
     /// Stream this session's events (the last turns first); the previously open one stops streaming.
     Open { host: String, session: SessionId },
     LoadBefore { host: String, session: SessionId, before_seq: u64 },
+    /// Sub-folders of `path` on the host (its home and the recent folders when `None`), for the project picker.
+    ListFolders { host: String, path: Option<String> },
+    /// The bytes of an image a user message carries.
+    GetImage { host: String, session: SessionId, image: ImageId },
     /// A request answered by `Ok` or an error: prompt, interrupt, answers, mode.
     Send { host: String, req: Request },
 }
@@ -47,14 +50,28 @@ pub enum Note {
     Connected { host: String, up: bool },
     Projects { host: String, projects: Vec<Project> },
     Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
-    Status { host: String, session: SessionId, title: String, status: SessionStatus },
+    /// A `ControlPush::StatusChanged`, whole: the notification rules read all of it.
+    Status { host: String, push: ControlPush },
     /// The answer to `CreateProject`: the host's error text, or none when it was made.
     ProjectCreated { host: String, error: Option<String> },
     SessionCreated { host: String, session: SessionInfo },
     Event { host: String, ev: SessionEvent },
     Older { host: String, session: SessionId, events: Vec<SessionEvent> },
+    /// The answer to `ListFolders`.
+    Folders { host: String, listing: Result<Folders, String> },
+    /// The answer to `GetImage`, decoded for display.
+    Image { image: ImageId, shown: Result<gui::ImageSource, String> },
     /// A request failed; the text says which and why.
     Failed(String),
+}
+
+/// A folder on a host and what the picker shows of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folders {
+    pub path: String,
+    pub parent: Option<String>,
+    pub folders: Vec<String>,
+    pub recent: Vec<String>,
 }
 
 type Notify = Arc<dyn Fn(Note) + Send + Sync>;
@@ -183,9 +200,7 @@ impl Net {
             loop {
                 match pushes.recv().await {
                     Ok(ControlPush::SessionsChanged { project }) => list_sessions(&r, &h, project, &notify).await,
-                    Ok(ControlPush::StatusChanged { session, title, status, .. }) => {
-                        notify(Note::Status { host: h.clone(), session, title, status });
-                    }
+                    Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status { host: h.clone(), push }),
                     Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
@@ -200,6 +215,8 @@ impl Net {
             | Cmd::CreateSession { host, .. }
             | Cmd::Open { host, .. }
             | Cmd::LoadBefore { host, .. }
+            | Cmd::ListFolders { host, .. }
+            | Cmd::GetImage { host, .. }
             | Cmd::Send { host, .. } => host,
         }
         .clone();
@@ -254,6 +271,26 @@ impl Net {
                             notify(Note::Older { host, session, events: vec![] });
                         }
                     }
+                });
+            }
+            Cmd::ListFolders { path, .. } => {
+                tokio::spawn(async move {
+                    let listing = match r.call(Request::ListFolders { path }).await {
+                        Ok(Response::Folders { path, parent, folders, recent }) => Ok(Folders { path, parent, folders, recent }),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    notify(Note::Folders { host, listing });
+                });
+            }
+            Cmd::GetImage { session, image, .. } => {
+                tokio::spawn(async move {
+                    let shown = match r.call(Request::GetImage { session, image: image.clone() }).await {
+                        Ok(Response::Image { data_base64, .. }) => crate::attach_images::shown(&data_base64),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    notify(Note::Image { image, shown });
                 });
             }
             Cmd::Send { req, .. } => {
