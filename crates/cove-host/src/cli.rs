@@ -56,6 +56,25 @@ enum Cmd {
     Reload,
     /// Start Claude Code in a project the way cove does and print what it loaded.
     Doctor { project_path: PathBuf },
+    /// Claude accounts sessions are spread over; with none, `claude` uses this Mac's own login.
+    #[command(subcommand)]
+    Account(AccountCmd),
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Add an account, or replace its token. Reads the token from `claude setup-token` on stdin.
+    Add {
+        /// Short id: a-z, 0-9, '-' or '_'.
+        id: String,
+        /// Display name (defaults to the id).
+        #[arg(long, default_value = "")]
+        name: String,
+    },
+    /// List the accounts (never their tokens).
+    List,
+    /// Remove an account. Sessions already running on it keep it until their `claude` stops.
+    Remove { id: String },
 }
 
 fn default_state_dir() -> PathBuf {
@@ -108,6 +127,7 @@ pub async fn main() -> ExitCode {
             .map(|()| println!("restarted cove-host"))
             .map_err(|e| e.to_string()),
         Cmd::Doctor { project_path } => doctor(&project_path).await,
+        Cmd::Account(cmd) => account(&state, cmd),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -265,5 +285,51 @@ async fn doctor(project: &Path) -> Result<(), String> {
         Err(e) => println!("mcp servers: unavailable ({e})"),
     }
     session.close().await;
+    Ok(())
+}
+
+fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
+    use crate::accounts;
+    let path = accounts::file_path(state);
+    let current = accounts::load(&path).map_err(|e| e.to_string())?;
+    match cmd {
+        AccountCmd::Add { id, name } => {
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprintln!("paste the token from `claude setup-token`, then press Enter:");
+            }
+            let mut token = String::new();
+            std::io::stdin()
+                .read_line(&mut token)
+                .map_err(|e| e.to_string())?;
+            let added =
+                accounts::Account::new(&id, &name, token.trim()).map_err(|e| e.to_string())?;
+            let replaced = current.iter().any(|a| a.id == id);
+            accounts::save(&path, &accounts::upsert(current, added)).map_err(|e| e.to_string())?;
+            println!(
+                "{} account `{id}`; new Claude processes use it",
+                if replaced {
+                    "replaced the token of"
+                } else {
+                    "added"
+                }
+            );
+        }
+        AccountCmd::List => {
+            if current.is_empty() {
+                println!("no accounts: `claude` uses this Mac's own login");
+            }
+            for a in &current {
+                println!("{}\t{}", a.id, a.name);
+            }
+        }
+        AccountCmd::Remove { id } => {
+            if !current.iter().any(|a| a.id == id) {
+                return Err(accounts::AccountError::NoSuchAccount(id).to_string());
+            }
+            let rest: Vec<_> = current.into_iter().filter(|a| a.id != id).collect();
+            accounts::save(&path, &rest).map_err(|e| e.to_string())?;
+            println!("removed account `{id}`");
+        }
+    }
     Ok(())
 }

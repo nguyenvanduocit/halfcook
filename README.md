@@ -27,6 +27,18 @@ Other commands: `cove-host reload` (restart), `cove-host logout`, `cove-host doc
 
 State lives in `~/Library/Application Support/cove/host`; the log is `cove-host.log` there.
 
+### Several Claude accounts
+
+By default `claude` uses the host's own login. To spread sessions over several accounts, create a token for each with `claude setup-token` and add it:
+
+```sh
+~/cove-bin/cove-host account add work --name "Work seat"   # paste the token, then Enter
+~/cove-bin/cove-host account list
+~/cove-bin/cove-host account remove work
+```
+
+Tokens are kept in `accounts.json` (mode 0600) in the state directory, and changes take effect at the next Claude start without a restart. Each new Claude process runs on the least busy account. When an account hits its rate limit, it rests until the reset time and the session's next prompt resumes the same conversation on another account. When an account's token is rejected, it stays unused until you add the account again with a new token.
+
 ## Run the app
 
 ```sh

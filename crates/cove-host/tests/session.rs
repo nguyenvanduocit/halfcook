@@ -22,7 +22,7 @@ use cove_host::session::{HostCtx, SessionHandle};
 use cove_host::store::Store;
 use cove_proto::{
     AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, PermissionDecision,
-    ProjectId, SessionEvent, SessionId, SessionStatus,
+    PermissionMode, ProjectId, SessionEvent, SessionId, SessionStatus,
 };
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
@@ -33,12 +33,22 @@ struct SimLauncher {
     sim: Simulator,
     calls: AtomicUsize,
     fail: Option<String>,
+    /// `CLAUDE_CODE_OAUTH_TOKEN` of each launch.
+    tokens: Mutex<Vec<Option<String>>>,
 }
 
 #[async_trait]
 impl Launcher for SimLauncher {
     async fn launch(&self, opts: SessionOptions) -> Result<Session, LaunchError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let token = opts
+            .env
+            .iter()
+            .find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN");
+        self.tokens
+            .lock()
+            .unwrap()
+            .push(token.map(|(_, v)| v.clone()));
         if let Some(f) = &self.fail {
             return Err(LaunchError(f.clone()));
         }
@@ -86,11 +96,13 @@ fn fixture(sim: &Simulator, fail: Option<&str>, scan: Option<u32>, idle: Duratio
         sim: sim.clone(),
         calls: AtomicUsize::new(0),
         fail: fail.map(str::to_owned),
+        tokens: Mutex::default(),
     });
     let (pushes_tx, pushes) = broadcast::channel(64);
     let ctx = Arc::new(HostCtx {
         store: Arc::new(Mutex::new(store)),
         images: ImageStore::new(state.path()),
+        accounts: cove_host::accounts::AccountPool::new(state.path()),
         launcher: launcher.clone(),
         procscan: Arc::new(Scan(scan)),
         env: vec![],
@@ -116,7 +128,7 @@ impl Fixture {
     ) -> cove_host::store::SessionRecord {
         let mut store = self.ctx.store.lock().unwrap();
         let r = store
-            .create_session(&self.project, title.map(str::to_owned))
+            .create_session(&self.project, title.map(str::to_owned), PermissionMode::Default)
             .unwrap();
         store
             .update_session(&r.info.id, |r| {
@@ -314,6 +326,19 @@ async fn ask_user_question_returns_answers() {
         json!({"Color?": "Red"})
     );
     assert_eq!(response["updatedInput"]["questions"], questions);
+}
+
+#[tokio::test]
+async fn stopped_turn_ends_without_error() {
+    let sim = Simulator::new(Script::new().turn(Turn::new().delay(Duration::from_secs(10)).text("late")));
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("a".into(), vec![]).await.unwrap();
+    until(&mut rx, |k| matches!(k, EventKind::UserPrompt { .. })).await;
+    s.interrupt().await.unwrap();
+    let tags: Vec<_> = until(&mut rx, idle).await.iter().map(tag).collect();
+    assert_eq!(tags, ["status_changed", "done", "status_changed"]);
 }
 
 #[tokio::test]
@@ -580,4 +605,40 @@ async fn disk_full_stops_only_that_session() {
         stopped |= matches!(p, ControlPush::StatusChanged { session, status: SessionStatus::Stopped, reason: Some(ErrorKind::Disk), .. } if session == a);
     }
     assert!(stopped, "the disk failure is pushed");
+}
+
+#[tokio::test]
+async fn rate_limited_account_hands_the_next_start_to_another() {
+    let limited = json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "resetsAt": 4_102_444_800_i64}
+    });
+    let sim = Simulator::new(
+        Script::new()
+            .turn(Turn::new().emit(limited))
+            .turn(Turn::reply("ok")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let path = cove_host::accounts::file_path(f.state.path());
+    let accounts = [("a", "token-a"), ("b", "token-b")]
+        .into_iter()
+        .map(|(id, t)| cove_host::accounts::Account::new(id, "", t).unwrap())
+        .collect::<Vec<_>>();
+    cove_host::accounts::save(&path, &accounts).unwrap();
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("one".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, idle).await;
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::RateLimited { .. })),
+        "{kinds:?}"
+    );
+    s.prompt("two".into(), vec![]).await.unwrap();
+    until(&mut rx, idle).await;
+    assert_eq!(
+        *f.launcher.tokens.lock().unwrap(),
+        [Some("token-a".to_owned()), Some("token-b".to_owned())]
+    );
 }

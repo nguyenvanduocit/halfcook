@@ -9,7 +9,8 @@ use cove_net::{AuthState, Dialer, Node, Resilient};
 
 use crate::hosts::THIS_MAC;
 use cove_proto::{
-    AttachFrom, ControlPush, ImageId, ImageInput, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
+    AttachFrom, ControlPush, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent,
+    SessionId, SessionInfo,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -24,7 +25,7 @@ pub enum Cmd {
     /// Stop reaching a host the user removed.
     RemoveHost(String),
     CreateProject { host: String, name: String, path: String, create_dir: bool },
-    CreateSession { host: String, project: ProjectId },
+    CreateSession { host: String, project: ProjectId, mode: PermissionMode },
     /// Stream this session's events (the last turns first); the previously open one stops streaming.
     Open { host: String, session: SessionId },
     LoadBefore { host: String, session: SessionId, before_seq: u64 },
@@ -67,6 +68,8 @@ pub enum Note {
     /// The answer to `CreateProject`: the host's error text, or none when it was made.
     ProjectCreated { host: String, error: Option<String> },
     SessionCreated { host: String, session: SessionInfo },
+    /// A session's permission mode changed on its host.
+    Mode { host: String, session: SessionId, mode: PermissionMode },
     Event { host: String, ev: SessionEvent },
     /// The last turns of a session just opened, all at once; live events follow as `Event`s.
     Opened { host: String, session: SessionId, events: Vec<SessionEvent> },
@@ -280,6 +283,7 @@ impl Net {
                 match pushes.recv().await {
                     Ok(ControlPush::SessionsChanged { project }) => list_sessions(&r, &h, project, &notify).await,
                     Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status { host: h.clone(), push }),
+                    Ok(ControlPush::ModeChanged { session, mode, .. }) => notify(Note::Mode { host: h.clone(), session, mode }),
                     Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
@@ -319,9 +323,9 @@ impl Net {
                     }
                 });
             }
-            Cmd::CreateSession { project, .. } => {
+            Cmd::CreateSession { project, mode, .. } => {
                 tokio::spawn(async move {
-                    match r.call(Request::CreateSession { project: project.clone(), title: None }).await {
+                    match r.call(Request::CreateSession { project: project.clone(), title: None, mode }).await {
                         Ok(Response::Session { session }) => {
                             notify(Note::SessionCreated { host: host.clone(), session });
                             list_sessions(&r, &host, project, &notify).await;

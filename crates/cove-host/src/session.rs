@@ -25,10 +25,11 @@ use tokio::time::Instant;
 /// Clock slack when comparing a result's own duration with the turn's.
 const STALE_SLACK: Duration = Duration::from_secs(2);
 
+use crate::accounts::{AccountPool, Checkout, Lease};
 use crate::eventlog::EventLog;
 use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
 use crate::launcher::Launcher;
-use crate::mapping::map_event;
+use crate::mapping::{map_event, map_stopped_turn_end};
 use crate::procscan::ProcScan;
 use crate::store::{SessionRecord, Store, StoreError};
 
@@ -36,6 +37,8 @@ use crate::store::{SessionRecord, Store, StoreError};
 pub struct HostCtx {
     pub store: Arc<Mutex<Store>>,
     pub images: ImageStore,
+    /// Claude accounts `claude` processes are spread over.
+    pub accounts: AccountPool,
     pub launcher: Arc<dyn Launcher>,
     pub procscan: Arc<dyn ProcScan>,
     /// Environment `claude` runs with (the captured login shell's); empty = inherit the daemon's.
@@ -173,15 +176,17 @@ impl SessionHandle {
             live,
             status: record.info.status,
             claude: None,
+            account: None,
             events: None,
             asks_tx,
             queue: VecDeque::new(),
             turn_running: false,
             turn_started: None,
+            interrupted: false,
             pending: BTreeMap::new(),
             tasks_running: false,
             idle_since: None,
-            mode: None,
+            mode: record.info.mode,
             model: None,
             disk_failure: None,
         };
@@ -345,17 +350,21 @@ struct Actor {
     live: broadcast::Sender<SessionEvent>,
     status: SessionStatus,
     claude: Option<Session>,
+    /// The account `claude` runs on; `None` = the host's own login.
+    account: Option<Lease>,
     events: Option<AgentStream>,
     asks_tx: mpsc::UnboundedSender<Ask>,
     queue: VecDeque<Queued>,
     turn_running: bool,
     /// When the running turn's prompt was sent.
     turn_started: Option<Instant>,
+    /// The owner stopped the running turn.
+    interrupted: bool,
     pending: BTreeMap<RequestId, Pending>,
     /// The last `BackgroundTasks` event listed a task.
     tasks_running: bool,
     idle_since: Option<Instant>,
-    mode: Option<PermissionMode>,
+    mode: PermissionMode,
     model: Option<String>,
     /// Set when appending to the log failed; handled after the current step.
     disk_failure: Option<String>,
@@ -443,10 +452,12 @@ impl Actor {
             Cmd::Interrupt(reply) => {
                 self.queue.clear();
                 let r = match (&self.claude, self.turn_running) {
-                    (Some(c), true) => c
-                        .interrupt()
-                        .await
-                        .map_err(|e| SessionError::Claude(e.to_string())),
+                    (Some(c), true) => {
+                        self.interrupted = true;
+                        c.interrupt()
+                            .await
+                            .map_err(|e| SessionError::Claude(e.to_string()))
+                    }
                     _ => Ok(()),
                 };
                 self.withdraw_pending("interrupt");
@@ -462,7 +473,7 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::SetPermissionMode(mode, reply) => {
-                self.mode = Some(mode);
+                self.set_mode(mode);
                 let r = match &self.claude {
                     Some(c) => c
                         .set_permission_mode(to_sdk_mode(mode))
@@ -595,6 +606,7 @@ impl Actor {
         };
         self.turn_running = true;
         self.turn_started = Some(Instant::now());
+        self.interrupted = false;
         self.set_status(SessionStatus::Running, None);
         let sent = match &self.claude {
             Some(c) => c.send_prompt(&message).await.map_err(|e| e.to_string()),
@@ -646,6 +658,32 @@ impl Actor {
                 ),
             );
         }
+        let account = match self.ctx.accounts.checkout() {
+            Ok(Checkout::HostLogin) => None,
+            Ok(Checkout::Account(lease)) => Some(lease),
+            Ok(Checkout::Exhausted { retry_at }) => {
+                let until = retry_at
+                    .map(|t| format!(" until {}", rfc3339(t)))
+                    .unwrap_or_default();
+                return self.fail_start(
+                    ErrorKind::RateLimited,
+                    format!(
+                        "every Claude account on {} is rate limited or rejected{until}",
+                        self.ctx.host_name
+                    ),
+                );
+            }
+            Err(e) => {
+                return self.fail_start(
+                    ErrorKind::Generic,
+                    format!("cannot read the Claude accounts: {e}"),
+                );
+            }
+        };
+        let env = match &account {
+            Some(lease) => lease.env(&self.ctx.env),
+            None => self.ctx.env.clone(),
+        };
         let asks = self.asks_tx.clone();
         let can_use_tool = CanUseTool::new(move |req| {
             let asks = asks.clone();
@@ -672,17 +710,21 @@ impl Actor {
         let opts = SessionOptions {
             cwd: Some(project.path.into()),
             resume,
-            permission_mode: self.mode.map(to_sdk_mode),
+            permission_mode: Some(to_sdk_mode(self.mode)),
             model: self.model.clone(),
             can_use_tool: Some(can_use_tool),
             on_elicitation: Some(on_elicitation),
             setting_sources: Some(vec!["user".into(), "project".into(), "local".into()]),
             clear_env: !self.ctx.env.is_empty(),
-            env: self.ctx.env.clone(),
+            env,
             ..SessionOptions::default()
         };
         match self.ctx.launcher.launch(opts).await {
             Ok(session) => {
+                if let Some(lease) = &account {
+                    tracing::info!(session = %self.id.0, account = %lease.id, "claude started on account");
+                }
+                self.account = account;
                 self.events = Some(Agent::new(session.clone()).watch());
                 self.claude = Some(session);
                 self.tasks_running = false;
@@ -860,7 +902,7 @@ impl Actor {
         self.emit(EventKind::RequestResolved { request_id, by });
         self.refresh_status();
         if let Some(mode) = mode_after {
-            self.mode = Some(mode);
+            self.set_mode(mode);
             if let Some(c) = &self.claude {
                 c.set_permission_mode(to_sdk_mode(mode))
                     .await
@@ -896,7 +938,31 @@ impl Actor {
             }
             _ => {}
         }
-        let mapped = map_event(&ev, &self.ctx.host_name);
+        let mut mapped = match self.interrupted.then(|| map_stopped_turn_end(&ev)).flatten() {
+            Some(done) => Some(done),
+            None => map_event(&ev, &self.ctx.host_name),
+        };
+        if let Some(lease) = &self.account {
+            match (&ev, &mut mapped) {
+                (AgentEvent::Other { data, .. }, Some(EventKind::RateLimited { .. })) => {
+                    lease.rate_limited(crate::accounts::reset_at(&data["rate_limit_info"]));
+                }
+                (
+                    _,
+                    Some(EventKind::Error {
+                        kind: ErrorKind::AuthExpired,
+                        message,
+                    }),
+                ) => {
+                    lease.rejected();
+                    *message = format!(
+                        "the token of Claude account `{}` was rejected: replace it with `cove-host account add {}` on {}",
+                        lease.id, lease.id, self.ctx.host_name
+                    );
+                }
+                _ => {}
+            }
+        }
         let reason = match &mapped {
             Some(EventKind::Error { kind, .. }) => Some(*kind),
             _ => None,
@@ -908,6 +974,10 @@ impl Actor {
             self.turn_running = false;
             self.withdraw_pending("turn ended");
             self.set_status(SessionStatus::Idle, reason);
+            if self.account.as_ref().is_some_and(Lease::unusable) {
+                // The next prompt resumes this conversation on another account.
+                self.stop_claude().await;
+            }
             self.pump().await;
         }
     }
@@ -957,6 +1027,7 @@ impl Actor {
         if let Some(c) = self.claude.take() {
             c.close().await;
         }
+        self.account = None;
         self.tasks_running = false;
         if self.turn_running {
             self.turn_running = false;
@@ -1071,6 +1142,23 @@ impl Actor {
         self.push_status(reason);
     }
 
+    /// Keeps `mode` for the next `claude` start and the host's restart, and tells every client.
+    fn set_mode(&mut self, mode: PermissionMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.mode = mode);
+        self.push(ControlPush::ModeChanged {
+            session: self.id.clone(),
+            project: self.project.clone(),
+            mode,
+        });
+    }
+
     fn push_status(&self, reason: Option<ErrorKind>) {
         let title = self
             .ctx
@@ -1099,4 +1187,10 @@ fn to_sdk_mode(mode: PermissionMode) -> claude_code_agent::PermissionMode {
         PermissionMode::Plan => claude_code_agent::PermissionMode::Plan,
         PermissionMode::BypassPermissions => claude_code_agent::PermissionMode::BypassPermissions,
     }
+}
+
+fn rfc3339(t: std::time::SystemTime) -> String {
+    time::OffsetDateTime::from(t)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }

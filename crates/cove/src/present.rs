@@ -139,6 +139,12 @@ pub const MODES: [(PermissionMode, &str, &str); 4] = [
     (PermissionMode::BypassPermissions, "bypassPermissions", "Bypass permissions"),
 ];
 
+/// The select value naming `mode`.
+#[must_use]
+pub fn mode_value(mode: PermissionMode) -> &'static str {
+    MODES.iter().find(|(m, _, _)| *m == mode).map_or("default", |(_, v, _)| v)
+}
+
 /// The mode a select value names.
 #[must_use]
 pub fn mode_of(value: &str) -> Option<PermissionMode> {

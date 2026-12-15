@@ -51,11 +51,14 @@ pub struct SessionInfo {
     pub created_at: String,
     pub status: SessionStatus,
     pub archived: bool,
+    #[serde(default)]
+    pub mode: PermissionMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
+    #[default]
     Default,
     AcceptEdits,
     Plan,
@@ -127,6 +130,9 @@ pub enum Request {
     CreateSession {
         project: ProjectId,
         title: Option<String>,
+        /// The mode the session starts in.
+        #[serde(default)]
+        mode: PermissionMode,
     },
     RenameSession {
         session: SessionId,
@@ -298,6 +304,11 @@ pub enum ControlPush {
         title: String,
         status: SessionStatus,
         reason: Option<ErrorKind>,
+    },
+    ModeChanged {
+        session: SessionId,
+        project: ProjectId,
+        mode: PermissionMode,
     },
 }
 

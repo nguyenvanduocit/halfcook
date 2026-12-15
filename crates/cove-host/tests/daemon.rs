@@ -18,8 +18,8 @@ use cove_host::launcher::{LaunchError, Launcher};
 use cove_host::procscan::ProcScan;
 use cove_net::{Attachment, Control, Dialer, Resilient};
 use cove_proto::{
-    AttachFrom, Envelope, ErrorCode, EventKind, Request, Response, ServerMsg, SessionEvent,
-    SessionId,
+    AttachFrom, Envelope, ErrorCode, EventKind, PermissionMode, Request, Response, ServerMsg,
+    SessionEvent, SessionId,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc;
@@ -74,6 +74,7 @@ async fn new_session(control: &Control, work: &Path) -> SessionId {
         .call(Request::CreateSession {
             project: project.id,
             title: None,
+            mode: PermissionMode::Default,
         })
         .await
         .unwrap()

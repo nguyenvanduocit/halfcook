@@ -78,6 +78,18 @@ pub fn map_event(e: &AgentEvent, host: &str) -> Option<EventKind> {
     })
 }
 
+/// The wire event for the end of a turn the owner stopped. The CLI ends an interrupted turn with an
+/// `error_during_execution` result, which is the outcome the owner asked for, so it ends as `Done`.
+#[must_use]
+pub fn map_stopped_turn_end(e: &AgentEvent) -> Option<EventKind> {
+    match e {
+        AgentEvent::Error(err) if err.kind == TurnErrorKind::Execution => Some(EventKind::Done {
+            cost_usd: err.result.as_ref().and_then(|r| r.total_cost_usd),
+        }),
+        _ => None,
+    }
+}
+
 /// The CLI reports an expired or missing login as an API error whose text asks for `/login`.
 fn is_auth_failure(message: &str) -> bool {
     let m = message.to_ascii_lowercase();

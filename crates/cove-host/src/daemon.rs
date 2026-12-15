@@ -96,6 +96,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     let ctx = Arc::new(HostCtx {
         store: Arc::new(Mutex::new(store)),
         images: ImageStore::new(&cfg.state_dir),
+        accounts: crate::accounts::AccountPool::new(&cfg.state_dir),
         launcher: cfg.launcher,
         procscan: cfg.procscan,
         env: cfg.env,
@@ -379,11 +380,15 @@ impl Daemon {
                         .collect(),
                 }
             }
-            Request::CreateSession { project, title } => {
+            Request::CreateSession {
+                project,
+                title,
+                mode,
+            } => {
                 let record = self
                     .ctx
                     .store()
-                    .create_session(&project, title)
+                    .create_session(&project, title, mode)
                     .map_err(|e| store_error(&e))?;
                 let log = EventLog::open(&self.state_dir, &record.info.id)
                     .map_err(|e| store_error(&e))?;

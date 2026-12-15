@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use cove_proto::{
-    ControlPush, EventKind, ImageInput, Project, ProjectId, Request, SessionEvent, SessionId, SessionInfo, SessionStatus,
+    ControlPush, EventKind, ImageInput, PermissionMode, Project, ProjectId, Request, SessionEvent, SessionId, SessionInfo,
+    SessionStatus,
 };
 use gui::component::dynamic_view;
 use gui::mailbox::Sender;
@@ -72,7 +73,6 @@ pub(crate) struct State {
     pub(crate) expanded: Signal<std::collections::BTreeSet<String>>,
     pub(crate) loading_older: Signal<bool>,
     pub(crate) composer: Signal<String>,
-    pub(crate) mode: Signal<String>,
     /// Folded sidebar sections: `h:<host>` and `p:<host>/<project id>`.
     pub(crate) folded: Signal<BTreeSet<String>>,
     /// Settings shows in the main area while this holds.
@@ -168,7 +168,6 @@ fn start(local: Option<PathBuf>) -> App {
         expanded: Signal::new(std::collections::BTreeSet::new()),
         loading_older: Signal::new(false),
         composer: Signal::new(String::new()),
-        mode: Signal::new("default".to_owned()),
         folded: Signal::new(BTreeSet::new()),
         settings_open: Signal::labeled("settings_open", false),
         new_host: Signal::new(String::new()),
@@ -310,6 +309,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             });
             open_session(app, host, id);
         }
+        Note::Mode { host, session, mode } => store_mode(s, &host, &session, mode),
         Note::Event { host, ev } => {
             if is_open(s, &host, &ev.session) {
                 fetch_images(app, &host, std::slice::from_ref(&ev));
@@ -470,6 +470,19 @@ fn save_remembered(app: &App) {
     }
 }
 
+/// Archives a session: the host stops it and leaves it out of the list; a prompt to it later brings it back.
+pub(crate) fn archive_session(app: &App, host: String, session: SessionId) {
+    let s = app.s;
+    let key = (host.clone(), session.clone());
+    if s.open.with_untracked(|o| o.as_ref() == Some(&key)) {
+        s.open.set(None);
+    }
+    if s.remembered.with_untracked(|r| r.last_session.as_ref() == Some(&key)) {
+        forget_last(app);
+    }
+    send(app, Cmd::Send { host, req: Request::ArchiveSession { session, archived: true } });
+}
+
 pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     let s = app.s;
     s.settings_open.set(false);
@@ -490,7 +503,6 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
         s.transcript.update(|t| *t = cached.unwrap_or_default());
         s.older_done.set(false);
         s.loading_older.set(false);
-        s.mode.set("default".to_owned());
         s.attached.set(Vec::new());
         s.open.set(Some((host.clone(), session.clone())));
     });
@@ -500,9 +512,34 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     send(app, Cmd::Open { host, session });
 }
 
-/// Starts a session in `project` of `host`; it opens once the host made it.
+/// Starts a session in `project` of `host`, in the mode last picked; it opens once the host made it.
 pub(crate) fn new_session(app: &App, host: String, project: ProjectId) {
-    send(app, Cmd::CreateSession { host, project });
+    let mode = app.s.remembered.with_untracked(|r| r.last_mode);
+    send(app, Cmd::CreateSession { host, project, mode });
+}
+
+/// The open session's permission mode, as its host last told. Tracks `open` and `hosts`.
+pub(crate) fn open_mode(s: State) -> PermissionMode {
+    let Some((host, id)) = s.open.get() else { return PermissionMode::default() };
+    s.hosts.with(|hs| find_session(hs, &host, &id)).map(|(x, _)| x.mode).unwrap_or_default()
+}
+
+/// Switches the open session to `mode`, and remembers it for new sessions.
+pub(crate) fn set_open_mode(app: &App, mode: PermissionMode) {
+    let s = app.s;
+    let Some((host, session)) = s.open.get_untracked() else { return };
+    store_mode(s, &host, &session, mode);
+    s.remembered.update(|r| r.last_mode = mode);
+    save_remembered(app);
+    send(app, Cmd::Send { host, req: Request::SetPermissionMode { session, mode } });
+}
+
+fn store_mode(s: State, host: &str, session: &SessionId, mode: PermissionMode) {
+    with_host(s, host, |h| {
+        if let Some(x) = h.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|x| x.id == *session) {
+            x.mode = mode;
+        }
+    });
 }
 
 /// Adds the host Settings' "Add host by name" names; `false` when the name cannot be added.

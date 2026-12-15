@@ -5,13 +5,13 @@ use gui::component::{dynamic_view, show};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, Signal, div, icon, text, text_bound};
 use shadcn::{
-    ButtonSize, ButtonVariant, MenuItem, MenuItemVariant, button, dropdown_menu, dropdown_menu_content, dropdown_menu_item,
-    dropdown_menu_trigger, theme, tooltip,
+    ButtonSize, ButtonVariant, MenuItem, MenuItemVariant, button, context_menu, context_menu_content, context_menu_item,
+    context_menu_trigger, dropdown_menu, dropdown_menu_content, dropdown_menu_item, dropdown_menu_trigger, theme, tooltip,
 };
 
 use crate::app::{
-    App, GREEN, HostView, ProjectView, column, current_project, dot, new_project, new_session, open_session,
-    row, status_color,
+    App, GREEN, HostView, ProjectView, archive_session, column, current_project, dot, new_project, new_session,
+    open_session, row, status_color,
 };
 use crate::net::SignIn;
 use crate::{present, settings};
@@ -223,7 +223,8 @@ fn project_section(app: &App, host: &str, p: &ProjectView) -> Div {
     c
 }
 
-fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
+/// A session's row; a right click on it offers "Archive".
+fn session_row(app: &App, host: &str, x: &SessionInfo) -> Element {
     let t = theme();
     let open = app.s.open;
     let key = (host.to_owned(), x.id.clone());
@@ -232,7 +233,11 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
     let busy = matches!(x.status, SessionStatus::Running | SessionStatus::WaitingForUser);
     let selected2 = selected.clone();
     let hovered = Signal::new(false);
-    row(8.0)
+    let (archiver, archived) = (app.clone(), key.clone());
+    let area = row(8.0)
+        .named("session-row")
+        .flex_grow(1.0)
+        .min_width(0.0)
         .padding_left(6.0)
         .padding_right(8.0)
         .height(34.0)
@@ -273,7 +278,18 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
             row(0.0)
                 .flex_shrink(0.0)
                 .child(text_bound(move || present::ago(&at, now.get())).text_size(11.0).text_color(t.muted_foreground))
-        })
+        });
+    context_menu()
+        .child(context_menu_trigger(area))
+        .child(
+            context_menu_content().child(
+                context_menu_item("Archive", MenuItem::default())
+                    .on_select(move |_| archive_session(&archiver, archived.0.clone(), archived.1.clone()))
+                    .child(icon(Icon::Archive).size(14.0))
+                    .child("Archive"),
+            ),
+        )
+        .into_element()
 }
 
 /// The tile in front of a Claude Code session.

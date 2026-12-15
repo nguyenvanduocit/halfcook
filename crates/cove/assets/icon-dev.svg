@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The development app's icon: the release icon (icon.svg) with a DEV band across the bottom. -->
+  <defs>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <image href="icon.svg" xlink:href="icon.svg" x="0" y="0" width="1024" height="1024"/>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="760" width="824" height="164" fill="#E8553D"/>
+    <text x="512" y="878" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="112" font-weight="800" letter-spacing="18" fill="#FFFFFF">DEV</text>
+  </g>
+</svg>

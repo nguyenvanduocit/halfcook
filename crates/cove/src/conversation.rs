@@ -13,7 +13,7 @@ use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, button, se
 
 use crate::app::{
     AMBER, App, BLUE, HostView, State, Undelivered, column, default_host, dot, fail, find_session, load_older, new_project,
-    new_session, now_unix, row, send, send_open, status_color,
+    new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
 };
 use crate::attach_images::{self, Attached};
 use crate::items::{Cx, Shown, item_view, picture};
@@ -463,13 +463,13 @@ fn composer(app: App) -> Element {
                     ))
                     .child(
                         select(
-                            gui::Bind::value(move || Some(s.mode.get())).on_change(move |v: Option<String>| {
-                                let Some(v) = v else { return };
-                                if let Some(mode) = present::mode_of(&v) {
-                                    s.mode.set(v);
-                                    send_open(&mode_app, |session| Request::SetPermissionMode { session, mode });
-                                }
-                            }),
+                            gui::Bind::value(move || Some(present::mode_value(open_mode(s)).to_owned())).on_change(
+                                move |v: Option<String>| {
+                                    if let Some(mode) = v.as_deref().and_then(present::mode_of) {
+                                        set_open_mode(&mode_app, mode);
+                                    }
+                                },
+                            ),
                             |cx| {
                                 vec![
                                     cx.value("Permission mode"),
@@ -486,12 +486,6 @@ fn composer(app: App) -> Element {
                     )
             })
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
-        )
-        .child(
-            text("Enter sends · Shift+Enter adds a line")
-                .text_size(11.0)
-                .text_color(theme().muted_foreground)
-                .text_align(TextAlign::Center),
         )
         .into_element()
 }

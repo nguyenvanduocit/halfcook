@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use cove_proto::{Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource};
+use cove_proto::{
+    PermissionMode, Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -155,6 +157,7 @@ impl Store {
         &mut self,
         project: &ProjectId,
         title: Option<String>,
+        mode: PermissionMode,
     ) -> Result<SessionRecord, StoreError> {
         if !self.state.projects.contains_key(project) {
             return Err(StoreError::NotFound(format!("project {project}")));
@@ -173,6 +176,7 @@ impl Store {
                 created_at: now_rfc3339(),
                 status: SessionStatus::Idle,
                 archived: false,
+                mode,
             },
             claude_session_id: None,
         };
@@ -346,18 +350,19 @@ mod tests {
             let p = s
                 .create_project("w", work.path().to_str().unwrap(), false)
                 .unwrap();
-            let auto = s.create_session(&p.id, None).unwrap();
+            let auto = s.create_session(&p.id, None, PermissionMode::Default).unwrap();
             assert_eq!(
                 (auto.info.title.as_str(), auto.info.title_source),
                 ("New session", TitleSource::Auto)
             );
-            let named = s.create_session(&p.id, Some("mine".into())).unwrap();
+            let named = s.create_session(&p.id, Some("mine".into()), PermissionMode::Default).unwrap();
             assert_eq!(named.info.title_source, TitleSource::User);
             assert!(!s.set_auto_title(&named.info.id, "other").unwrap());
             assert!(s.set_auto_title(&auto.info.id, "fix login").unwrap());
             s.update_session(&auto.info.id, |r| {
                 r.claude_session_id = Some("c-1".into());
                 r.info.archived = true;
+                r.info.mode = PermissionMode::BypassPermissions;
             })
             .unwrap();
             (p.id, auto.info.id)
@@ -366,6 +371,7 @@ mod tests {
         let r = s.session(&sid).unwrap();
         assert_eq!(r.info.title, "fix login");
         assert_eq!(r.claude_session_id.as_deref(), Some("c-1"));
+        assert_eq!(r.info.mode, PermissionMode::BypassPermissions);
         assert_eq!(s.sessions(&pid, false).len(), 1);
         assert_eq!(s.sessions(&pid, true).len(), 2);
         assert_eq!(s.projects().len(), 1);

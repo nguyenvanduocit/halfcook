@@ -1,0 +1,388 @@
+//! Claude accounts that sessions are spread over.
+//!
+//! `accounts.json` in the state directory (mode 0600) lists each account's id, name and OAuth token
+//! (from `claude setup-token`). It is the source of truth and is read again on every `claude`
+//! start, so `cove-host account add|remove` takes effect without a restart. Load and cooldowns live
+//! only in the daemon's memory. With no accounts, `claude` uses the host's own login.
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+/// How long an account rests after a rate limit that names no reset time.
+pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// The env variable the CLI reads its OAuth token from.
+const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// Login variables that would compete with the chosen account's token.
+const AUTH_ENV: [&str; 4] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    TOKEN_ENV,
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum AccountError {
+    #[error("account id must be 1-64 characters of a-z, 0-9, '-' or '_'")]
+    InvalidId,
+    #[error("the token is empty or contains whitespace")]
+    InvalidToken,
+    #[error("no account `{0}`")]
+    NoSuchAccount(String),
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    Json {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+}
+
+/// One configured account. Has no `Debug`, so the token cannot end up in a log line.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    token: String,
+}
+
+impl Account {
+    pub fn new(id: &str, name: &str, token: &str) -> Result<Account, AccountError> {
+        let valid_id = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+        if !valid_id {
+            return Err(AccountError::InvalidId);
+        }
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            return Err(AccountError::InvalidToken);
+        }
+        Ok(Account {
+            id: id.to_owned(),
+            name: if name.is_empty() { id } else { name }.to_owned(),
+            token: token.to_owned(),
+        })
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.token.as_bytes()).into()
+    }
+}
+
+/// Inserts `account`, replacing the one with the same id (how a token is rotated).
+#[must_use]
+pub fn upsert(mut accounts: Vec<Account>, account: Account) -> Vec<Account> {
+    match accounts.iter_mut().find(|a| a.id == account.id) {
+        Some(slot) => *slot = account,
+        None => accounts.push(account),
+    }
+    accounts
+}
+
+/// What the daemon knows about an account beyond the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// `claude` processes running on it now.
+    pub in_use: usize,
+    /// Rate limited until then.
+    pub cooldown_until: Option<SystemTime>,
+    /// The token the CLI rejected; a different token for the same id is usable again.
+    pub rejected: Option<[u8; 32]>,
+}
+
+/// The outcome of choosing an account for a new `claude` process.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Choice<'a> {
+    /// No accounts configured: use the host's own login.
+    HostLogin,
+    /// The least loaded usable account (file order breaks ties).
+    Use(&'a str),
+    /// Every account is rate limited or rejected. `retry_at` is the earliest cooldown end, if any.
+    Exhausted { retry_at: Option<SystemTime> },
+}
+
+/// Picks the usable account with the fewest running processes.
+#[must_use]
+pub fn choose<'a>(
+    accounts: &'a [Account],
+    usage: &BTreeMap<String, Usage>,
+    now: SystemTime,
+) -> Choice<'a> {
+    if accounts.is_empty() {
+        return Choice::HostLogin;
+    }
+    let unused = Usage::default();
+    let of = |a: &Account| usage.get(&a.id).unwrap_or(&unused);
+    let rejected = |a: &Account| of(a).rejected == Some(a.fingerprint());
+    let cooling = |a: &Account| of(a).cooldown_until.is_some_and(|t| t > now);
+    accounts
+        .iter()
+        .filter(|a| !rejected(a) && !cooling(a))
+        .min_by_key(|a| of(a).in_use)
+        .map_or_else(
+            || Choice::Exhausted {
+                retry_at: accounts
+                    .iter()
+                    .filter(|a| !rejected(a))
+                    .filter_map(|a| of(a).cooldown_until)
+                    .min(),
+            },
+            |a| Choice::Use(&a.id),
+        )
+}
+
+/// The environment `claude` runs with on `token`: `base` without competing login variables.
+#[must_use]
+pub fn env_with_token(base: &[(String, String)], token: &str) -> Vec<(String, String)> {
+    let mut env: Vec<_> = base
+        .iter()
+        .filter(|(k, _)| !AUTH_ENV.contains(&k.to_ascii_uppercase().as_str()))
+        .cloned()
+        .collect();
+    env.push((TOKEN_ENV.to_owned(), token.to_owned()));
+    env
+}
+
+/// The accounts file of a state directory.
+#[must_use]
+pub fn file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("accounts.json")
+}
+
+/// Reads the accounts file; a missing file is no accounts.
+pub fn load(path: &Path) -> Result<Vec<Account>, AccountError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| AccountError::Json {
+            path: path.to_owned(),
+            source,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(source) => Err(AccountError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// Writes the accounts file whole, readable only by its owner (temp file, then rename).
+pub fn save(path: &Path, accounts: &[Account]) -> Result<(), AccountError> {
+    let io = |source| AccountError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let bytes = serde_json::to_vec_pretty(accounts).map_err(|source| AccountError::Json {
+        path: path.to_owned(),
+        source,
+    })?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(io)?;
+    file.write_all(&bytes).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)
+}
+
+/// The daemon's view of the accounts: the file plus load and cooldowns.
+#[derive(Clone)]
+pub struct AccountPool {
+    path: PathBuf,
+    usage: Arc<Mutex<BTreeMap<String, Usage>>>,
+}
+
+/// An account a `claude` process runs on. Dropping it frees the account's slot.
+pub struct Lease {
+    pub id: String,
+    pub name: String,
+    token: String,
+    fingerprint: [u8; 32],
+    usage: Arc<Mutex<BTreeMap<String, Usage>>>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(u) = lock(&self.usage).get_mut(&self.id) {
+            u.in_use = u.in_use.saturating_sub(1);
+        }
+    }
+}
+
+impl Lease {
+    #[must_use]
+    pub fn env(&self, base: &[(String, String)]) -> Vec<(String, String)> {
+        env_with_token(base, &self.token)
+    }
+
+    /// Rests the account until `until` (or [`DEFAULT_COOLDOWN`] from now).
+    pub fn rate_limited(&self, until: Option<SystemTime>) {
+        let until = until.unwrap_or_else(|| SystemTime::now() + DEFAULT_COOLDOWN);
+        tracing::info!(account = %self.id, "account rate limited");
+        lock(&self.usage)
+            .entry(self.id.clone())
+            .or_default()
+            .cooldown_until = Some(until);
+    }
+
+    /// Stops using this token until the account is added again with another one.
+    pub fn rejected(&self) {
+        tracing::warn!(account = %self.id, "account token rejected");
+        lock(&self.usage)
+            .entry(self.id.clone())
+            .or_default()
+            .rejected = Some(self.fingerprint);
+    }
+
+    /// Whether new work should go elsewhere: the account is cooling down or its token was rejected.
+    #[must_use]
+    pub fn unusable(&self) -> bool {
+        lock(&self.usage).get(&self.id).is_some_and(|u| {
+            u.rejected == Some(self.fingerprint)
+                || u.cooldown_until.is_some_and(|t| t > SystemTime::now())
+        })
+    }
+}
+
+/// The result of [`AccountPool::checkout`].
+pub enum Checkout {
+    HostLogin,
+    Account(Lease),
+    Exhausted { retry_at: Option<SystemTime> },
+}
+
+impl AccountPool {
+    #[must_use]
+    pub fn new(state_dir: &Path) -> AccountPool {
+        AccountPool {
+            path: file_path(state_dir),
+            usage: Arc::default(),
+        }
+    }
+
+    /// Reads the file and takes a slot on the least loaded usable account.
+    pub fn checkout(&self) -> Result<Checkout, AccountError> {
+        let accounts = load(&self.path)?;
+        let mut usage = lock(&self.usage);
+        let checkout = match choose(&accounts, &usage, SystemTime::now()) {
+            Choice::HostLogin => Checkout::HostLogin,
+            Choice::Exhausted { retry_at } => Checkout::Exhausted { retry_at },
+            Choice::Use(id) => {
+                let Some(a) = accounts.iter().find(|a| a.id == id) else {
+                    return Ok(Checkout::Exhausted { retry_at: None });
+                };
+                usage.entry(a.id.clone()).or_default().in_use += 1;
+                Checkout::Account(Lease {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    token: a.token.clone(),
+                    fingerprint: a.fingerprint(),
+                    usage: Arc::clone(&self.usage),
+                })
+            }
+        };
+        Ok(checkout)
+    }
+}
+
+fn lock(m: &Mutex<BTreeMap<String, Usage>>) -> MutexGuard<'_, BTreeMap<String, Usage>> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The reset time of a `rate_limit_event`'s `rate_limit_info`: unix seconds or RFC 3339.
+#[must_use]
+pub fn reset_at(info: &serde_json::Value) -> Option<SystemTime> {
+    let v = ["resetsAt", "resets_at"]
+        .iter()
+        .map(|k| &info[*k])
+        .find(|v| !v.is_null())?;
+    let t = match v.as_str() {
+        Some(s) => {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?
+        }
+        None => time::OffsetDateTime::from_unix_timestamp(v.as_i64()?).ok()?,
+    };
+    Some(t.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acct(id: &str, token: &str) -> Result<Account, AccountError> {
+        Account::new(id, "", token)
+    }
+
+    #[test]
+    fn choose_spreads_load_and_skips_resting_accounts() -> Result<(), AccountError> {
+        let now = SystemTime::now();
+        let accounts = vec![acct("a", "ta")?, acct("b", "tb")?, acct("c", "tc")?];
+        let mut usage = BTreeMap::new();
+        assert_eq!(choose(&[], &usage, now), Choice::HostLogin);
+        assert_eq!(choose(&accounts, &usage, now), Choice::Use("a"));
+        usage.insert(
+            "a".into(),
+            Usage {
+                in_use: 1,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(choose(&accounts, &usage, now), Choice::Use("b"));
+        let later = now + Duration::from_secs(30);
+        usage.insert(
+            "b".into(),
+            Usage {
+                cooldown_until: Some(later),
+                ..Usage::default()
+            },
+        );
+        let rejected = Some(
+            accounts
+                .get(2)
+                .map(Account::fingerprint)
+                .unwrap_or_default(),
+        );
+        usage.insert(
+            "c".into(),
+            Usage {
+                rejected,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(choose(&accounts, &usage, now), Choice::Use("a"));
+        usage.insert(
+            "a".into(),
+            Usage {
+                cooldown_until: Some(later + Duration::from_secs(5)),
+                ..Usage::default()
+            },
+        );
+        assert_eq!(
+            choose(&accounts, &usage, now),
+            Choice::Exhausted {
+                retry_at: Some(later)
+            }
+        );
+        // A new token for a rejected id is usable again.
+        let rotated = upsert(accounts, acct("c", "tc2")?);
+        assert_eq!(choose(&rotated, &usage, now), Choice::Use("c"));
+        Ok(())
+    }
+}

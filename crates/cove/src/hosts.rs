@@ -1,7 +1,7 @@
 //! Hosts the client knows and the session it had open, remembered across launches.
 use std::path::{Path, PathBuf};
 
-use cove_proto::SessionId;
+use cove_proto::{PermissionMode, SessionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -10,6 +10,9 @@ pub struct Remembered {
     pub hosts: Vec<String>,
     /// Host and session open when the app last quit.
     pub last_session: Option<(String, SessionId)>,
+    /// The permission mode last picked; new sessions start in it.
+    #[serde(default)]
+    pub last_mode: PermissionMode,
 }
 
 impl Remembered {
