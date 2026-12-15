@@ -17,7 +17,7 @@ use shadcn::{Toast, ToastKind, theme, toast, toaster_at};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::attach_images::Attached;
-use crate::hosts::{Remembered, THIS_MAC, state_dir};
+use crate::hosts::{Channel, Remembered, THIS_MAC, state_dir};
 use crate::net::{Cmd, Folders, Note, SignIn};
 use crate::view::Transcript;
 use crate::{conversation, dialogs, notify_rules, settings, sidebar};
@@ -133,22 +133,22 @@ pub(crate) struct App {
 }
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
-/// `local`: a host's unix socket to use instead of Tailscale.
-pub fn setup(local: Option<PathBuf>) -> impl FnOnce() -> Element + Clone + 'static {
+/// `local`: a host's unix socket to use instead of Tailscale; `channel`: which installed app this is.
+pub fn setup(local: Option<PathBuf>, channel: Channel) -> impl FnOnce() -> Element + Clone + 'static {
     move || {
         gui::component::once::component(move || {
             let mut theme = shadcn::Theme::default();
             theme.scheme = shadcn::Scheme::Dark;
             shadcn::install(theme, shadcn::VEGA);
             chatcn::theme::install(chatcn::Preset::Ink.into());
-            root(start(local))
+            root(start(local, channel))
         })
         .into_element()
     }
 }
 
 /// The state, the mailbox the network thread reports to, and the network thread; reopens the last session.
-fn start(local: Option<PathBuf>) -> App {
+fn start(local: Option<PathBuf>, channel: Channel) -> App {
     let path = state_dir().join(if local.is_some() { "dev-hosts.json" } else { "hosts.json" });
     let remembered = Remembered::load(&path);
     let tailnet = if local.is_some() { &[][..] } else { &remembered.hosts[..] };
@@ -207,7 +207,7 @@ fn start(local: Option<PathBuf>) -> App {
     let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| open_session(&opener, host, session));
     let handler = app.clone();
     let mail = gui::mailbox(move |n: Note| on_note(&handler, &clicks, n));
-    crate::net::start(local, names, rx, move |n| {
+    crate::net::start(local, channel, names, rx, move |n| {
         // The window closed: nothing is listening any more.
         let _ = mail.send(n);
     });
@@ -669,6 +669,21 @@ pub(crate) fn dot(color: Color, size: f32) -> Div {
     div().width(size).height(size).radius(size / 2.0).background(color).flex_shrink(0.0)
 }
 
+/// The window's title bar is transparent and toolbar-tall (`main.rs`): the app runs up to the top edge and macOS
+/// draws its close, minimize and zoom buttons over the top-left corner, where `gui::environment::window_buttons`
+/// says. The top row of the sidebar and of the page is this tall from the top edge, so it centres on the buttons'
+/// line (tracked); the bar still moves the window, and clicks on it still reach the app. In full screen there are
+/// no buttons over the app and the row is a plain header's height.
+pub(crate) fn title_row_height() -> f32 {
+    gui::environment::window_buttons().map_or(44.0, |b| b.y * 2.0 + b.height)
+}
+
+/// Where the sidebar's top row starts: after the window's buttons and a gap, or at the sidebar's own inset when
+/// there are none (tracked).
+pub(crate) fn title_row_start() -> f32 {
+    gui::environment::window_buttons().map_or(16.0, |b| b.right() + 12.0)
+}
+
 fn root(app: App) -> Element {
     let t = theme();
     let (open, settings_open) = (app.s.open, app.s.settings_open);
@@ -716,7 +731,7 @@ mod tests {
             .try_init();
         let socket = std::env::var_os("COVE_HOST_SOCKET").map(PathBuf::from);
         let path = std::env::var("COVE_SCRIPT").unwrap();
-        let mut scenario = gui::app::Scenario::measuring(setup(socket), 1280, 852, 1.0).unwrap();
+        let mut scenario = gui::app::Scenario::measuring(setup(socket, Channel::Release), 1280, 852, 1.0).unwrap();
         // COVE_WINDOW_INACTIVE: the window starts without the keyboard focus, as cove.app opened in the background.
         if std::env::var_os("COVE_WINDOW_INACTIVE").is_some() {
             scenario.set_window_active(false);

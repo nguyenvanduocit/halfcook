@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cove_net::{AuthState, Dialer, Node, Resilient};
 
-use crate::hosts::THIS_MAC;
+use crate::hosts::{Channel, THIS_MAC};
 use cove_proto::{
     AttachFrom, ControlPush, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent,
     SessionId, SessionInfo,
@@ -101,9 +101,10 @@ type Notify = Arc<dyn Fn(Note) + Send + Sync>;
 
 /// Starts the network thread. The host on this Mac is always reached through its unix socket, as
 /// `THIS_MAC`; `hosts` are reached over Tailscale. `local` replaces the socket path and turns Tailscale off
-/// (development and tests).
+/// (development and tests). `channel` picks this app's own Tailscale node.
 pub fn start(
     local: Option<PathBuf>,
+    channel: Channel,
     hosts: Vec<String>,
     rx: mpsc::UnboundedReceiver<Cmd>,
     notify: impl Fn(Note) + Send + Sync + 'static,
@@ -112,7 +113,7 @@ pub fn start(
     let n = notify.clone();
     let spawned = std::thread::Builder::new().name("cove-net".into()).spawn(move || {
         match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-            Ok(rt) => rt.block_on(run(local, hosts, rx, n)),
+            Ok(rt) => rt.block_on(run(local, channel, hosts, rx, n)),
             Err(e) => n(Note::SignIn(SignIn::Failed(format!("network runtime: {e}")))),
         }
     });
@@ -128,7 +129,7 @@ struct Net {
     attached: Option<JoinHandle<()>>,
 }
 
-async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
+async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
     let mut net = Net { notify: notify.clone(), hosts: HashMap::new(), attached: None };
     // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
     let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
@@ -144,7 +145,7 @@ async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::Unbounded
             net.connect(THIS_MAC, Dialer::Unix(cove_net::host_socket(&cove_net::default_host_dir())));
             let n = notify.clone();
             tokio::spawn(async move {
-                if let Some(node) = sign_in(&n).await {
+                if let Some(node) = sign_in(&n, channel).await {
                     let _ = node_tx.send(node);
                 }
             });
@@ -213,10 +214,10 @@ async fn discover(found: mpsc::UnboundedSender<Vec<String>>) {
 }
 
 /// Starts the node and waits until it is signed in, telling the UI the sign-in URL meanwhile.
-async fn sign_in(notify: &Notify) -> Option<Arc<Node>> {
-    let name = crate::present::client_node_name(&machine_name());
+async fn sign_in(notify: &Notify, channel: Channel) -> Option<Arc<Node>> {
+    let name = channel.node_name(crate::present::client_node_name(&machine_name()));
     notify(Note::SignIn(SignIn::Starting(name.clone())));
-    let node = match Node::start(&crate::hosts::state_dir(), &name, None).await {
+    let node = match Node::start(&channel.node_dir(), &name, None).await {
         Ok(n) => Arc::new(n),
         Err(e) => {
             notify(Note::SignIn(SignIn::Failed(format!("starting {name}: {e}"))));

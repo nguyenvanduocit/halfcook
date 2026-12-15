@@ -55,11 +55,12 @@ fn top(app: &App) -> Div {
                 new_session(&a, host, project);
             }
         });
+    // Beside the window's buttons, on their line.
     row(8.0)
-        .padding_left(16.0)
+        .height(crate::app::title_row_height)
+        .padding_left(crate::app::title_row_start)
         .padding_right(10.0)
-        .padding_top(14.0)
-        .padding_bottom(6.0)
+        .margin_bottom(6.0)
         .child(text("cove").font_weight(600).text_size(15.0).flex_grow(1.0))
         .child(tooltip(
             div().child(start),

@@ -29,3 +29,11 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
+
+# `scripts/install-app.sh dev`: the build you are working on, rebuilt often. Light optimization in many units with
+# incremental builds, so a rebuild after a shadcn-rs bump takes minutes; the release app keeps full optimization.
+[profile.dev-app]
+inherits = "release"
+opt-level = 1
+codegen-units = 256
+incremental = true

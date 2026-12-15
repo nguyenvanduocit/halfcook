@@ -240,13 +240,14 @@ fn header(app: &App) -> Div {
     let stop_app = app.clone();
     column(4.0)
         .padding_x(20.0)
-        .padding_y(8.0)
+        .padding_bottom(8.0)
         .border_bottom(1.0)
         .border_color(t.border)
         .child(
-            // One line: the title, then where it runs, muted; the path gives way first.
+            // One line: the title, then where it runs, muted; the path gives way first. It shares the window's
+            // top strip, on the line of its buttons.
             row(10.0)
-                .min_height(28.0)
+                .min_height(crate::app::title_row_height)
                 .child(
                     row(10.0)
                         .flex_grow(1.0)

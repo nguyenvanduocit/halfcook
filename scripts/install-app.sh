@@ -2,12 +2,13 @@
 # Build cove, bundle it as a macOS app and sign it. Two apps install side by side:
 #
 #   scripts/install-app.sh release   # /Applications/cove.app      the app you use every day
-#   scripts/install-app.sh dev       # /Applications/cove Dev.app  the build you are working on
+#   scripts/install-app.sh dev       # /Applications/cove Dev.app  the build you are working on (profile dev-app:
+#                                    # lightly optimized, quick to rebuild)
 #
 #   SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" scripts/install-app.sh release
 #
-# Each app has its own name, bundle identifier and icon; both share the client's state directory,
-# so they see the same hosts and use the same Tailscale node.
+# Each app has its own name, bundle identifier, icon and Tailscale node (COVE_CHANNEL in its Info.plist), so
+# both run side by side; they share the client's state directory, so they see the same hosts.
 #
 # macOS notifications (UNUserNotificationCenter) serve only a bundled, signed app, and tie the
 # person's permission to the bundle identifier and signature: sign with a stable identity so the
@@ -16,8 +17,8 @@ set -euo pipefail
 
 CHANNEL="${1:-}"
 case "$CHANNEL" in
-  release) NAME="cove";     BUNDLE_ID="dev.cove.app";     ICON_SVG="crates/cove/assets/icon.svg" ;;
-  dev)     NAME="cove Dev"; BUNDLE_ID="dev.cove.app.dev"; ICON_SVG="crates/cove/assets/icon-dev.svg" ;;
+  release) NAME="cove";     BUNDLE_ID="dev.cove.app";     ICON_SVG="crates/cove/assets/icon.svg";     PROFILE="release" ;;
+  dev)     NAME="cove Dev"; BUNDLE_ID="dev.cove.app.dev"; ICON_SVG="crates/cove/assets/icon-dev.svg"; PROFILE="dev-app" ;;
   *) echo "usage: $0 release|dev" >&2; exit 2 ;;
 esac
 
@@ -28,13 +29,13 @@ IDENTITY="${SIGN_IDENTITY:--}"
 
 command -v rsvg-convert >/dev/null || { echo "rsvg-convert is missing: brew install librsvg" >&2; exit 1; }
 
-cargo build --release -p cove
+cargo build --profile "$PROFILE" -p cove
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 BUNDLE="$STAGE/$NAME.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
-cp target/release/cove "$BUNDLE/Contents/MacOS/cove"
+cp "target/$PROFILE/cove" "$BUNDLE/Contents/MacOS/cove"
 
 # The app icon: render the channel's SVG at every size macOS asks for.
 ICONSET="$STAGE/cove.iconset"
@@ -61,6 +62,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSEnvironment</key><dict><key>COVE_CHANNEL</key><string>$CHANNEL</string></dict>
 </dict>
 </plist>
 PLIST

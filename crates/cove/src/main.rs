@@ -26,14 +26,22 @@ fn main() -> std::process::ExitCode {
         .init();
     // A host on this machine through its unix socket, instead of Tailscale (development and tests).
     let local = std::env::var_os("COVE_HOST_SOCKET").map(std::path::PathBuf::from);
+    // cove.app or cove Dev.app: each signs in its own Tailscale node.
+    let channel = hosts::Channel::parse(std::env::var_os("COVE_CHANNEL").as_deref());
     // Closing the window hides it and cove runs on, so notifications keep coming; a click on the Dock icon
     // shows it again, ⌘Q quits.
-    let hooks = gui::window::WindowHooks { close: gui::window::CloseAction::Hide, ..Default::default() };
+    // The sidebar and the page run up under a transparent, toolbar-tall title bar; their top rows sit beside its
+    // buttons (`app::title_row_height`).
+    let hooks = gui::window::WindowHooks {
+        close: gui::window::CloseAction::Hide,
+        title_bar: gui::window::TitleBar::Unified,
+        ..Default::default()
+    };
     // shadcn-rs telemetry to Datadog; `GUI_TELEMETRY=off` switches it off. Dropped after the window closes so the
     // last logs are sent.
     let telemetry = shadcn::telemetry::Telemetry::start(shadcn::telemetry::Config::for_app(gui::field::app!()));
     let options = telemetry.attach(gui::RunOptions::default());
-    let result = gui::run_until_closed_with("cove", move || app::setup(local), options, hooks);
+    let result = gui::run_until_closed_with("cove", move || app::setup(local, channel), options, hooks);
     drop(telemetry);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

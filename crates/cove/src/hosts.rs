@@ -63,9 +63,53 @@ pub fn state_dir() -> PathBuf {
     home.join("Library/Application Support/cove/client")
 }
 
+/// Which installed app this is (`COVE_CHANNEL`, set by `scripts/install-app.sh`). Both apps share the hosts they
+/// know, and each runs its own Tailscale node: two processes signed in with one node key push each other off the
+/// tailnet, so cove.app and cove Dev.app could not run side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Release,
+    Dev,
+}
+
+impl Channel {
+    /// `dev` is the Dev app; anything else, or nothing, is the release app.
+    #[must_use]
+    pub fn parse(value: Option<&std::ffi::OsStr>) -> Self {
+        if value == Some(std::ffi::OsStr::new("dev")) { Self::Dev } else { Self::Release }
+    }
+
+    /// Where this app's Tailscale node keeps its keys.
+    #[must_use]
+    pub fn node_dir(self) -> PathBuf {
+        match self {
+            Self::Release => state_dir(),
+            Self::Dev => state_dir().join("dev"),
+        }
+    }
+
+    /// This app's node name on the tailnet, from the client's `name`.
+    #[must_use]
+    pub fn node_name(self, name: String) -> String {
+        match self {
+            Self::Release => name,
+            Self::Dev => format!("{name}-dev"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dev_app_has_a_node_of_its_own() {
+        assert_eq!(Channel::parse(Some(std::ffi::OsStr::new("dev"))), Channel::Dev);
+        assert_eq!(Channel::parse(None), Channel::Release);
+        assert_ne!(Channel::Dev.node_dir(), Channel::Release.node_dir());
+        assert_eq!(Channel::Dev.node_name("cove-mac".into()), "cove-mac-dev");
+        assert_eq!(Channel::Release.node_name("cove-mac".into()), "cove-mac");
+    }
 
     #[test]
     fn hosts_round_trip() {
