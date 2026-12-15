@@ -9,7 +9,7 @@ use gui::component::{dynamic_view, each, show};
 use gui::events::{Key, KeyEvent};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, ScrollHandle, Signal, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, native_select, native_select_option, theme, toast, tooltip};
+use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, button, select, theme, toast, tooltip};
 
 use crate::app::{
     AMBER, App, BLUE, HostView, State, Undelivered, column, default_host, dot, fail, find_session, load_older, new_project,
@@ -457,17 +457,29 @@ fn composer(app: App) -> Element {
                             .on_click(move |_| pick_images(&a)),
                         text("Attach images (or paste one with ⌘V)"),
                     ))
-                    .child(tooltip(
-                        div().child(native_select(present::MODES.iter().map(|(_, v, label)| native_select_option(v, label)).collect::<Vec<_>>())
-                            .model(s.mode)
-                            .class(|select, chevron| (select.border(0.0).background(None::<gui::Color>).height(32.0).text_size(13.0), chevron))
-                            .on_change(move |v: String| {
+                    .child(
+                        select(
+                            gui::Bind::value(move || Some(s.mode.get())).on_change(move |v: Option<String>| {
+                                let Some(v) = v else { return };
                                 if let Some(mode) = present::mode_of(&v) {
+                                    s.mode.set(v);
                                     send_open(&mode_app, |session| Request::SetPermissionMode { session, mode });
                                 }
-                            })),
-                        text("What Claude may do without asking"),
-                    ))
+                            }),
+                            |cx| {
+                                vec![
+                                    cx.value("Permission mode"),
+                                    cx.content(|c| present::MODES.iter().map(|(_, v, label)| c.item(*v, *label).finish()).collect())
+                                        .min_width(200.0)
+                                        .finish(),
+                                ]
+                            },
+                        )
+                        .size(SelectSize::Sm)
+                        .cursor(gui::style::Cursor::Pointer)
+                        .border(0.0)
+                        .background(None::<gui::Color>),
+                    )
             })
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
         )
