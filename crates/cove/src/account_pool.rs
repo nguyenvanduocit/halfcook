@@ -82,6 +82,7 @@ pub(crate) fn describe(
 }
 
 pub(crate) fn panel(s: State) -> Div {
+    let pool_host = Signal::new(THIS_MAC.to_owned());
     let query = Signal::new(String::new());
     let selected = Signal::new(None::<(String, String)>);
     let t = theme();
@@ -102,7 +103,7 @@ pub(crate) fn panel(s: State) -> Div {
                             .map(|h| h.name.clone())
                             .collect::<Vec<_>>()
                     }),
-                    s.pool_host.get(),
+                    pool_host.get(),
                 )
             },
             move |(hosts, active)| {
@@ -117,7 +118,7 @@ pub(crate) fn panel(s: State) -> Div {
                     tabs = tabs.child(button(style, ButtonSize::Sm).child(host_label(host).to_owned()).on_click(
                         move |_| {
                             selected.set(None);
-                            s.pool_host.set(name.clone());
+                            pool_host.set(name.clone());
                         },
                     ));
                 }
@@ -127,7 +128,7 @@ pub(crate) fn panel(s: State) -> Div {
         .child(input().model(query).placeholder("Search email or seat ID"))
         .child(dynamic_view(
             move || {
-                let host = s.pool_host.get();
+                let host = pool_host.get();
                 let pool = s.hosts.with(|hs| {
                     hs.iter()
                         .find(|h| h.name == host && h.up)

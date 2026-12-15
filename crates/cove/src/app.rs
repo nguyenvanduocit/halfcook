@@ -76,7 +76,6 @@ pub(crate) struct State {
     pub(crate) folded: Signal<BTreeSet<String>>,
     /// Settings shows in the main area while this holds.
     pub(crate) settings_open: Signal<bool>,
-    pub(crate) pool_host: Signal<String>,
     /// The host name typed in Settings' "Add host by name".
     pub(crate) new_host: Signal<String>,
     /// The cove hosts the tailnet listed last (`Note::Discovered`).
@@ -169,7 +168,6 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
         loading_older: Signal::new(false),
         composer: Signal::new(String::new()),
         folded: Signal::new(BTreeSet::new()),
-        pool_host: Signal::new(THIS_MAC.to_owned()),
         settings_open: Signal::labeled("settings_open", false),
         new_host: Signal::new(String::new()),
         discovered: Signal::new(BTreeSet::new()),

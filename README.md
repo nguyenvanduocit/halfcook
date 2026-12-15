@@ -52,9 +52,9 @@ cove-host account share off  # leave the group
 
 Sharing defaults to off. Set the same group on trusted hosts to share imported seat IDs and coordinate the load of accounts configured on multiple machines. A connected Cove client relays these updates every eight seconds. Emails and tokens stay on their original host. Group names select peers and do not authenticate clients. Only enable sharing if all clients with access to the host are trusted.
 
-Open **Settings → Account Pool** or click the pool summary under a host. Choose a host, search by email or seat ID and select **Set up**. On this Mac, **Open Terminal** starts Claude’s interactive setup. On the Windows desktop, **Copy PowerShell command** provides the command to run there. The commands assume the Mac host is installed in `~/.cargo/bin` and the Windows host in `~/cove-bin`. Complete setup on the selected host. “Configured” means the host has a local entry and does not verify that Claude accepted it.
+Open **Settings → Account Pool**. Choose a host, search by email or seat ID and select **Set up**. On this Mac, **Open Terminal** starts Claude’s interactive setup. On the Windows desktop, **Copy PowerShell command** provides the command to run there. The commands assume the Mac host is installed in `~/.cargo/bin` and the Windows host in `~/cove-bin`. Complete setup on the selected host. “Configured” means the host has a local entry and does not verify that Claude accepted it.
 
-The sidebar displays configured and pending counts including pending IDs from connected peers. Remote entries are temporary. The CLI lists local entries only. Scheduling is best effort. Concurrent launches may pick the same account, and the latest client update replaces previous load estimates. Hosts discard estimates after 30 seconds without an update.
+Account Pool displays configured and pending counts including pending IDs from connected peers. Remote entries are temporary. The CLI lists local entries only. Scheduling is best effort. Concurrent launches may pick the same account, and the latest client update replaces previous load estimates. Hosts discard estimates after 30 seconds without an update.
 
 ## Run the app
 
