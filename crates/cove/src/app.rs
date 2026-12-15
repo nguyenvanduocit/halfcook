@@ -12,7 +12,7 @@ use gui::component::dynamic_view;
 use gui::mailbox::Sender;
 use gui::prelude::*;
 use gui::{Color, Div, Element, ImageSource, Signal, div, text};
-use shadcn::{Toast, ToastKind, theme, toast, toaster};
+use shadcn::{Toast, ToastKind, theme, toast, toaster_at};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::attach_images::Attached;
@@ -659,7 +659,7 @@ fn root(app: App) -> Element {
         )
         .child(dialogs::new_project(app.clone()))
         .child(dialogs::delete_project(app))
-        .child(toaster())
+        .child(toaster_at(shadcn::ToasterPosition::TopCenter))
         .into_element()
 }
 
