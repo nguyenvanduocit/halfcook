@@ -73,6 +73,10 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum AccountCmd {
+    /// Merge seat IDs and email labels only. Each host authorizes accounts separately.
+    Import { file: PathBuf },
+    /// Coordinate pool load with hosts in the same group. Use off to disconnect.
+    Share { group: String },
     /// Add an account, or replace its token. Reads the token from `claude setup-token` on stdin.
     Add {
         /// Short id: a-z, 0-9, '-' or '_'.
@@ -277,7 +281,7 @@ fn print_node(n: &NodeState) {
 
 async fn status(state: &Path) -> Result<(), String> {
     let control = connect(state).await?;
-    let Response::Projects { projects } = control
+    let Response::Projects { projects, .. } = control
         .call(Request::ListProjects)
         .await
         .map_err(|e| e.to_string())?
@@ -367,7 +371,21 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
     use crate::accounts;
     let path = accounts::file_path(state);
     let current = accounts::load(&path).map_err(|e| e.to_string())?;
+    let mut roster = crate::roster::Roster::load(state)?;
     match cmd {
+        AccountCmd::Import { file } => {
+            let n = roster.import(&std::fs::read(file).map_err(|e| e.to_string())?)?;
+            roster.save(state).map_err(|e| e.to_string())?;
+            println!("merged {n} seat labels, no credentials imported");
+        }
+        AccountCmd::Share { group } => {
+            if !accounts::valid_id(&group) {
+                return Err("invalid group name".into());
+            }
+            roster.group = (group != "off").then_some(group);
+            roster.save(state).map_err(|e| e.to_string())?;
+            println!("pool sharing: {}", roster.group.as_deref().unwrap_or("off"));
+        }
         AccountCmd::Add { id, name } => {
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 eprintln!("paste the token from `claude setup-token`, then press Enter:");
@@ -390,6 +408,12 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
             );
         }
         AccountCmd::List => {
+            println!("pool sharing: {}", roster.group.as_deref().unwrap_or("off"));
+            for (id, email) in &roster.seats {
+                if !current.iter().any(|a| &a.id == id) {
+                    println!("{id}\t{email}\tpending local login");
+                }
+            }
             if current.is_empty() {
                 println!("no accounts: `claude` uses this Mac's own login");
             }
@@ -398,7 +422,11 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
             }
         }
         AccountCmd::Remove { id } => {
-            if !current.iter().any(|a| a.id == id) {
+            let enrolled = roster.seats.remove(&id).is_some();
+            if enrolled {
+                roster.save(state).map_err(|e| e.to_string())?;
+            }
+            if !enrolled && !current.iter().any(|a| a.id == id) {
                 return Err(accounts::AccountError::NoSuchAccount(id).to_string());
             }
             let rest: Vec<_> = current.into_iter().filter(|a| a.id != id).collect();

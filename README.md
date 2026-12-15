@@ -39,6 +39,21 @@ By default `claude` uses the host's own login. To spread sessions over several a
 
 Tokens are kept in `accounts.json` (mode 0600) in the state directory, and changes take effect at the next Claude start without a restart. Each new Claude process runs on the least busy account. When an account hits its rate limit, it rests until the reset time and the session's next prompt resumes the same conversation on another account. When an account's token is rejected, it stays unused until you add the account again with a new token.
 
+### Share an account pool
+
+Use an updated client and host on each participating Mac. Importing a seats export merges IDs and email labels into the host's private `pool.json` (0600). OAuth fields are ignored. Pending seats do not change the host's login. Authorize each account locally using the same ID on each machine.
+
+```sh
+cove-host account import seats.json
+cove-host account list
+cove-host account share my-team
+cove-host account share off  # leave the group
+```
+
+Sharing defaults to off. Set the same group on trusted hosts to share imported seat IDs and coordinate the load of accounts configured on multiple machines. A connected Cove client relays these updates every eight seconds. Emails and tokens stay on their original host. Group names select peers and do not authenticate clients. Only enable sharing if all clients with access to the host are trusted.
+
+The sidebar displays configured and pending counts including pending IDs from connected peers. Remote entries are temporary. The CLI lists local entries only. Scheduling is best effort. Concurrent launches may pick the same account, and the latest client update replaces previous load estimates. Hosts discard estimates after 30 seconds without an update.
+
 ## Run the app
 
 ```sh

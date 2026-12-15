@@ -365,7 +365,17 @@ impl Daemon {
         let by = caller.name();
         Ok(match req {
             Request::Hello { .. } => Response::Ok,
+            Request::SyncPool {
+                peers,
+                group,
+                seats,
+            } => self
+                .ctx
+                .accounts
+                .sync(peers, group, seats)
+                .map_err(|e| error(ErrorCode::Internal, e))?,
             Request::ListProjects => Response::Projects {
+                pool_sync: true,
                 projects: self.ctx.store().projects(),
             },
             Request::CreateProject {

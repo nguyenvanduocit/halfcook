@@ -1,6 +1,6 @@
 //! Background networking: the client's Tailscale node and one reconnecting connection per host, on a tokio
 //! runtime in its own thread. The UI sends [`Cmd`]s and hears [`Note`]s.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +58,7 @@ pub enum SignIn {
 #[derive(Debug)]
 pub enum Note {
     SignIn(SignIn),
+    Pool { host: String, label: String },
     Connected { host: String, up: bool },
     Projects { host: String, projects: Vec<Project> },
     Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
@@ -122,7 +123,18 @@ pub fn start(
     }
 }
 
+type Counts = BTreeMap<String, u32>;
+struct PoolSnapshot {
+    at: std::time::Instant,
+    counts: Counts,
+    group: Option<String>,
+    seats: Vec<String>,
+}
+type Pools = Arc<std::sync::Mutex<HashMap<String, PoolSnapshot>>>;
+
 struct Net {
+    pools: Pools,
+    listeners: HashMap<String, JoinHandle<()>>,
     notify: Notify,
     hosts: HashMap<String, Resilient>,
     /// The open session's event stream.
@@ -130,7 +142,7 @@ struct Net {
 }
 
 async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
-    let mut net = Net { notify: notify.clone(), hosts: HashMap::new(), attached: None };
+    let mut net = Net { pools: Pools::default(), listeners: HashMap::new(), notify: notify.clone(), hosts: HashMap::new(), attached: None };
     // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
     let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
@@ -160,6 +172,8 @@ async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut r
                 Some(Cmd::AddHost(h)) => add(&mut net, &mut waiting, node.as_ref(), h),
                 Some(Cmd::RemoveHost(h)) => {
                     net.hosts.remove(&h);
+                    if let Some(task) = net.listeners.remove(&h) { task.abort(); }
+                    net.pools.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
                     waiting.retain(|w| *w != h);
                 }
                 Some(cmd) => net.handle(cmd),
@@ -265,18 +279,24 @@ impl Net {
         let (h, notify) = (host.to_owned(), self.notify.clone());
         let mut connected = r.connected();
         let lister = r.clone();
-        tokio::spawn(async move {
+        let pools = self.pools.clone();
+        let listener = tokio::spawn(async move {
             loop {
                 let up = connected.borrow_and_update().is_some();
                 notify(Note::Connected { host: h.clone(), up });
-                if up {
-                    refresh(&lister, &h, &notify).await;
-                }
-                if connected.changed().await.is_err() {
+                let supported = up && list_host(&lister, &h, &notify).await;
+                if supported {
+                    tokio::select! {
+                        _ = share_pool(&lister, &h, &notify, &pools) => return,
+                        change = connected.changed() => if change.is_err() { return; },
+                    }
+                    pools.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
+                } else if connected.changed().await.is_err() {
                     return;
                 }
             }
         });
+        self.listeners.insert(host.to_owned(), listener);
         let (h, notify) = (host.to_owned(), self.notify.clone());
         let mut pushes = r.pushes();
         tokio::spawn(async move {
@@ -434,18 +454,61 @@ impl Net {
 
 /// Lists a host's projects and each project's sessions.
 async fn refresh(r: &Resilient, host: &str, notify: &Notify) {
+    list_host(r, host, notify).await;
+}
+
+async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools) {
+    let mut keys = Counts::new();
+    let mut group = None;
+    loop {
+        // Only relay matching account IDs. Never relay a peer's contribution twice.
+        let mut peers = Counts::new();
+        let mut seats = std::collections::BTreeSet::new();
+        for (name, pool) in pools.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if name != host && group.is_some() && pool.group == group && pool.at.elapsed() < Duration::from_secs(20) {
+                seats.extend(pool.seats.iter().cloned());
+                for (id, n) in &pool.counts {
+                    if keys.contains_key(id) {
+                        let total = peers.entry(id.clone()).or_default();
+                        *total = total.saturating_add(*n);
+                    }
+                }
+            }
+        }
+        let req = Request::SyncPool { peers, group: group.clone(), seats: seats.into_iter().collect() };
+        let label = match r.call(req).await {
+            Ok(Response::Pool { local, configured, pending, group: current, seats }) => {
+                group = current;
+                keys = local.clone();
+                let snapshot = PoolSnapshot { at: std::time::Instant::now(), counts: local, group: group.clone(), seats };
+                pools.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), snapshot);
+                let shared = group.is_some();
+                let kind = if shared { "Shared pool" } else { "Account pool" };
+                if configured + pending == 0 && !shared { String::new() }
+                else { format!("{kind} · {configured} configured · {pending} pending") }
+            }
+            _ => "Account pool unavailable".to_owned(),
+        };
+        notify(Note::Pool { host: host.to_owned(), label });
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+}
+
+async fn list_host(r: &Resilient, host: &str, notify: &Notify) -> bool {
     match r.call(Request::ListProjects).await {
-        Ok(Response::Projects { projects }) => {
+        Ok(Response::Projects { projects, pool_sync }) => {
             let ids: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
             notify(Note::Projects { host: host.to_owned(), projects });
             for id in ids {
                 list_sessions(r, host, id, notify).await;
             }
             notify(Note::Listed { host: host.to_owned() });
+            return pool_sync;
         }
         Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
         Err(e) => notify(Note::Failed(format!("{host}: projects: {e}"))),
     }
+    false
 }
 
 async fn list_sessions(r: &Resilient, host: &str, project: ProjectId, notify: &Notify) {

@@ -38,6 +38,7 @@ pub(crate) struct ProjectView {
 pub(crate) struct HostView {
     pub(crate) name: String,
     pub(crate) up: bool,
+    pub(crate) pool: String,
     pub(crate) projects: Vec<ProjectView>,
 }
 
@@ -157,7 +158,7 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
     let s = State {
         remembered: Signal::new(remembered),
         sign_in: Signal::new(SignIn::Starting(String::new())),
-        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, projects: vec![] }).collect()),
+        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, pool: String::new(), projects: vec![] }).collect()),
         open: Signal::new(None),
         transcript: Signal::new(Transcript::default()),
         older_done: Signal::new(false),
@@ -227,7 +228,11 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
     let s = app.s;
     match n {
         Note::SignIn(state) => s.sign_in.set(state),
-        Note::Connected { host, up } => with_host(s, &host, |h| h.up = up),
+        Note::Connected { host, up } => with_host(s, &host, |h| {
+            h.up = up;
+            h.pool.clear();
+        }),
+        Note::Pool { host, label } => with_host(s, &host, |h| h.pool = label),
         Note::Projects { host, projects } => with_host(s, &host, |h| {
             let old = std::mem::take(&mut h.projects);
             h.projects = projects
@@ -362,7 +367,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             s.hosts.update(|hs| {
                 for name in &hosts {
                     if !hs.iter().any(|h| h.name == *name) {
-                        hs.push(HostView { name: name.clone(), up: false, projects: vec![] });
+                        hs.push(HostView { name: name.clone(), up: false, pool: String::new(), projects: vec![] });
                     }
                 }
             });
@@ -550,7 +555,7 @@ pub(crate) fn add_host(app: &App) -> bool {
     gui::batch(|| {
         s.hosts.update(|hs| {
             if !hs.iter().any(|h| h.name == name) {
-                hs.push(HostView { name: name.clone(), up: false, projects: vec![] });
+                hs.push(HostView { name: name.clone(), up: false, pool: String::new(), projects: vec![] });
             }
         });
         s.new_host.set(String::new());

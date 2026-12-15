@@ -57,14 +57,17 @@ pub struct Account {
     token: String,
 }
 
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 impl Account {
     pub fn new(id: &str, name: &str, token: &str) -> Result<Account, AccountError> {
-        let valid_id = !id.is_empty()
-            && id.len() <= 64
-            && id
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-        if !valid_id {
+        if !valid_id(id) {
             return Err(AccountError::InvalidId);
         }
         if token.is_empty() || token.chars().any(char::is_whitespace) {
@@ -207,6 +210,7 @@ pub fn save(path: &Path, accounts: &[Account]) -> Result<(), AccountError> {
 #[derive(Clone)]
 pub struct AccountPool {
     path: PathBuf,
+    peers: Arc<Mutex<Option<PeerLoad>>>,
     usage: Arc<Mutex<BTreeMap<String, Usage>>>,
 }
 
@@ -269,11 +273,68 @@ pub enum Checkout {
     Exhausted { retry_at: Option<SystemTime> },
 }
 
+struct PeerLoad {
+    updated: std::time::Instant,
+    counts: BTreeMap<String, usize>,
+}
+
 impl AccountPool {
+    /// Relay imported seat IDs and local process counts only. Never echo peer contributions.
+    pub(crate) fn sync(
+        &self,
+        peers: BTreeMap<String, u32>,
+        peer_group: Option<String>,
+        peer_seats: Vec<String>,
+    ) -> Result<cove_proto::Response, String> {
+        let roster =
+            crate::roster::Roster::load(self.path.parent().ok_or("missing pool directory")?)?;
+        let accounts = load(&self.path).map_err(|_| "cannot read accounts")?;
+        let group = roster
+            .group
+            .as_ref()
+            .map(|name| format!("{:x}", Sha256::digest(name)));
+        let mut membership: std::collections::BTreeSet<_> = roster.seats.keys().collect();
+        if group.is_some() && group == peer_group {
+            membership.extend(peer_seats.iter().filter(|id| valid_id(id)));
+        }
+        let pending = membership
+            .into_iter()
+            .filter(|id| !accounts.iter().any(|a| &a.id == *id))
+            .count();
+        let mut local = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        let usage = lock(&self.usage);
+        if let Some(group) = &roster.group {
+            for a in &accounts {
+                let key = format!("{:x}", Sha256::digest(format!("{group}\0{}", a.id)));
+                if let Some(n) = peers.get(&key) {
+                    counts.insert(a.id.clone(), (*n).min(10000) as usize);
+                }
+                local.insert(key, usage.get(&a.id).map_or(0, |u| u.in_use as u32));
+            }
+        }
+        *self.peers.lock().unwrap_or_else(PoisonError::into_inner) = Some(PeerLoad {
+            updated: std::time::Instant::now(),
+            counts,
+        });
+        Ok(cove_proto::Response::Pool {
+            local,
+            configured: accounts.len(),
+            pending,
+            seats: if group.is_some() {
+                roster.seats.into_keys().collect()
+            } else {
+                vec![]
+            },
+            group,
+        })
+    }
+
     #[must_use]
     pub fn new(state_dir: &Path) -> AccountPool {
         AccountPool {
             path: file_path(state_dir),
+            peers: Arc::default(),
             usage: Arc::default(),
         }
     }
@@ -282,7 +343,19 @@ impl AccountPool {
     pub fn checkout(&self) -> Result<Checkout, AccountError> {
         let accounts = load(&self.path)?;
         let mut usage = lock(&self.usage);
-        let checkout = match choose(&accounts, &usage, SystemTime::now()) {
+        let mut combined = usage.clone();
+        if let Some(peer) = self
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|p| p.updated.elapsed() < Duration::from_secs(30))
+        {
+            for (id, n) in &peer.counts {
+                combined.entry(id.clone()).or_default().in_use += n;
+            }
+        }
+        let checkout = match choose(&accounts, &combined, SystemTime::now()) {
             Choice::HostLogin => Checkout::HostLogin,
             Choice::Exhausted { retry_at } => Checkout::Exhausted { retry_at },
             Choice::Use(id) => {
@@ -329,6 +402,53 @@ mod tests {
 
     fn acct(id: &str, token: &str) -> Result<Account, AccountError> {
         Account::new(id, "", token)
+    }
+
+    #[test]
+    fn shared_pool_balances_two_hosts_without_echoing_peers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let mut roster = crate::roster::Roster {
+            group: Some("team".into()),
+            ..Default::default()
+        };
+        for dir in [a.path(), b.path()] {
+            save(
+                &file_path(dir),
+                &[acct("a", "dummy-a")?, acct("b", "dummy-b")?],
+            )?;
+            roster.save(dir)?;
+        }
+        roster
+            .seats
+            .insert("c".into(), "private@example.org".into());
+        roster.save(a.path())?;
+        let first = AccountPool::new(a.path());
+        let second = AccountPool::new(b.path());
+        let _hold = first.checkout()?;
+        let msg = first.sync(BTreeMap::new(), None, vec![])?;
+        let json = serde_json::to_string(&msg)?;
+        assert!(!json.contains("dummy") && !json.contains("private"));
+        let cove_proto::Response::Pool {
+            local,
+            group,
+            seats,
+            ..
+        } = msg
+        else {
+            return Err("pool reply".into());
+        };
+        let reply = second.sync(local, group, seats)?;
+        assert!(
+            matches!(reply,cove_proto::Response::Pool{pending:1,local,..} if local.values().all(|n| *n==0))
+        );
+        assert!(matches!(second.checkout()?,Checkout::Account(l) if l.id=="b"));
+        roster.group = None;
+        roster.save(b.path())?;
+        second.sync(BTreeMap::new(), None, vec![])?;
+        assert!(matches!(second.checkout()?,Checkout::Account(l) if l.id=="a"));
+        Ok(())
     }
 
     #[test]

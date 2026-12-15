@@ -132,6 +132,11 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     let app = app.clone();
     column(1.0)
         .child(head)
+        .child(show(move || r.with_item(|h| h.up && !h.pool.is_empty()), move || {
+            div().padding_left(31.0).child(
+                text_bound(move || r.with_item(|h| h.pool.clone())).text_size(11.0).text_color(theme().muted_foreground)
+            )
+        }))
         .child(show(move || !is_folded(s, &k3), move || host_projects(&app, r)))
         .into_element()
 }

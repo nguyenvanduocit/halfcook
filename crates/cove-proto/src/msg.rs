@@ -115,6 +115,11 @@ pub enum Request {
         api_revision: u32,
     },
     ListProjects,
+    SyncPool {
+        group: Option<String>,
+        seats: Vec<String>,
+        peers: BTreeMap<String, u32>,
+    },
     CreateProject {
         name: String,
         path: String,
@@ -252,7 +257,16 @@ pub enum Response {
         revision: u32,
         min_supported: u32,
     },
+    Pool {
+        local: BTreeMap<String, u32>,
+        configured: usize,
+        pending: usize,
+        group: Option<String>,
+        seats: Vec<String>,
+    },
     Projects {
+        #[serde(default)]
+        pool_sync: bool,
         projects: Vec<Project>,
     },
     Project {

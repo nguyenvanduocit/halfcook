@@ -17,3 +17,5 @@ pub mod procscan;
 pub mod schtask;
 pub mod session;
 pub mod store;
+
+mod roster;
