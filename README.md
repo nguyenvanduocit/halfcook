@@ -70,6 +70,27 @@ The first start shows a sign-in screen for the app's own node; approve it the sa
 
 Sessions keep running on the host when the app is closed. Reopening a session replays what you missed.
 
+## Agents talking to each other
+
+Every session runs with the `cove` MCP tools, so a Claude session can find and reach sessions on any cove host, with or without the app open:
+
+| Tool | Does |
+|---|---|
+| `whoami` | your own address, host, project and title |
+| `hosts` | this host and the other cove hosts on the tailnet, with whether each answers |
+| `projects`, `sessions` | what runs on a host |
+| `create_session` | a new session in a project of a host |
+| `send` | a message to a session; it arrives as a prompt starting with `From: <host>/<session>`, at once if that session is idle, after its current turn otherwise |
+| `status`, `wait` | a session's status, or block until it changes (default: until it is no longer running) |
+| `result`, `transcript` | the last turn's text, or recent turns |
+| `interrupt` | stop a session's turn (its queued prompts, including messages others sent it, are dropped) |
+
+A session's address is `<host>/<session>`; `whoami` and `sessions` show it. `send` returns only that the message was accepted: nothing comes back by itself. Read the other session, wait for it, or let it send you something.
+
+Hosts find each other on the tailnet (nodes named `cove-host-…`) and talk directly. The host serves the tools on `127.0.0.1:7444`. Any MCP client on that machine can use them too: `claude mcp add --transport http cove http://127.0.0.1:7444/mcp`. Messages it sends say `From: <host>`, and it cannot receive any.
+
+Trust: any device of your tailnet can already drive a host, and any program on a host's machine can use its endpoint and send as any of its sessions. There are no roles or limits on who messages whom. Update every host together: an older host refuses `send`.
+
 ## Known limits
 
 - After the host restarts, the app needs about 2–3 minutes to reach it again. tailscale-rs does not start a new WireGuard handshake when a peer stops answering; it waits for the old session to expire. Meanwhile the host shows "connecting…" and prompts are refused with "not delivered — Retry".
