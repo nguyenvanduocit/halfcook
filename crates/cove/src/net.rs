@@ -56,6 +56,8 @@ pub enum Note {
     Connected { host: String, up: bool },
     Projects { host: String, projects: Vec<Project> },
     Sessions { host: String, project: ProjectId, sessions: Vec<SessionInfo> },
+    /// A refresh listed every project of `host` and their sessions.
+    Listed { host: String },
     /// A `ControlPush::StatusChanged`, whole: the notification rules read all of it.
     Status { host: String, push: ControlPush },
     /// The answer to `CreateProject`: the host's error text, or none when it was made.
@@ -348,6 +350,7 @@ async fn refresh(r: &Resilient, host: &str, notify: &Notify) {
             for id in ids {
                 list_sessions(r, host, id, notify).await;
             }
+            notify(Note::Listed { host: host.to_owned() });
         }
         Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
         Err(e) => notify(Note::Failed(format!("{host}: projects: {e}"))),

@@ -109,6 +109,8 @@ struct State {
     undelivered: Signal<Option<Undelivered>>,
     /// The project whose deletion waits for a confirmation.
     deleting: Signal<Option<(String, ProjectId)>>,
+    /// The session open when cove last ran: opened once its host lists it, forgotten if the host doesn't.
+    reopen: Signal<Option<(String, SessionId)>>,
 }
 
 /// A prompt the host did not get, all of it, and why.
@@ -175,6 +177,7 @@ fn start(local: Option<PathBuf>) -> App {
         statuses: Signal::new(BTreeMap::new()),
         undelivered: Signal::new(None),
         deleting: Signal::new(None),
+        reopen: Signal::new(last),
     };
     let (tx, rx): (UnboundedSender<Cmd>, UnboundedReceiver<Cmd>) = unbounded_channel();
     let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some(), next_image: Rc::new(Cell::new(0)) };
@@ -186,10 +189,14 @@ fn start(local: Option<PathBuf>) -> App {
         // The window closed: nothing is listening any more.
         let _ = mail.send(n);
     });
-    if let Some((host, session)) = last {
-        open_session(&app, host, session);
-    }
     app
+}
+
+/// Forgets the remembered last session.
+fn forget_last(app: &App) {
+    app.s.reopen.set(None);
+    app.s.remembered.update(|r| r.last_session = None);
+    save_remembered(app);
 }
 
 // ── state changes ────────────────────────────────────────────────────────────
@@ -216,11 +223,22 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                     m.entry((host.clone(), x.id.0.clone())).or_insert(x.status);
                 }
             });
+            let wanted = s.reopen.get_untracked().filter(|(h, id)| *h == host && sessions.iter().any(|x| x.id == *id));
             with_host(s, &host, |h| {
                 if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
                     p.sessions = sessions;
                 }
             });
+            if let Some((h, id)) = wanted {
+                s.reopen.set(None);
+                open_session(app, h, id);
+            }
+        }
+        // The host listed everything and the last session was not among it: it was deleted.
+        Note::Listed { host } => {
+            if s.reopen.get_untracked().is_some_and(|(h, _)| h == host) {
+                forget_last(app);
+            }
         }
         Note::Undelivered { host, session, text, images, error } => {
             s.undelivered.set(Some(Undelivered { host, session, text, images, error }));
@@ -234,6 +252,9 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             });
             if s.open.with_untracked(|o| o.as_ref().is_some_and(|(h, id)| *h == host && gone.contains(id))) {
                 s.open.set(None);
+            }
+            if s.remembered.with_untracked(|r| r.last_session.as_ref().is_some_and(|(h, id)| *h == host && gone.contains(id))) {
+                forget_last(app);
             }
         }
         Note::Status { host, push } => {
