@@ -57,6 +57,12 @@ fn tool_icon(name: &str) -> Icon {
 
 /// One transcript item; `key` names it among its siblings (for the open/closed state of folds).
 pub(crate) fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
+    // Tool calls and thinking are steps of one turn: they sit close together; everything else gets room.
+    let space = if matches!(item, Item::Tool { .. } | Item::Thinking { .. }) { 1.0 } else { 10.0 };
+    div().padding_y(space).child(item_body(cx, key, item)).into_element()
+}
+
+fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
     let t = theme();
     match item {
         Item::User { text: body, images } => row(0.0)
@@ -74,9 +80,9 @@ pub(crate) fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
             .into_element(),
         Item::Assistant { markdown: md } => div().child(markdown(MarkdownProps::default().text(md.clone()))).into_element(),
         Item::Thinking { text: body } => {
-            let body = body.clone();
+            let body = body.trim().to_owned();
             fold(cx, &format!("thinking/{key}"), text("Thinking").italic(true).text_color(t.muted_foreground), move || {
-                div().padding_left(16.0).child(text(body.clone()).text_size(13.0).italic(true).text_color(theme().muted_foreground))
+                div().padding_left(28.0).child(text(body.clone()).text_size(13.0).italic(true).text_color(theme().muted_foreground))
             })
         }
         Item::Tool { id, name, input, body, result, children } => tool_card(cx, id, name, input, body, result.as_ref(), children),
@@ -122,9 +128,15 @@ fn sent_images(s: State, ids: &[ImageId]) -> Div {
 fn fold<E: IntoElement>(cx: &Cx, key: &str, title: impl IntoElement, body: impl Fn() -> E + 'static) -> Element {
     let expanded = cx.expanded;
     let (k1, k2, k3) = (key.to_owned(), key.to_owned(), key.to_owned());
-    column(6.0)
+    let i = Interaction::new();
+    column(4.0)
         .child(
-            row(6.0)
+            row(8.0)
+                .interaction(i)
+                .padding_x(6.0)
+                .padding_y(4.0)
+                .radius(6.0)
+                .background(i.hover(Color::TRANSPARENT, theme().muted.opacity(0.6)))
                 .cursor(Cursor::Pointer)
                 .on_click(move |_| {
                     expanded.update(|o| {
@@ -157,36 +169,37 @@ fn tool_card(
     children: &[Item],
 ) -> Element {
     let t = theme();
-    let (mark, color) = match result {
-        None => ("…", t.muted_foreground),
-        Some(r) if r.is_error => ("✗", t.destructive),
-        Some(_) => ("✓", Color::hex(GREEN)),
+    // Running and failed calls are marked; a finished call needs no mark.
+    let mark = match result {
+        None => Some(("…", t.muted_foreground)),
+        Some(r) if r.is_error => Some(("✗", t.destructive)),
+        Some(_) => None,
     };
     let title = row(8.0)
         .flex_grow(1.0)
         .min_width(0.0)
         .child(icon(tool_icon(name)).size(14.0).text_color(t.muted_foreground))
-        .child(text(name.to_owned()).font_weight(600).text_size(13.0))
-        .child(text(present::tool_summary(name, input)).text_color(t.muted_foreground).text_size(13.0).truncate(true).flex_grow(1.0).min_width(0.0))
+        .child(text(name.to_owned()).font_weight(500).text_size(13.0))
+        .child(
+            text(present::tool_summary(name, input))
+                .font_family(FontFamily::GEIST_MONO)
+                .text_size(12.0)
+                .text_color(t.muted_foreground)
+                .truncate(true)
+                .flex_grow(1.0)
+                .min_width(0.0),
+        )
         .when(!children.is_empty(), |r| r.child(text(format!("{} steps", children.len())).text_size(11.0).text_color(t.muted_foreground)))
-        .child(text(mark).text_color(color));
+        .when_some(mark, |r, (m, color)| r.child(text(m).text_size(12.0).text_color(color)));
     let (inner, body, result, children) = (cx.clone(), body.clone(), result.cloned(), children.to_vec());
     let key = format!("tool/{id}");
     let fold_key = key.clone();
-    column(0.0)
-        .padding_x(12.0)
-        .padding_y(8.0)
-        .radius(10.0)
-        .border(1.0)
-        .border_color(t.border)
-        .background(t.muted.opacity(0.25))
-        .child(fold(cx, &fold_key, title, move || tool_body(&inner, &key, &body, result.as_ref(), &children)))
-        .into_element()
+    fold(cx, &fold_key, title, move || tool_body(&inner, &key, &body, result.as_ref(), &children))
 }
 
 fn tool_body(cx: &Cx, key: &str, body: &ToolBody, result: Option<&ToolResult>, children: &[Item]) -> Div {
     let t = theme();
-    let mut col = column(8.0).padding_top(4.0);
+    let mut col = column(8.0).padding_left(28.0).padding_bottom(6.0);
     col = match body {
         ToolBody::Diff(d) => col.child(diff_view(d)),
         ToolBody::NewFile { path, text: content } => col.child(

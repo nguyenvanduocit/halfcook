@@ -180,7 +180,7 @@ pub(crate) fn conversation(app: App) -> Element {
         .child(header(&app))
         .child(
             div().flex_grow(1.0).min_height(0.0).overflow_y(Overflow::Scroll).track_scroll(&scroll).child(centred(
-                column(20.0)
+                column(0.0)
                     .padding_x(28.0)
                     .padding_top(24.0)
                     .padding_bottom(24.0)
