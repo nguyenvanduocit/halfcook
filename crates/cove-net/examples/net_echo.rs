@@ -89,7 +89,10 @@ fn machine() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-async fn node(state: &std::path::Path, name: &str) -> Result<Arc<Node>, Box<dyn std::error::Error>> {
+async fn node(
+    state: &std::path::Path,
+    name: &str,
+) -> Result<Arc<Node>, Box<dyn std::error::Error>> {
     let node = Node::start(state, name, std::env::var("TS_AUTH_KEY").ok()).await?;
     if let AuthState::NeedsLogin(url) = node.auth_state().await? {
         println!("sign in {name}: {url}");
