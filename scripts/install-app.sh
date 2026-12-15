@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Build cove, bundle it as /Applications/cove.app and sign it.
+#
+#   SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" scripts/install-app.sh
+#
+# macOS notifications (UNUserNotificationCenter) serve only a bundled, signed app, and tie the
+# person's permission to the bundle identifier and signature: sign with a stable identity so the
+# permission survives reinstalls. Without SIGN_IDENTITY the app is signed ad hoc.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+APP="/Applications/cove.app"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+IDENTITY="${SIGN_IDENTITY:--}"
+
+cargo build --release -p cove
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+BUNDLE="$STAGE/cove.app"
+mkdir -p "$BUNDLE/Contents/MacOS"
+cp target/release/cove "$BUNDLE/Contents/MacOS/cove"
+cat > "$BUNDLE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.cove.app</string>
+  <key>CFBundleName</key><string>cove</string>
+  <key>CFBundleDisplayName</key><string>cove</string>
+  <key>CFBundleExecutable</key><string>cove</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$BUNDLE/Contents/Info.plist" >/dev/null
+
+codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$BUNDLE"
+codesign --verify --strict "$BUNDLE"
+
+# Replace the installed app only after the new bundle is built and signed.
+pkill -xf "$APP/Contents/MacOS/cove" 2>/dev/null || true
+rm -rf "$APP"
+mv "$BUNDLE" "$APP"
+
+echo "Installed $APP $VERSION (signed: $IDENTITY)"

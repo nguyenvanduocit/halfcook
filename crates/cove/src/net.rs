@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cove_net::{AuthState, Dialer, Node, Resilient};
 use cove_proto::{
-    AttachFrom, ControlPush, ImageId, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
+    AttachFrom, ControlPush, ImageId, ImageInput, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -28,7 +28,11 @@ pub enum Cmd {
     ListFolders { host: String, path: Option<String> },
     /// The bytes of an image a user message carries.
     GetImage { host: String, session: SessionId, image: ImageId },
-    /// A request answered by `Ok` or an error: prompt, interrupt, answers, mode.
+    /// A prompt; when it is not delivered the UI hears `Note::Undelivered` with all of it, to offer a retry.
+    Prompt { host: String, session: SessionId, text: String, images: Vec<ImageInput> },
+    /// Delete a project with its sessions; the host refuses while a turn runs in it.
+    DeleteProject { host: String, project: ProjectId },
+    /// A request answered by `Ok` or an error: interrupt, answers, mode.
     Send { host: String, req: Request },
 }
 
@@ -61,6 +65,10 @@ pub enum Note {
     Folders { host: String, listing: Result<Folders, String> },
     /// The answer to `GetImage`, decoded for display.
     Image { image: ImageId, shown: Result<gui::ImageSource, String> },
+    /// A prompt that did not reach the host, and why.
+    Undelivered { host: String, session: SessionId, text: String, images: Vec<ImageInput>, error: String },
+    /// The host deleted the project.
+    ProjectDeleted { host: String, project: ProjectId },
     /// A request failed; the text says which and why.
     Failed(String),
 }
@@ -217,6 +225,8 @@ impl Net {
             | Cmd::LoadBefore { host, .. }
             | Cmd::ListFolders { host, .. }
             | Cmd::GetImage { host, .. }
+            | Cmd::Prompt { host, .. }
+            | Cmd::DeleteProject { host, .. }
             | Cmd::Send { host, .. } => host,
         }
         .clone();
@@ -291,6 +301,25 @@ impl Net {
                         Err(e) => Err(e.to_string()),
                     };
                     notify(Note::Image { image, shown });
+                });
+            }
+            Cmd::Prompt { session, text, images, .. } => {
+                tokio::spawn(async move {
+                    let req = Request::Prompt { session: session.clone(), text: text.clone(), images: images.clone() };
+                    if let Err(e) = r.call(req).await {
+                        notify(Note::Undelivered { host, session, text, images, error: e.to_string() });
+                    }
+                });
+            }
+            Cmd::DeleteProject { project, .. } => {
+                tokio::spawn(async move {
+                    match r.call(Request::DeleteProject { project: project.clone() }).await {
+                        Ok(_) => {
+                            notify(Note::ProjectDeleted { host: host.clone(), project });
+                            refresh(&r, &host, &notify).await;
+                        }
+                        Err(e) => notify(Note::Failed(format!("{host}: delete project: {e}"))),
+                    }
                 });
             }
             Cmd::Send { req, .. } => {

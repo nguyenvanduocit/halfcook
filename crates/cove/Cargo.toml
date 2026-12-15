@@ -16,7 +16,7 @@ tracing-subscriber.workspace = true
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-mac-notification-sys = "0.6"
+mac-usernotifications = "0.3"
 similar = "2"
 gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43" }
 shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "cf9fe788321b3f4d3a37dc7bcbd08a151c7f1d43" }

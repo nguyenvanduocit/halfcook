@@ -8,8 +8,8 @@ use std::rc::Rc;
 use chatcn::composer::{PromptEditor, PromptInputProps, PromptSubmit, SendStatus, prompt_input};
 use chatcn::content::{MarkdownProps, markdown};
 use cove_proto::{
-    ControlPush, ElicitationAction, EventKind, ImageId, PermissionDecision, Project, Request, RequestId, SessionEvent,
-    SessionId, SessionInfo, SessionStatus,
+    ControlPush, ElicitationAction, EventKind, ImageId, ImageInput, PermissionDecision, Project, ProjectId, Request,
+    RequestId, SessionEvent, SessionId, SessionInfo, SessionStatus,
 };
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
@@ -18,8 +18,8 @@ use gui::mailbox::Sender;
 use gui::{Color, Div, Element, ImageSource, ScrollHandle, Signal, div, image, text, text_bound};
 use serde_json::Value;
 use shadcn::{
-    BadgeVariant, ButtonSize, ButtonVariant, badge, button, checkbox, input, native_select, native_select_option,
-    theme,
+    BadgeVariant, ButtonSize, ButtonVariant, MenuItem, MenuItemVariant, badge, button, checkbox, dropdown_menu,
+    dropdown_menu_content, dropdown_menu_item, dropdown_menu_trigger, input, native_select, native_select_option, theme,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -102,6 +102,23 @@ struct State {
     /// Images of sent messages, by id.
     images: Signal<BTreeMap<String, Shot>>,
     new_host: Signal<String>,
+    /// Each session's last known status by (host, session id), from every status push and, for sessions not
+    /// yet in it, from session lists: the notification rules compare against it.
+    statuses: Signal<BTreeMap<(String, String), SessionStatus>>,
+    /// The last prompt that did not reach its host, offered for a retry.
+    undelivered: Signal<Option<Undelivered>>,
+    /// The project whose deletion waits for a confirmation.
+    deleting: Signal<Option<(String, ProjectId)>>,
+}
+
+/// A prompt the host did not get, all of it, and why.
+#[derive(Clone, Debug, PartialEq)]
+struct Undelivered {
+    host: String,
+    session: SessionId,
+    text: String,
+    images: Vec<ImageInput>,
+    error: String,
 }
 
 #[derive(Clone)]
@@ -155,6 +172,9 @@ fn start(local: Option<PathBuf>) -> App {
         attach_error: Signal::new(None),
         images: Signal::new(BTreeMap::new()),
         new_host: Signal::new(String::new()),
+        statuses: Signal::new(BTreeMap::new()),
+        undelivered: Signal::new(None),
+        deleting: Signal::new(None),
     };
     let (tx, rx): (UnboundedSender<Cmd>, UnboundedReceiver<Cmd>) = unbounded_channel();
     let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some(), next_image: Rc::new(Cell::new(0)) };
@@ -189,11 +209,32 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 })
                 .collect();
         }),
-        Note::Sessions { host, project, sessions } => with_host(s, &host, |h| {
-            if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
-                p.sessions = sessions;
+        Note::Sessions { host, project, sessions } => {
+            s.statuses.update(|m| {
+                for x in &sessions {
+                    m.entry((host.clone(), x.id.0.clone())).or_insert(x.status);
+                }
+            });
+            with_host(s, &host, |h| {
+                if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
+                    p.sessions = sessions;
+                }
+            });
+        }
+        Note::Undelivered { host, session, text, images, error } => {
+            s.undelivered.set(Some(Undelivered { host, session, text, images, error }));
+        }
+        Note::ProjectDeleted { host, project } => {
+            let mut gone = Vec::new();
+            with_host(s, &host, |h| {
+                if let Some(i) = h.projects.iter().position(|p| p.project.id == project) {
+                    gone = h.projects.remove(i).sessions.into_iter().map(|x| x.id).collect();
+                }
+            });
+            if s.open.with_untracked(|o| o.as_ref().is_some_and(|(h, id)| *h == host && gone.contains(id))) {
+                s.open.set(None);
             }
-        }),
+        }
         Note::Status { host, push } => status_changed(app, clicks, &host, &push),
         Note::ProjectCreated { host, .. } if s.form_host.get_untracked().as_deref() != Some(host.as_str()) => {}
         Note::ProjectCreated { error: Some(e), .. } => s.pf_error.set(Some(e)),
@@ -250,14 +291,15 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
 fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
     let s = app.s;
     let ControlPush::StatusChanged { session, title, status, .. } = push else { return };
-    let mut prev = None;
     with_host(s, host, |h| {
         if let Some(x) = h.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|x| x.id == *session) {
-            prev = Some(x.status);
             x.title.clone_from(title);
             x.status = *status;
         }
     });
+    let mut prev = None;
+    s.statuses.update(|m| prev = m.insert((host.to_owned(), session.0.clone()), *status));
+    tracing::debug!(%host, session = %session.0, ?prev, ?status, "session status changed");
     let visible = s.open.with_untracked(|o| o.as_ref().filter(|(h, _)| h == host).map(|(_, id)| id.clone()));
     let Some(note) = prev.and_then(|p| notify_rules::decide(p, push, visible.as_ref(), gui::interact::window_active()))
     else {
@@ -544,11 +586,12 @@ fn host_list(app: &App, hosts: &[HostView]) -> Element {
         list = list.child(
             row(8.0)
                 .padding_y(4.0)
-                .child(text(h.name.clone()).font_weight(600).flex_grow(1.0).truncate(true))
-                .child(text(mark).text_size(11.0).text_color(color)),
+                .child(text(h.name.clone()).font_weight(600).flex_grow(1.0).min_width(0.0).truncate(true))
+                .child(text(mark).text_size(11.0).text_color(color).flex_shrink(0.0)),
         );
         for p in &h.projects {
             list = list.child(project_row(app, &h.name, p));
+            list = list.child(delete_confirm(app, (h.name.clone(), p.project.id.clone()), p.project.name.clone()));
             for x in &p.sessions {
                 list = list.child(session_row(app, &h.name, x));
             }
@@ -568,7 +611,8 @@ fn host_list(app: &App, hosts: &[HostView]) -> Element {
 
 fn project_row(app: &App, host: &str, p: &ProjectView) -> Div {
     let t = theme();
-    let (a, host, project) = (app.clone(), host.to_owned(), p.project.id.clone());
+    let (a, s, host, project) = (app.clone(), app.s, host.to_owned(), p.project.id.clone());
+    let key = (host.clone(), project.clone());
     row(6.0)
         .padding_left(12.0)
         .padding_top(6.0)
@@ -583,6 +627,44 @@ fn project_row(app: &App, host: &str, p: &ProjectView) -> Div {
         .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("+ session").on_click(move |_| {
             send(&a, Cmd::CreateSession { host: host.clone(), project: project.clone() });
         }))
+        .child(
+            dropdown_menu()
+                .child(dropdown_menu_trigger(button(ButtonVariant::Ghost, ButtonSize::Xs).child("⋯")))
+                .child(
+                    dropdown_menu_content().child(
+                        dropdown_menu_item("Delete project", MenuItem::default().variant(MenuItemVariant::Destructive))
+                            .on_select(move |_| s.deleting.set(Some(key.clone())))
+                            .child("Delete project…"),
+                    ),
+                ),
+        )
+}
+
+/// Asks before deleting the project `key` names: its sessions and their history go with it.
+fn delete_confirm(app: &App, key: (String, ProjectId), name: String) -> Element {
+    let t = theme();
+    let s = app.s;
+    let a = app.clone();
+    let shown = key.clone();
+    show(
+        move || s.deleting.with(|d| d.as_ref() == Some(&shown)),
+        move || {
+            let (a, key) = (a.clone(), key.clone());
+            column(6.0)
+                .padding_left(26.0)
+                .padding_y(4.0)
+                .child(text(format!("Delete “{name}” with its sessions and their history?")).text_size(12.0).text_color(t.destructive))
+                .child(
+                    row(6.0)
+                        .child(button(ButtonVariant::Destructive, ButtonSize::Xs).child("Delete").on_click(move |_| {
+                            s.deleting.set(None);
+                            send(&a, Cmd::DeleteProject { host: key.0.clone(), project: key.1.clone() });
+                        }))
+                        .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("Cancel").on_click(move |_| s.deleting.set(None))),
+                )
+        },
+    )
+    .into_element()
 }
 
 fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
@@ -604,8 +686,8 @@ fn session_row(app: &App, host: &str, x: &SessionInfo) -> Div {
         })
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
         .child(text(glyph).text_color(status_color(x.status)).text_size(12.0))
-        .child(text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() }).flex_grow(1.0).truncate(true))
-        .child(text(word).text_size(11.0).text_color(t.muted_foreground))
+        .child(text(if x.title.is_empty() { "New session".to_owned() } else { x.title.clone() }).flex_grow(1.0).min_width(0.0).truncate(true))
+        .child(text(word).text_size(11.0).text_color(t.muted_foreground).flex_shrink(0.0))
 }
 
 fn project_form(app: App) -> Element {
@@ -707,7 +789,7 @@ fn folder_picker(app: App) -> Element {
                 .padding_y(3.0)
                 .radius(4.0)
                 .cursor(Cursor::Pointer)
-                .child(mono(label).text_size(12.0).truncate(true))
+                .child(mono(label).text_size(12.0).flex_grow(1.0).min_width(0.0).truncate(true))
                 .on_click(move |_| use_folder(s, &path))
         };
         if !f.recent.is_empty() {
@@ -1042,6 +1124,7 @@ fn composer(app: App) -> Element {
     let s = app.s;
     let stop = app.clone();
     let paste = app.clone();
+    let retry = app.clone();
     column(6.0)
         .padding_x(20.0)
         .padding_y(12.0)
@@ -1052,6 +1135,10 @@ fn composer(app: App) -> Element {
                     .child(text_bound(move || s.attach_error.get().unwrap_or_default()).text_size(12.0).text_color(theme().destructive).flex_grow(1.0))
                     .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("Dismiss").on_click(move |_| s.attach_error.set(None)))
             },
+        ))
+        .child(show(
+            move || s.undelivered.with(|u| u.as_ref().is_some_and(|u| s.open.with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone()))))),
+            move || undelivered_row(&retry),
         ))
         .child(
             prompt_input(
@@ -1067,7 +1154,8 @@ fn composer(app: App) -> Element {
                         if text.is_empty() && images.is_empty() {
                             return;
                         }
-                        send_open(&app, |session| Request::Prompt { session, text, images });
+                        let Some((host, session)) = s.open.get_untracked() else { return };
+                        send_prompt(&app, Undelivered { host, session, text, images, error: String::new() });
                         gui::batch(|| {
                             s.composer.set(String::new());
                             s.attached.set(Vec::new());
@@ -1081,6 +1169,49 @@ fn composer(app: App) -> Element {
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
         )
         .into_element()
+}
+
+/// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with
+/// nothing on screen, so it stays undelivered at once, offered for a retry.
+fn send_prompt(app: &App, p: Undelivered) {
+    let s = app.s;
+    let up = s.hosts.with_untracked(|hs| hs.iter().any(|h| h.name == p.host && h.up));
+    if up {
+        s.undelivered.set(None);
+        send(app, Cmd::Prompt { host: p.host, session: p.session, text: p.text, images: p.images });
+    } else {
+        let error = format!("{} is not connected", p.host);
+        s.undelivered.set(Some(Undelivered { error, ..p }));
+    }
+}
+
+/// The prompt that did not reach its host: its text, why, and a retry that sends it again as it was.
+fn undelivered_row(app: &App) -> Div {
+    let t = theme();
+    let s = app.s;
+    let a = app.clone();
+    row(8.0)
+        .padding(8.0)
+        .radius(8.0)
+        .border(1.0)
+        .border_color(t.destructive)
+        .child(
+            column(2.0)
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .child(
+                    text_bound(move || s.undelivered.with(|u| u.as_ref().map(|u| format!("Not delivered: {}", u.error)).unwrap_or_default()))
+                        .text_size(12.0)
+                        .text_color(t.destructive),
+                )
+                .child(text_bound(move || s.undelivered.with(|u| u.as_ref().map(|u| u.text.clone()).unwrap_or_default())).truncate(true)),
+        )
+        .child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Retry").on_click(move |_| {
+            if let Some(u) = s.undelivered.get_untracked() {
+                send_prompt(&a, u);
+            }
+        }))
+        .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("Dismiss").on_click(move |_| s.undelivered.set(None)))
 }
 
 // ── items ────────────────────────────────────────────────────────────────────
@@ -1421,19 +1552,38 @@ mod tests {
 
     use super::*;
 
-    /// Drives the real window headless (no window, no focus taken) against a host's socket, for development:
-    /// `COVE_HOST_SOCKET=… COVE_SCRIPT=<file> cargo test -p cove headless -- --ignored --nocapture`. Each script
-    /// line is a devtools command (`click`, `find`, `screenshot PATH`…), or `sleep MS`: real time for the
-    /// network to answer, then a frame.
+    /// Drives the real window headless (no window, no focus taken), for development:
+    /// `COVE_SCRIPT=<file> [COVE_HOST_SOCKET=…] cargo test -p cove headless -- --ignored --nocapture`. It follows the
+    /// script file as lines are appended, drawing a frame every 300 ms meanwhile so network news shows. Each line is
+    /// a devtools command (`click`, `find`, `screenshot PATH`…), `sleep MS` (real time, then a frame), or `quit`.
     #[test]
     #[ignore = "needs a running cove-host"]
     fn headless() {
-        let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
         let socket = std::env::var_os("COVE_HOST_SOCKET").map(PathBuf::from);
-        let script = std::fs::read_to_string(std::env::var("COVE_SCRIPT").unwrap()).unwrap();
-        let scenario = gui::app::Scenario::measuring(setup(socket), 1280, 852, 1.0).unwrap();
+        let path = std::env::var("COVE_SCRIPT").unwrap();
+        let mut scenario = gui::app::Scenario::measuring(setup(socket), 1280, 852, 1.0).unwrap();
+        // COVE_WINDOW_INACTIVE: the window starts without the keyboard focus, as cove.app opened in the background.
+        if std::env::var_os("COVE_WINDOW_INACTIVE").is_some() {
+            scenario.set_window_active(false);
+        }
         let mut session = gui::devtools::Session::new(scenario).unwrap();
-        for line in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut done = 0;
+        loop {
+            let script = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = script.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let Some(line) = lines.get(done).copied() else {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = session.run("frame");
+                continue;
+            };
+            done += 1;
+            if line == "quit" {
+                return;
+            }
             if let Some(ms) = line.strip_prefix("sleep ") {
                 std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
                 let _ = session.run("frame");
