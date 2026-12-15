@@ -238,15 +238,17 @@ fn header(app: &App) -> Div {
     let t = theme();
     let s = app.s;
     let stop_app = app.clone();
-    column(6.0)
-        .padding_x(24.0)
-        .padding_y(12.0)
+    column(4.0)
+        .padding_x(20.0)
+        .padding_y(8.0)
         .border_bottom(1.0)
         .border_color(t.border)
         .child(
-            row(12.0)
+            // One line: the title, then where it runs, muted; the path gives way first.
+            row(10.0)
+                .min_height(28.0)
                 .child(
-                    column(2.0)
+                    row(10.0)
                         .flex_grow(1.0)
                         .min_width(0.0)
                         .child(
@@ -257,7 +259,9 @@ fn header(app: &App) -> Div {
                                     .unwrap_or_else(|| "New session".to_owned())
                             })
                             .font_weight(600)
-                            .text_size(15.0)
+                            .text_size(13.0)
+                            .flex_shrink(0.0)
+                            .max_width(pct(60.0))
                             .truncate(true),
                         )
                         .child(
