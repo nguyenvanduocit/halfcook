@@ -29,7 +29,13 @@ fn main() -> std::process::ExitCode {
     // Closing the window hides it and cove runs on, so notifications keep coming; a click on the Dock icon
     // shows it again, ⌘Q quits.
     let hooks = gui::window::WindowHooks { close: gui::window::CloseAction::Hide, ..Default::default() };
-    match gui::run_until_closed_with("cove", move || app::setup(local), gui::RunOptions::default(), hooks) {
+    // shadcn-rs telemetry to Datadog; `GUI_TELEMETRY=off` switches it off. Dropped after the window closes so the
+    // last logs are sent.
+    let telemetry = shadcn::telemetry::Telemetry::start(shadcn::telemetry::Config::for_app(gui::field::app!()));
+    let options = telemetry.attach(gui::RunOptions::default());
+    let result = gui::run_until_closed_with("cove", move || app::setup(local), options, hooks);
+    drop(telemetry);
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(%e, "the window could not run");
