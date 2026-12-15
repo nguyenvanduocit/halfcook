@@ -2,8 +2,10 @@
 //!
 //! A task, not a service: `claude` needs the user's own login (profile, credentials, PATH), which a
 //! service account does not have. The task runs as the current user, starts at their logon, needs no
-//! administrator rights, and fires again every few minutes so a daemon that died comes back (the
-//! repetition is ignored while one is running), the way launchd's `KeepAlive` restarts it.
+//! administrator rights, and a time trigger fires every 5 minutes so a daemon that died comes back (a
+//! start is ignored while one is running), the way launchd's `KeepAlive` restarts it. The repetition
+//! sits on its own trigger because a logon trigger's repetition only begins at a logon, and Task
+//! Scheduler does not count a crashed or killed process as a failure to restart.
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,7 +46,7 @@ fn conhost() -> PathBuf {
 }
 
 /// The task definition: run `exe --state-dir <state> run --log-file <log>` hidden, at `user`'s logon
-/// and every 5 minutes after it unless already running, with no time limit and restart on failure.
+/// and every 5 minutes (while they are logged on) unless already running, with no time limit.
 #[must_use]
 pub fn task_xml(user: &str, conhost: &Path, exe: &Path, state_dir: &Path, log: &Path) -> String {
     let args = format!(
@@ -61,13 +63,17 @@ pub fn task_xml(user: &str, conhost: &Path, exe: &Path, state_dir: &Path, log: &
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+    <TimeTrigger>
       <Repetition>
         <Interval>PT5M</Interval>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
+      <StartBoundary>2020-01-01T00:00:00</StartBoundary>
       <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
-    </LogonTrigger>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -301,6 +307,7 @@ mod tests {
         ));
         assert!(x.contains(r"<UserId>PC\me</UserId>"));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(x.contains("<TimeTrigger>\n      <Repetition>\n        <Interval>PT5M</Interval>"));
         assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
     }
 
