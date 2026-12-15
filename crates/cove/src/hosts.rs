@@ -31,13 +31,16 @@ impl Remembered {
     /// Adds a host once; returns whether it was new.
     pub fn add_host(&mut self, name: &str) -> bool {
         let name = name.trim();
-        if name.is_empty() || self.hosts.iter().any(|h| h == name) {
+        if name.is_empty() || name == THIS_MAC || self.hosts.iter().any(|h| h == name) {
             return false;
         }
         self.hosts.push(name.to_owned());
         true
     }
 }
+
+/// The host on this Mac, reached through its unix socket. Always listed, never stored.
+pub const THIS_MAC: &str = "This Mac";
 
 /// The client's state directory.
 #[must_use]

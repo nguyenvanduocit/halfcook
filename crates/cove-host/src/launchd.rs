@@ -7,7 +7,7 @@ pub const LABEL: &str = "dev.cove.host";
 
 /// The agent's property list: run `exe run` at login and restart it when it exits.
 #[must_use]
-pub fn plist(exe: &Path, state_dir: &Path, log: &Path) -> String {
+pub fn plist(exe: &Path, state_dir: &Path, log: &Path, no_tailnet: bool) -> String {
     let esc = |p: &Path| {
         p.to_string_lossy()
             .replace('&', "&amp;")
@@ -21,7 +21,7 @@ pub fn plist(exe: &Path, state_dir: &Path, log: &Path) -> String {
 <dict>
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>{exe}</string><string>--state-dir</string><string>{state}</string><string>run</string></array>
+  <array><string>{exe}</string><string>--state-dir</string><string>{state}</string><string>run</string>{flag}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>{log}</string>
@@ -32,6 +32,7 @@ pub fn plist(exe: &Path, state_dir: &Path, log: &Path) -> String {
         exe = esc(exe),
         state = esc(state_dir),
         log = esc(log),
+        flag = if no_tailnet { "<string>--no-tailnet</string>" } else { "" },
     )
 }
 
@@ -63,7 +64,7 @@ fn launchctl(args: &[&str]) -> io::Result<()> {
 }
 
 /// Writes the agent for this executable and (re)loads it. Returns the plist path.
-pub fn install(state_dir: &Path) -> io::Result<PathBuf> {
+pub fn install(state_dir: &Path, no_tailnet: bool) -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let path = plist_path()?;
     if let Some(dir) = path.parent() {
@@ -72,7 +73,7 @@ pub fn install(state_dir: &Path) -> io::Result<PathBuf> {
     std::fs::create_dir_all(state_dir)?;
     std::fs::write(
         &path,
-        plist(&exe, state_dir, &state_dir.join("cove-host.log")),
+        plist(&exe, state_dir, &state_dir.join("cove-host.log"), no_tailnet),
     )?;
     let domain = domain()?;
     // Not loaded yet is fine.
@@ -96,8 +97,15 @@ mod tests {
             "/a b/cove-host".as_ref(),
             "/s&t".as_ref(),
             "/s&t/cove-host.log".as_ref(),
+            false,
         );
-        assert!(p.contains("<string>/a b/cove-host</string><string>--state-dir</string><string>/s&amp;t</string><string>run</string>"));
+        assert!(p.contains("<string>/a b/cove-host</string><string>--state-dir</string><string>/s&amp;t</string><string>run</string></array>"));
         assert!(p.contains("<key>KeepAlive</key><true/>"));
+    }
+
+    #[test]
+    fn plist_can_serve_the_socket_only() {
+        let p = super::plist("/x".as_ref(), "/s".as_ref(), "/s/l".as_ref(), true);
+        assert!(p.contains("<string>run</string><string>--no-tailnet</string></array>"));
     }
 }

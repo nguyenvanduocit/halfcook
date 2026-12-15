@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cove_net::{AuthState, Dialer, Node, Resilient};
+
+use crate::hosts::THIS_MAC;
 use cove_proto::{
     AttachFrom, ControlPush, ImageId, ImageInput, Project, ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo,
 };
@@ -88,8 +90,9 @@ pub struct Folders {
 
 type Notify = Arc<dyn Fn(Note) + Send + Sync>;
 
-/// Starts the network thread. `local`: the unix socket of a host on this machine (dev and tests), used instead
-/// of Tailscale as the one host `local`.
+/// Starts the network thread. The host on this Mac is always reached through its unix socket, as
+/// `THIS_MAC`; `hosts` are reached over Tailscale. `local` replaces the socket path and turns Tailscale off
+/// (development and tests).
 pub fn start(
     local: Option<PathBuf>,
     hosts: Vec<String>,
@@ -118,27 +121,44 @@ struct Net {
 
 async fn run(local: Option<PathBuf>, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
     let mut net = Net { notify: notify.clone(), hosts: HashMap::new(), attached: None };
-    let dial: Box<dyn Fn(&str) -> Dialer + Send> = match local {
+    // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
+    let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
+    let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
+    match local {
         Some(socket) => {
             notify(Note::SignIn(SignIn::Local));
-            Box::new(move |_| Dialer::Unix(socket.clone()))
+            net.connect(THIS_MAC, Dialer::Unix(socket));
+            waiting.clear();
         }
-        None => match sign_in(&notify).await {
-            Some(node) => Box::new(move |h| Dialer::Tailnet(node.clone(), h.to_owned())),
-            None => return,
-        },
-    };
-    for h in hosts {
-        net.connect(&h, dial(&h));
+        None => {
+            net.connect(THIS_MAC, Dialer::Unix(cove_net::host_socket(&cove_net::default_host_dir())));
+            let n = notify.clone();
+            tokio::spawn(async move {
+                if let Some(node) = sign_in(&n).await {
+                    let _ = node_tx.send(node);
+                }
+            });
+        }
     }
-    while let Some(cmd) = rx.recv().await {
-        if let Cmd::AddHost(h) = &cmd {
-            if !net.hosts.contains_key(h) {
-                net.connect(h, dial(h));
+    let mut node: Option<Arc<Node>> = None;
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => match cmd {
+                None => return,
+                Some(Cmd::AddHost(h)) => match &node {
+                    _ if net.hosts.contains_key(&h) || h == THIS_MAC => {}
+                    Some(n) => net.connect(&h, Dialer::Tailnet(n.clone(), h.clone())),
+                    None => waiting.push(h),
+                },
+                Some(cmd) => net.handle(cmd),
+            },
+            Some(n) = node_rx.recv() => {
+                for h in waiting.drain(..) {
+                    net.connect(&h, Dialer::Tailnet(n.clone(), h.clone()));
+                }
+                node = Some(n);
             }
-            continue;
         }
-        net.handle(cmd);
     }
 }
 

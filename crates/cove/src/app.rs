@@ -24,7 +24,7 @@ use shadcn::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::diff::{FileDiff, Line, ToolBody};
-use crate::hosts::{Remembered, state_dir};
+use crate::hosts::{Remembered, THIS_MAC, state_dir};
 use crate::attach_images::{self, Attached};
 use crate::net::{Cmd, Folders, Note, SignIn};
 use crate::notify_rules;
@@ -151,7 +151,8 @@ pub fn setup(local: Option<PathBuf>) -> impl FnOnce() -> Element + Clone + 'stat
 fn start(local: Option<PathBuf>) -> App {
     let path = state_dir().join(if local.is_some() { "dev-hosts.json" } else { "hosts.json" });
     let remembered = Remembered::load(&path);
-    let names: Vec<String> = if local.is_some() { vec!["local".to_owned()] } else { remembered.hosts.clone() };
+    let tailnet = if local.is_some() { &[][..] } else { &remembered.hosts[..] };
+    let names: Vec<String> = std::iter::once(THIS_MAC.to_owned()).chain(tailnet.iter().cloned()).collect();
     let last = remembered.last_session.clone().filter(|(h, _)| names.contains(h));
     let s = State {
         remembered: Signal::new(remembered),
@@ -489,60 +490,13 @@ fn status_color(status: SessionStatus) -> Color {
 
 fn root(app: App) -> Element {
     let t = theme();
-    let sign_in = app.s.sign_in;
     div()
         .size(pct(100.0))
         .display(Display::Flex)
         .background(t.background)
         .text_color(t.foreground)
         .text_size(14.0)
-        .child(dynamic_view(
-            move || matches!(sign_in.get(), SignIn::Local | SignIn::Authorized(_)),
-            move |ready| if *ready { workspace(app.clone()) } else { sign_in_screen(app.clone()) },
-        ))
-        .into_element()
-}
-
-fn sign_in_screen(app: App) -> Element {
-    let t = theme();
-    let state = app.s.sign_in;
-    div()
-        .size(pct(100.0))
-        .display(Display::Flex)
-        .align_items(Align::Center)
-        .justify_content(Justify::Center)
-        .child(
-            column(12.0)
-                .width(440.0)
-                .padding(24.0)
-                .border(1.0)
-                .border_color(t.border)
-                .radius(12.0)
-                .child(text("cove").text_size(20.0).font_weight(600))
-                .child(
-                    text_bound(move || match state.get() {
-                        SignIn::Starting(n) if n.is_empty() => "Starting…".to_owned(),
-                        SignIn::Starting(n) => format!("Starting this Mac's Tailscale node {n}…"),
-                        SignIn::NeedsLogin { node, .. } => format!(
-                            "{node} is not signed in to your tailnet. Open the sign-in page and sign in; cove continues by itself."
-                        ),
-                        SignIn::Failed(e) => format!("Tailscale: {e}"),
-                        SignIn::Authorized(_) | SignIn::Local => "Signed in.".to_owned(),
-                    })
-                    .text_color(t.muted_foreground),
-                )
-                .child(show(
-                    move || matches!(state.get(), SignIn::NeedsLogin { .. }),
-                    move || {
-                        let app = app.clone();
-                        button(ButtonVariant::Default, ButtonSize::Default).child("Open sign-in page").on_click(move |_| {
-                            if let SignIn::NeedsLogin { url, .. } = state.get_untracked() {
-                                open_url(&app, &url);
-                            }
-                        })
-                    },
-                )),
-        )
+        .child(workspace(app))
         .into_element()
 }
 
@@ -600,16 +554,7 @@ fn sidebar(app: App) -> Element {
         )
         .child(project_form(app.clone()))
         .child(host_form(app.clone()))
-        .child(
-            text_bound(move || match s.sign_in.get() {
-                SignIn::Local => "● local host (COVE_HOST_SOCKET)".to_owned(),
-                SignIn::Authorized(n) => format!("● signed in as {n}"),
-                _ => "○ not signed in".to_owned(),
-            })
-            .text_size(12.0)
-            .text_color(Color::hex(GREEN))
-            .padding(10.0),
-        )
+        .child(sign_in_status(app.clone()))
         .into_element()
 }
 
@@ -879,6 +824,38 @@ fn folder_picker(app: App) -> Element {
             .into_element()
     })
     .into_element()
+}
+
+/// This Mac's Tailscale sign-in, under the host list: the host on this Mac works without it.
+fn sign_in_status(app: App) -> Element {
+    let t = theme();
+    let state = app.s.sign_in;
+    column(6.0)
+        .padding(10.0)
+        .child(
+            text_bound(move || match state.get() {
+                SignIn::Local => "● local host (COVE_HOST_SOCKET)".to_owned(),
+                SignIn::Authorized(n) => format!("● signed in as {n}"),
+                SignIn::Starting(n) if n.is_empty() => "○ starting Tailscale…".to_owned(),
+                SignIn::Starting(n) => format!("○ starting Tailscale node {n}…"),
+                SignIn::NeedsLogin { node, .. } => format!("○ {node} is not signed in to your tailnet"),
+                SignIn::Failed(e) => format!("○ Tailscale: {e}"),
+            })
+            .text_size(12.0)
+            .text_color(t.muted_foreground),
+        )
+        .child(show(
+            move || matches!(state.get(), SignIn::NeedsLogin { .. }),
+            move || {
+                let app = app.clone();
+                button(ButtonVariant::Outline, ButtonSize::Sm).child("Sign in to Tailscale").on_click(move |_| {
+                    if let SignIn::NeedsLogin { url, .. } = state.get_untracked() {
+                        open_url(&app, &url);
+                    }
+                })
+            },
+        ))
+        .into_element()
 }
 
 fn host_form(app: App) -> Element {

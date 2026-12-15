@@ -20,6 +20,19 @@ pub const DATA_PROTOCOL: &str = "cove.data.events.v1";
 /// Port of the tailnet listener.
 pub const PORT: u16 = 7443;
 
+/// The host's default state directory: `~/Library/Application Support/cove/host`.
+#[must_use]
+pub fn default_host_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    home.join("Library/Application Support/cove/host")
+}
+
+/// The host's control socket under its state directory.
+#[must_use]
+pub fn host_socket(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("cove.sock")
+}
+
 /// Who is on the other end of a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Caller {

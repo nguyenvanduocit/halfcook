@@ -44,7 +44,7 @@ pub enum DaemonError {
 /// Path of the local control socket under `state_dir`.
 #[must_use]
 pub fn socket_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("cove.sock")
+    cove_net::host_socket(state_dir)
 }
 
 /// The line `cove-host status` and the README show about Tailscale key expiry.

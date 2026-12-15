@@ -47,7 +47,11 @@ enum Cmd {
     /// Sign the host's tailnet node out and forget its keys.
     Logout,
     /// Install and start the LaunchAgent.
-    Install,
+    Install {
+        /// Serve the unix socket only: cove on this Mac reaches it, other machines do not.
+        #[arg(long)]
+        no_tailnet: bool,
+    },
     /// Restart the daemon so it captures the login-shell environment again.
     Reload,
     /// Start Claude Code in a project the way cove does and print what it loaded.
@@ -55,10 +59,7 @@ enum Cmd {
 }
 
 fn default_state_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join("Library/Application Support/cove/host")
+    cove_net::default_host_dir()
 }
 
 /// This machine's name: the macOS local host name, else `hostname -s`.
@@ -94,7 +95,7 @@ pub async fn main() -> ExitCode {
         Cmd::Logout => node_call(&state, Request::NodeLogout)
             .await
             .map(|n| print_node(&n)),
-        Cmd::Install => crate::launchd::install(&state)
+        Cmd::Install { no_tailnet } => crate::launchd::install(&state, no_tailnet)
             .map(|p| {
                 println!(
                     "installed {} and started cove-host\n{}",
