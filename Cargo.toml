@@ -37,3 +37,9 @@ inherits = "release"
 opt-level = 1
 codegen-units = 256
 incremental = true
+
+# tailscale-rs with Windows' WSAECONNRESET (10054) on UDP receive skipped instead of ending the receive
+# stream; without it the direct transport dies and a Windows host drops off the tailnet while its process
+# keeps running. Remove once upstream has the fix.
+[patch."https://github.com/tailscale/tailscale-rs"]
+tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "1a32fe7f2af7d6009fd596cba38e037dceda667c" }
