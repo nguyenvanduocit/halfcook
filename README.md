@@ -15,6 +15,7 @@ On the host machine (Apple silicon macOS):
 cargo build --release -p cove-host
 mkdir -p ~/cove-bin && cp target/release/cove-host ~/cove-bin/
 ~/cove-bin/cove-host install     # LaunchAgent dev.cove.host, starts at login
+# On the Mac that runs the app, `cove-host install --no-tailnet` serves only that app ("This Mac").
 ~/cove-bin/cove-host status      # prints a sign-in link the first time
 ```
 
