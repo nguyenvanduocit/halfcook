@@ -39,6 +39,8 @@ impl RealLauncher {
 impl Launcher for RealLauncher {
     async fn launch(&self, mut opts: SessionOptions) -> Result<Session, LaunchError> {
         opts.binary = self.binary.clone();
+        // Lets a client switch a running session to `bypassPermissions`; every session still starts in the mode asked.
+        opts.extra_args.push("--allow-dangerously-skip-permissions".to_owned());
         Session::spawn(opts, Initialize::default())
             .await
             .map_err(|e| LaunchError(e.to_string()))
