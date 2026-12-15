@@ -1,5 +1,6 @@
 //! The host daemon: answers cove requests over the unix socket and the tailnet.
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -17,6 +18,7 @@ use tokio::task::JoinHandle;
 use crate::eventlog::EventLog;
 use crate::images::ImageStore;
 use crate::launcher::Launcher;
+use crate::peers::{Discovery, Peers};
 use crate::procscan::ProcScan;
 use crate::session::{HostCtx, SessionError, SessionHandle};
 use crate::store::{Store, StoreError};
@@ -31,6 +33,10 @@ pub struct DaemonConfig {
     pub host_name: String,
     /// Tailscale node name (`cove-host-<machine>`); `None` serves the unix socket only.
     pub node_name: Option<String>,
+    /// Where the other cove hosts come from.
+    pub discovery: Discovery,
+    /// Loopback address of the agents' MCP endpoint; `None` serves none and gives sessions no MCP server.
+    pub mcp_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +73,8 @@ pub struct Daemon {
     ctx: Arc<HostCtx>,
     state_dir: PathBuf,
     node_name: Option<String>,
+    host_name: String,
+    peers: Peers,
     sessions: Mutex<HashMap<SessionId, SessionHandle>>,
     tailnet: tokio::sync::Mutex<Tailnet>,
 }
@@ -78,6 +86,12 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
+    /// The agent operations of this daemon (what its MCP tools run).
+    #[must_use]
+    pub fn agents(&self) -> crate::agents::Agents {
+        crate::agents::Agents::new(Arc::downgrade(&self.daemon))
+    }
+
     pub async fn stop(self) {
         self.server.stop();
         self.daemon.stop_tailnet().await;
@@ -101,7 +115,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         procscan: cfg.procscan,
         env: cfg.env,
         idle: cfg.idle,
-        host_name: cfg.host_name,
+        host_name: cfg.host_name.clone(),
         pushes,
     });
     let daemon = Arc::new_cyclic(|me| Daemon {
@@ -109,6 +123,8 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         ctx,
         state_dir: cfg.state_dir.clone(),
         node_name: cfg.node_name,
+        host_name: cfg.host_name,
+        peers: Peers::new(cfg.discovery),
         sessions: Mutex::new(HashMap::new()),
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
     });
@@ -209,6 +225,27 @@ impl Daemon {
             .get(id)
             .cloned()
             .ok_or_else(|| error(ErrorCode::NotFound, format!("session {id} not found")))
+    }
+
+    /// This host's name in agent addresses: the name control assigned to the node when it is up,
+    /// else the requested node name, else the machine name.
+    pub(crate) async fn self_name(&self) -> String {
+        if let Some(node) = self.node().await
+            && let Ok(name) = node.assigned_name().await
+        {
+            return name;
+        }
+        self.node_name
+            .clone()
+            .unwrap_or_else(|| self.host_name.clone())
+    }
+
+    pub(crate) async fn node(&self) -> Option<Arc<Node>> {
+        self.tailnet.lock().await.node.clone()
+    }
+
+    pub(crate) fn peers(&self) -> &Peers {
+        &self.peers
     }
 
     fn push(&self, push: ControlPush) {
@@ -361,7 +398,11 @@ impl Daemon {
         }
     }
 
-    async fn dispatch(&self, caller: &Caller, req: Request) -> Result<Response, Response> {
+    pub(crate) async fn dispatch(
+        &self,
+        caller: &Caller,
+        req: Request,
+    ) -> Result<Response, Response> {
         let by = caller.name();
         Ok(match req {
             Request::Hello { .. } => Response::Ok,

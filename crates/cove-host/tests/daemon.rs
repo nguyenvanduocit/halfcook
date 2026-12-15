@@ -53,6 +53,8 @@ async fn start(state: &Path, sim: &Simulator) -> DaemonHandle {
         idle: Duration::from_secs(3600),
         host_name: "testhost".into(),
         node_name: None,
+        discovery: cove_host::peers::Discovery::Fixed(vec![]),
+        mcp_addr: None,
     })
     .await
     .unwrap()

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accounts;
+pub mod agents;
 pub mod cli;
 pub mod daemon;
 pub mod deliver;
@@ -13,6 +14,7 @@ pub mod images;
 pub mod launchd;
 pub mod launcher;
 pub mod mapping;
+pub mod peers;
 pub mod procscan;
 #[cfg(windows)]
 pub mod schtask;

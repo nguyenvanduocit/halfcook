@@ -235,6 +235,12 @@ async fn serve(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), 
         idle: Duration::from_secs(idle_minutes.saturating_mul(60)),
         host_name: machine_name(),
         node_name: (!no_tailnet).then(node_name),
+        discovery: if no_tailnet {
+            crate::peers::Discovery::Fixed(vec![])
+        } else {
+            crate::peers::Discovery::Tailnet
+        },
+        mcp_addr: Some(crate::agents::MCP_ADDR),
     };
     crate::daemon::run(cfg).await.map_err(|e| e.to_string())
 }
