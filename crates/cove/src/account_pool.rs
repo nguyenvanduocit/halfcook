@@ -131,9 +131,9 @@ pub(crate) fn panel(s: State, host_name: String, isolated: bool) -> Div {
                 }
                 if let Some((target, id)) = active
                     && target == host
-                    && seats.iter().any(|x| x.id == *id)
+                    && let Some(seat) = filtered.iter().find(|x| x.id == *id)
                 {
-                    body = body.child(setup(host, id, platform, isolated, selected));
+                    body = body.child(setup(host, seat, platform, isolated, selected));
                 }
                 let mut list = column(0.0)
                     .max_height(312.0)
@@ -183,7 +183,9 @@ pub(crate) fn panel(s: State, host_name: String, isolated: bool) -> Div {
         ))
 }
 
-fn setup(host: &str, id: &str, platform: &str, isolated: bool, selected: Signal<Option<(String, String)>>) -> Element {
+fn setup(host: &str, seat: &Seat, platform: &str, isolated: bool, selected: Signal<Option<(String, String)>>) -> Element {
+    let id = seat.id.as_str();
+    let title = if seat.label.is_empty() { id } else { seat.label.as_str() };
     let mut box_view = column(10.0)
         .padding(14.0)
         .border(1.0)
@@ -192,7 +194,7 @@ fn setup(host: &str, id: &str, platform: &str, isolated: bool, selected: Signal<
         .child(
             row(8.0)
                 .child(
-                    text(format!("Set up {id}"))
+                    text(format!("Set up {title}"))
                         .text_size(13.0)
                         .font_weight(600)
                         .flex_grow(1.0)

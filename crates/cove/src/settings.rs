@@ -76,7 +76,9 @@ fn host_page(s: State, host: &str, page: gui::Signal<Option<String>>, isolated: 
                 let Some(h) = hs.iter().find(|h| h.name == name && h.up) else { return "Disconnected".to_owned() };
                 let os = match h.platform.as_str() { "macos" => "macOS", "windows" => "Windows", _ => "Cove host" };
                 let sessions: usize = h.projects.iter().map(|p| p.sessions.len()).sum();
-                format!("Connected · {os} · {} projects · {sessions} sessions", h.projects.len())
+                let project_unit = if h.projects.len() == 1 { "project" } else { "projects" };
+                let session_unit = if sessions == 1 { "session" } else { "sessions" };
+                format!("Connected · {os} · {} {project_unit} · {sessions} {session_unit}", h.projects.len())
             })).text_size(13.0).text_color(theme().muted_foreground)))
         .child(crate::account_pool::panel(s, host.to_owned(), isolated))
         .into_element()
