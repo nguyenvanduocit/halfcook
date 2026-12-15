@@ -11,6 +11,12 @@ use cove_proto::{
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
+use futures_util::future::join_all;
+use query::{
+    Archived, HostFailure, Page, PageRequest, ProjectEntry, ProjectQuery, SessionEntry,
+    SessionQuery,
+};
+
 use crate::daemon::Daemon;
 use crate::peers::REACH_TIMEOUT;
 
@@ -39,6 +45,7 @@ impl AgentError {
     }
 }
 
+pub mod query;
 mod render;
 
 /// One cove host as `hosts` lists it.
@@ -86,6 +93,20 @@ fn session_of(addr: &AgentAddr) -> Result<SessionId, AgentError> {
     addr.session
         .clone()
         .ok_or_else(|| AgentError::BadInput(format!("{addr} names a host, not a session")))
+}
+
+fn paged<T>(
+    items: Vec<T>,
+    req: &PageRequest,
+    failed_hosts: Vec<HostFailure>,
+) -> Result<Page<T>, AgentError> {
+    let (items, total, next_cursor) = query::page(items, req).map_err(AgentError::BadInput)?;
+    Ok(Page {
+        items,
+        total,
+        next_cursor,
+        failed_hosts,
+    })
 }
 
 fn unexpected(r: &Response) -> AgentError {
@@ -188,50 +209,172 @@ impl Agents {
                 }
             }
         });
-        out.extend(futures_util::future::join_all(probes).await);
+        out.extend(join_all(probes).await);
         Ok(out)
     }
 
-    pub async fn projects(&self, host: &str) -> Result<Vec<Project>, AgentError> {
+    /// Hosts a listing covers: `hosts` when given, else this host and every discovered one.
+    async fn targets(&self, hosts: &[String]) -> Result<Vec<String>, AgentError> {
+        if !hosts.is_empty() {
+            let mut hosts = hosts.to_vec();
+            hosts.sort();
+            hosts.dedup();
+            return Ok(hosts);
+        }
+        let d = self.daemon()?;
+        let me = d.self_name().await;
+        let node = d.node().await;
+        let others = d.peers().hosts(node.as_deref(), &me).await;
+        Ok(std::iter::once(me).chain(others).collect())
+    }
+
+    /// Runs `list` on every host at once; the hosts that failed are named, the rest still count.
+    async fn gather<T, F, Fut>(
+        &self,
+        hosts: &[String],
+        list: F,
+    ) -> Result<(Vec<T>, Vec<HostFailure>), AgentError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<Vec<T>, AgentError>>,
+    {
+        let hosts = self.targets(hosts).await?;
+        let answers = join_all(hosts.into_iter().map(|host| {
+            let listing = list(host.clone());
+            async move { (host, listing.await) }
+        }))
+        .await;
+        let (mut items, mut failed) = (vec![], vec![]);
+        for (host, answer) in answers {
+            match answer {
+                Ok(v) => items.extend(v),
+                Err(e) => failed.push(HostFailure {
+                    host,
+                    error: e.to_string(),
+                }),
+            }
+        }
+        Ok((items, failed))
+    }
+
+    async fn projects(&self, host: &str) -> Result<Vec<Project>, AgentError> {
         match self.call(host, Request::ListProjects).await? {
             Response::Projects { projects, .. } => Ok(projects),
             r => Err(unexpected(&r)),
         }
     }
 
-    /// Sessions of one project, or of every project when `project` is `None`.
-    pub async fn sessions(
+    /// The sessions of one host, of the projects in `only` (every project when empty).
+    async fn host_sessions(
         &self,
-        host: &str,
-        project: Option<ProjectId>,
+        host: String,
         include_archived: bool,
-    ) -> Result<Vec<SessionInfo>, AgentError> {
-        let projects = match project {
-            Some(p) => vec![p],
-            None => self
-                .projects(host)
-                .await?
-                .into_iter()
-                .map(|p| p.id)
-                .collect(),
-        };
+        only: &[ProjectId],
+    ) -> Result<Vec<SessionEntry>, AgentError> {
+        let projects = self
+            .projects(&host)
+            .await?
+            .into_iter()
+            .filter(|p| only.is_empty() || only.contains(&p.id));
+        let lists = join_all(projects.map(|p| {
+            let req = Request::ListSessions {
+                project: p.id.clone(),
+                include_archived,
+            };
+            let host = &host;
+            async move { (p, self.call(host, req).await) }
+        }))
+        .await;
         let mut out = vec![];
-        for project in projects {
-            match self
-                .call(
-                    host,
-                    Request::ListSessions {
-                        project,
-                        include_archived,
-                    },
-                )
-                .await?
-            {
-                Response::Sessions { sessions } => out.extend(sessions),
-                r => return Err(unexpected(&r)),
-            }
+        for (project, answer) in lists {
+            let sessions = match answer {
+                Ok(Response::Sessions { sessions }) => sessions,
+                // Deleted after it was listed.
+                Err(AgentError::NotFound(_)) => continue,
+                Ok(r) => return Err(unexpected(&r)),
+                Err(e) => return Err(e),
+            };
+            out.extend(sessions.into_iter().map(|session| {
+                SessionEntry {
+                    address: AgentAddr {
+                        host: host.clone(),
+                        session: Some(session.id.clone()),
+                    }
+                    .to_string(),
+                    host: host.clone(),
+                    project_name: project.name.clone(),
+                    session,
+                }
+            }));
         }
         Ok(out)
+    }
+
+    /// Projects of `hosts` (every host when empty) that `q` matches, one page of them.
+    pub async fn list_projects(
+        &self,
+        hosts: &[String],
+        q: &ProjectQuery,
+        page: &PageRequest,
+    ) -> Result<Page<ProjectEntry>, AgentError> {
+        let (all, failed) = self
+            .gather(hosts, |host| async move {
+                Ok(self
+                    .projects(&host)
+                    .await?
+                    .into_iter()
+                    .map(|project| ProjectEntry {
+                        host: host.clone(),
+                        project,
+                    })
+                    .collect())
+            })
+            .await?;
+        paged(query::projects(all, q), page, failed)
+    }
+
+    /// Sessions of `hosts` (every host when empty) that `q` matches, one page of them.
+    pub async fn list_sessions(
+        &self,
+        hosts: &[String],
+        q: &SessionQuery,
+        page: &PageRequest,
+    ) -> Result<Page<SessionEntry>, AgentError> {
+        let archived = q.archived != Archived::Exclude;
+        let (all, failed) = self
+            .gather(hosts, |host| {
+                self.host_sessions(host, archived, &q.projects)
+            })
+            .await?;
+        paged(query::sessions(all, q), page, failed)
+    }
+
+    pub async fn create_project(
+        &self,
+        host: &str,
+        name: &str,
+        path: &str,
+        create_dir: bool,
+    ) -> Result<ProjectEntry, AgentError> {
+        let req = Request::CreateProject {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            create_dir,
+        };
+        match self.call(host, req).await? {
+            Response::Project { project } => Ok(ProjectEntry {
+                host: host.to_owned(),
+                project,
+            }),
+            r => Err(unexpected(&r)),
+        }
+    }
+
+    /// Deletes a project and its sessions; the host refuses while one of them is busy.
+    pub async fn delete_project(&self, host: &str, project: ProjectId) -> Result<(), AgentError> {
+        self.call(host, Request::DeleteProject { project })
+            .await
+            .map(drop)
     }
 
     pub async fn create_session(
@@ -260,6 +403,34 @@ impl Agents {
         }
     }
 
+    pub async fn rename_session(&self, target: &AgentAddr, title: &str) -> Result<(), AgentError> {
+        let req = Request::RenameSession {
+            session: session_of(target)?,
+            title: title.to_owned(),
+        };
+        self.call(&target.host, req).await.map(drop)
+    }
+
+    pub async fn archive_session(
+        &self,
+        target: &AgentAddr,
+        archived: bool,
+    ) -> Result<(), AgentError> {
+        let req = Request::ArchiveSession {
+            session: session_of(target)?,
+            archived,
+        };
+        self.call(&target.host, req).await.map(drop)
+    }
+
+    /// Stops a session and deletes it with its history.
+    pub async fn delete_session(&self, target: &AgentAddr) -> Result<(), AgentError> {
+        let req = Request::DeleteSession {
+            session: session_of(target)?,
+        };
+        self.call(&target.host, req).await.map(drop)
+    }
+
     /// Queues `text` as a prompt of `to`, signed `from`. Returns once the target host accepted it.
     pub async fn send(
         &self,
@@ -278,9 +449,10 @@ impl Agents {
 
     pub async fn status(&self, target: &AgentAddr) -> Result<SessionInfo, AgentError> {
         let id = session_of(target)?;
-        self.sessions(&target.host, None, true)
+        self.host_sessions(target.host.clone(), true, &[])
             .await?
             .into_iter()
+            .map(|e| e.session)
             .find(|s| s.id == id)
             .ok_or_else(|| AgentError::NotFound(format!("session {target} not found")))
     }

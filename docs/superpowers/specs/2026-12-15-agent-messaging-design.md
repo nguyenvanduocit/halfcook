@@ -73,9 +73,13 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 |---|---|---|
 | `whoami` | own address, host, project | session state |
 | `hosts` | this host + discovered cove hosts, reachable or not | `peers` |
-| `projects(host)` | projects on a host | `ListProjects` |
-| `sessions(host, project?, include_archived?)` | sessions with title and status; all projects when `project` is omitted | `ListSessions` |
+| `list_projects(hosts?, query?, sort?, order?, limit?, cursor?)` | projects of every reachable host, filtered by host and by a substring of name or path; sorted by `host` (default), `name` or `path`; paged | `ListProjects` on each host |
+| `list_sessions(hosts?, projects?, status?, archived?, query?, sort?, order?, limit?, cursor?)` | sessions of every reachable host with address, project name, title and status; `archived` is `false` (default), `true` or `any`; `query` matches title or project name; sorted by `created_at` (default, newest first), `title`, `status` or `host`; paged | `ListProjects` + `ListSessions` on each host |
+| `create_project(host, name, path, create_dir?)` / `delete_project(host, project)` | add or remove a project on a host | `CreateProject` / `DeleteProject` |
 | `create_session(host, project, title?, mode?)` | new session, returns its address | `CreateSession` |
+| `rename_session(target, title)` | set a session's title | `RenameSession` |
+| `archive_session(target)` / `unarchive_session(target)` | hide or restore a session | `ArchiveSession` |
+| `delete_session(target)` | remove a session and its history | `DeleteSession` |
 | `send(to, text)` | deliver; returns accepted or an error | `Deliver` |
 | `status(target)` | status, title, reason | `ListSessions` |
 | `wait(target, until?, timeout_s?)` | returns when the target's status enters `until` (default: anything but `Running`) or on timeout; returns the status reached | current status, then `StatusChanged` pushes |
@@ -89,5 +93,5 @@ Use cases (user): an agent that hands work to agents on other hosts and collects
 
 - Text rendering of `result` / `transcript` (which `EventKind`s to include, how tool calls look).
 - `wait` timeout default and cap, within Claude Code's MCP tool timeout.
-- How `sessions` with no `project` fans out over `ListProjects`.
+- How the list tools fan out: every host at once; a host that fails is named in `failed_hosts` and the rest still return. Filtering, sorting and paging run on the calling host, so no wire change; the cursor is an offset into the sorted result, so a page can shift if sessions change between calls. *(my call)*
 - Logging and error wording.

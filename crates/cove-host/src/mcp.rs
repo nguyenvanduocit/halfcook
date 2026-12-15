@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
+use crate::agents::query::{Archived, LIMIT_MAX, PageRequest, ProjectQuery, SessionQuery};
 use crate::agents::{AgentError, Agents};
 
 /// MCP server name: Claude sees the tools as `mcp__cove__<tool>`.
@@ -41,6 +42,25 @@ fn opt<T: DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>, AgentE
 fn addr(args: &Value, key: &str) -> Result<AgentAddr, AgentError> {
     let s: String = arg(args, key)?;
     AgentAddr::from_str(&s).map_err(|e| AgentError::BadInput(e.to_string()))
+}
+
+/// `archived`: `false` (default) hides archived sessions, `true` keeps only them, `"any"` keeps all.
+fn archived(args: &Value) -> Result<Archived, AgentError> {
+    match args.get("archived") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(Archived::Exclude),
+        Some(Value::Bool(true)) => Ok(Archived::Only),
+        Some(Value::String(s)) if s == "any" => Ok(Archived::Include),
+        Some(v) => Err(AgentError::BadInput(format!(
+            "argument archived: expected true, false or \"any\", got {v}"
+        ))),
+    }
+}
+
+fn page_request(args: &Value) -> Result<PageRequest, AgentError> {
+    Ok(PageRequest {
+        limit: opt(args, "limit")?,
+        cursor: opt(args, "cursor")?,
+    })
 }
 
 fn out<T: Serialize>(r: Result<T, AgentError>) -> ToolResult {
@@ -81,6 +101,12 @@ where
 pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
     let host = json!({ "type": "string", "description": "A cove host name, as `hosts` lists it" });
     let target = json!({ "type": "string", "description": "A session address: <host>/<session>" });
+    let hosts = json!({ "type": "array", "items": { "type": "string" }, "description": "Only these hosts; every host when omitted" });
+    let status =
+        json!({ "type": "string", "enum": ["idle", "running", "waiting_for_user", "stopped"] });
+    let order = json!({ "type": "string", "enum": ["asc", "desc"] });
+    let limit = json!({ "type": "integer", "minimum": 1, "maximum": LIMIT_MAX });
+    let cursor = json!({ "type": "string", "description": "`next_cursor` of the previous page" });
     SdkMcpServer::new(SERVER)
         .tool(tool(
             agents,
@@ -97,23 +123,89 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
-            def("projects", "The projects of a host.", json!({ "host": host }), &["host"]),
-            |a, _, args| async move { a.projects(&arg::<String>(&args, "host")?).await },
+            def(
+                "list_projects",
+                "Projects of every cove host (or of `hosts`), with their host, id, name and path. `query` keeps those whose name or path contains it. Sorted by `sort` (host, name or path; default host) in `order` (asc or desc). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
+                json!({
+                    "hosts": hosts, "query": { "type": "string" },
+                    "sort": { "type": "string", "enum": ["host", "name", "path"] },
+                    "order": order, "limit": limit, "cursor": cursor
+                }),
+                &[],
+            ),
+            |a, _, args| async move {
+                let q = ProjectQuery {
+                    text: opt(&args, "query")?,
+                    sort: opt(&args, "sort")?.unwrap_or_default(),
+                    order: opt(&args, "order")?,
+                };
+                a.list_projects(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
+            },
         ))
         .tool(tool(
             agents,
             me,
             def(
-                "sessions",
-                "Sessions of a host with title and status; every project when `project` is omitted.",
-                json!({ "host": host, "project": { "type": "string" }, "include_archived": { "type": "boolean" } }),
-                &["host"],
+                "list_sessions",
+                "Sessions of every cove host (or of `hosts`), each with its address (<host>/<session>), project, title, status and creation time. Filters: `projects` (ids), `status`, `archived` (false: hide archived, the default; true: only archived; \"any\"), and `query` (a substring of the title or project name). Sorted by `sort` (created_at, title, status or host; default created_at) in `order` (default: newest first for created_at, asc otherwise). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
+                json!({
+                    "hosts": hosts,
+                    "projects": { "type": "array", "items": { "type": "string" } },
+                    "status": { "type": "array", "items": status },
+                    "archived": { "oneOf": [{ "type": "boolean" }, { "type": "string", "enum": ["any"] }] },
+                    "query": { "type": "string" },
+                    "sort": { "type": "string", "enum": ["created_at", "title", "status", "host"] },
+                    "order": order, "limit": limit, "cursor": cursor
+                }),
+                &[],
+            ),
+            |a, _, args| async move {
+                let q = SessionQuery {
+                    projects: opt::<Vec<String>>(&args, "projects")?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(ProjectId)
+                        .collect(),
+                    status: opt(&args, "status")?.unwrap_or_default(),
+                    archived: archived(&args)?,
+                    text: opt(&args, "query")?,
+                    sort: opt(&args, "sort")?.unwrap_or_default(),
+                    order: opt(&args, "order")?,
+                };
+                a.list_sessions(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "create_project",
+                "Adds a project on a host: a folder sessions work in. With `create_dir`, the folder is created when missing.",
+                json!({ "host": host, "name": { "type": "string" }, "path": { "type": "string" }, "create_dir": { "type": "boolean" } }),
+                &["host", "name", "path"],
             ),
             |a, _, args| async move {
                 let host: String = arg(&args, "host")?;
-                let project = opt::<String>(&args, "project")?.map(ProjectId);
-                let archived = opt::<bool>(&args, "include_archived")?.unwrap_or(false);
-                a.sessions(&host, project, archived).await
+                let name: String = arg(&args, "name")?;
+                let path: String = arg(&args, "path")?;
+                let create_dir = opt(&args, "create_dir")?.unwrap_or(false);
+                a.create_project(&host, &name, &path, create_dir).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "delete_project",
+                "Deletes a project of a host with all its sessions and their history; the folder stays. Refused while one of its sessions is running or waiting for the user.",
+                json!({ "host": host, "project": { "type": "string" } }),
+                &["host", "project"],
+            ),
+            |a, _, args| async move {
+                let host: String = arg(&args, "host")?;
+                a.delete_project(&host, ProjectId(arg(&args, "project")?))
+                    .await
+                    .map(|()| json!({ "deleted": true }))
             },
         ))
         .tool(tool(
@@ -136,6 +228,33 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                     .await
                     .map(|addr| json!({ "address": addr.to_string() }))
             },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("rename_session", "Sets a session's title.", json!({ "target": target, "title": { "type": "string" } }), &["target", "title"]),
+            |a, _, args| async move {
+                let title: String = arg(&args, "title")?;
+                a.rename_session(&addr(&args, "target")?, &title).await.map(|()| json!({ "renamed": true }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("archive_session", "Archives a session: `list_sessions` hides it unless asked. It can still be messaged and read.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.archive_session(&addr(&args, "target")?, true).await.map(|()| json!({ "archived": true })) },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("unarchive_session", "Restores an archived session.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.archive_session(&addr(&args, "target")?, false).await.map(|()| json!({ "archived": false })) },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("delete_session", "Stops a session and deletes it with its history.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.delete_session(&addr(&args, "target")?).await.map(|()| json!({ "deleted": true })) },
         ))
         .tool(tool(
             agents,
@@ -166,7 +285,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                 "Returns when the session's status is one of `until` (default: anything but running), or after `timeout_s` seconds (default 60, at most 600).",
                 json!({
                     "target": target,
-                    "until": { "type": "array", "items": { "type": "string", "enum": ["idle", "running", "waiting_for_user", "stopped"] } },
+                    "until": { "type": "array", "items": status },
                     "timeout_s": { "type": "integer", "minimum": 1 }
                 }),
                 &["target"],

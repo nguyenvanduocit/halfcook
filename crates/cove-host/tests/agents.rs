@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use claude_code_agent::simulator::{Script, Simulator, Turn};
 use claude_code_agent::{Initialize, Session, SessionOptions};
+use cove_host::agents::query::{Archived, PageRequest, ProjectQuery, SessionQuery};
 use cove_host::agents::{AgentError, Agents};
 use cove_host::daemon::{DaemonConfig, DaemonHandle};
 use cove_host::launcher::{LaunchError, Launcher};
@@ -354,4 +355,161 @@ async fn send_to_a_slow_starting_session_is_not_reported_unreachable() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     a.agents().send(&s1, &s2, "hello").await.unwrap();
+}
+
+fn all_sessions() -> SessionQuery {
+    SessionQuery {
+        archived: Archived::Include,
+        ..SessionQuery::default()
+    }
+}
+
+#[tokio::test]
+async fn list_sessions_spans_every_host() {
+    let (a, b) = pair(Script::new(), Script::new()).await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    let page = a
+        .agents()
+        .list_sessions(&[], &all_sessions(), &PageRequest::default())
+        .await
+        .unwrap();
+    let mut got: Vec<String> = page.items.iter().map(|s| s.address.clone()).collect();
+    got.sort();
+    assert_eq!(got, [s1.to_string(), s2.to_string()]);
+    assert_eq!(page.total, 2);
+    assert!(page.failed_hosts.is_empty(), "{:?}", page.failed_hosts);
+    assert!(page.items.iter().all(|s| s.project_name == "app"));
+
+    let only_b = a
+        .agents()
+        .list_sessions(&["B".into()], &all_sessions(), &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(only_b.items.len(), 1);
+    assert_eq!(only_b.items[0].address, s2.to_string());
+}
+
+#[tokio::test]
+async fn list_names_a_failed_host_and_returns_the_rest() {
+    let ghost = tempfile::tempdir().unwrap();
+    let a = host("A", ("ghost", ghost.path()), Script::new()).await;
+    let s1 = a.new_session().await;
+    let page = a
+        .agents()
+        .list_sessions(&[], &all_sessions(), &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].address, s1.to_string());
+    let failed: Vec<&str> = page.failed_hosts.iter().map(|f| f.host.as_str()).collect();
+    assert_eq!(failed, ["ghost"]);
+    let projects = a
+        .agents()
+        .list_projects(&[], &ProjectQuery::default(), &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(projects.items.len(), 1);
+    assert_eq!(projects.failed_hosts.len(), 1);
+}
+
+#[tokio::test]
+async fn manage_projects_and_sessions_on_another_host() {
+    let (a, b) = pair(Script::new(), Script::new()).await;
+    let agents = a.agents();
+    let project = agents
+        .create_project("B", "remote", b.work.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(project.host, "B");
+    let listed = agents
+        .list_projects(
+            &["B".into()],
+            &ProjectQuery::default(),
+            &PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.items, std::slice::from_ref(&project));
+
+    let s = agents
+        .create_session(
+            "B",
+            project.project.id.clone(),
+            None,
+            PermissionMode::Default,
+        )
+        .await
+        .unwrap();
+    agents.rename_session(&s, "renamed").await.unwrap();
+    assert_eq!(agents.status(&s).await.unwrap().title, "renamed");
+
+    agents.archive_session(&s, true).await.unwrap();
+    let visible = agents
+        .list_sessions(&[], &SessionQuery::default(), &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(visible.total, 0);
+    let archived = SessionQuery {
+        archived: Archived::Only,
+        ..SessionQuery::default()
+    };
+    let hidden = agents
+        .list_sessions(&[], &archived, &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(hidden.items[0].address, s.to_string());
+    agents.archive_session(&s, false).await.unwrap();
+    assert!(!agents.status(&s).await.unwrap().archived);
+
+    agents.delete_session(&s).await.unwrap();
+    let r = agents.status(&s).await;
+    assert!(matches!(r, Err(AgentError::NotFound(_))), "{r:?}");
+
+    agents
+        .delete_project("B", project.project.id.clone())
+        .await
+        .unwrap();
+    let after = agents
+        .list_projects(
+            &["B".into()],
+            &ProjectQuery::default(),
+            &PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert!(after.items.is_empty(), "{:?}", after.items);
+}
+
+#[tokio::test]
+async fn list_sessions_pages_through_every_host() {
+    let (a, b) = pair(Script::new(), Script::new()).await;
+    a.new_session().await;
+    b.new_session().await;
+    b.new_session().await;
+    let mut seen = vec![];
+    let mut cursor = None;
+    loop {
+        let page = a
+            .agents()
+            .list_sessions(
+                &[],
+                &all_sessions(),
+                &PageRequest {
+                    limit: Some(2),
+                    cursor,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        seen.extend(page.items.into_iter().map(|s| s.address));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 3);
 }

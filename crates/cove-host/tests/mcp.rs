@@ -165,15 +165,21 @@ async fn lists_all_tools() {
     assert_eq!(
         names,
         [
+            "archive_session",
+            "create_project",
             "create_session",
+            "delete_project",
+            "delete_session",
             "hosts",
             "interrupt",
-            "projects",
+            "list_projects",
+            "list_sessions",
+            "rename_session",
             "result",
             "send",
-            "sessions",
             "status",
             "transcript",
+            "unarchive_session",
             "wait",
             "whoami"
         ]
@@ -314,4 +320,46 @@ async fn a_taken_port_leaves_the_host_running() {
     .expect("the host starts without its MCP endpoint");
     assert_eq!(daemon.mcp_addr(), None);
     daemon.stop().await;
+}
+
+/// The JSON a tool returned, from its text content.
+async fn tool_value(url: &str, tool: &str, args: Value) -> Value {
+    let (code, body) = post(url, call(1, tool, args.clone())).await;
+    assert_eq!(code, 200, "{tool} {args}");
+    let result = &body.unwrap()["result"];
+    assert_ne!(result["isError"], true, "{tool} {args}: {result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn list_sessions_filters_and_pages_through_mcp() {
+    let f = fixture().await;
+    let url = format!("{}/{}", f.base, f.s1);
+    let s2 = format!("testhost/{}", f.s2);
+    tool_value(&url, "archive_session", json!({"target": s2})).await;
+
+    let visible = tool_value(&url, "list_sessions", json!({})).await;
+    assert_eq!(visible["total"], 1, "{visible}");
+    assert_eq!(visible["items"][0]["address"], format!("testhost/{}", f.s1));
+
+    let all = tool_value(
+        &url,
+        "list_sessions",
+        json!({"archived": "any", "limit": 1, "sort": "title", "order": "desc"}),
+    )
+    .await;
+    assert_eq!(all["total"], 2, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    let next = all["next_cursor"].as_str().unwrap().to_owned();
+    let rest = tool_value(
+        &url,
+        "list_sessions",
+        json!({"archived": "any", "limit": 1, "cursor": next}),
+    )
+    .await;
+    assert_eq!(rest["next_cursor"], Value::Null, "{rest}");
+
+    let (_, body) = post(&url, call(2, "list_sessions", json!({"archived": "maybe"}))).await;
+    assert_eq!(body.unwrap()["result"]["isError"], true);
+    f.daemon.stop().await;
 }
