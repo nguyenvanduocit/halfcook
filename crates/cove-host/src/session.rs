@@ -9,7 +9,7 @@ use std::time::Duration;
 use claude_code_agent::protocol::ImageSource;
 use claude_code_agent::{
     Agent, AgentEvent, AgentStream, CanUseTool, CanUseToolRequest, ContentBlock,
-    ElicitationRequest, ElicitationResponse, OnElicitation, Session, SessionOptions, ToolDecision,
+    ElicitationRequest, ElicitationResponse, OnElicitation, Session, SessionOptions, ThinkingDisplay, ToolDecision,
     UserMessage,
 };
 use cove_proto::{
@@ -712,6 +712,8 @@ impl Actor {
             resume,
             permission_mode: Some(to_sdk_mode(self.mode)),
             model: self.model.clone(),
+            // Newer models omit thinking text unless asked; cove shows it, so ask for the summary.
+            thinking_display: Some(ThinkingDisplay::Summarized),
             can_use_tool: Some(can_use_tool),
             on_elicitation: Some(on_elicitation),
             setting_sources: Some(vec!["user".into(), "project".into(), "local".into()]),

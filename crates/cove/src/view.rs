@@ -139,6 +139,8 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
         },
         EventKind::Thinking { text } => match items.last_mut() {
             Some(Item::Thinking { text: t }) => t.push_str(&text),
+            // The model may omit its thinking yet still stream an empty delta; that is no item.
+            _ if text.trim().is_empty() => {}
             _ => items.push(Item::Thinking { text }),
         },
         EventKind::ToolUse { id, name, input, .. } => {
@@ -224,6 +226,17 @@ mod tests {
 
     fn tool(id: &str) -> EventKind {
         EventKind::ToolUse { id: id.into(), name: "Task".into(), input: json!({}), server: false }
+    }
+
+    #[test]
+    fn empty_thinking_is_no_item() {
+        let thinking = |t: &str| EventKind::Thinking { text: t.into() };
+        let mut t = Transcript::default();
+        t.apply(ev(1, thinking("")));
+        t.apply(ev(2, tool("a")));
+        t.apply(ev(3, thinking("")));
+        t.apply(ev(4, thinking("Checks passed.\n\n")));
+        assert!(matches!(t.items(), [Item::Tool { .. }, Item::Thinking { text }] if text == "Checks passed.\n\n"));
     }
 
     #[test]
