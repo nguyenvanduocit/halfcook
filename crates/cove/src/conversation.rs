@@ -189,7 +189,11 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
 /// session made, and the session's details (or one of its agents) in the side panel.
 pub(crate) fn conversation(app: App, pane: Pane) -> Element {
     let st = app.s;
-    let messages = move || pane.transcript.with(|t| chat_parts::messages(t.items()));
+    let messages = move || {
+        let running = status_of(st, pane) == Some(SessionStatus::Running);
+        pane.transcript
+            .with(|t| chat_parts::messages(t.items(), running))
+    };
     let status = move || {
         if pane.transcript.with(|t| t.header().last_error.is_some()) {
             StreamStatus::Error

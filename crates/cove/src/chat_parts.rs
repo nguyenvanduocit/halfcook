@@ -19,7 +19,8 @@ pub(crate) const ERROR_PART: &str = "cove-error";
 pub(crate) const TRUNCATED_PART: &str = "cove-truncated";
 
 /// The transcript as messages: each user prompt starts one, and what follows it until the next forms one answer.
-pub(crate) fn messages(items: &[Item]) -> Vec<ChatcnMessage> {
+/// While the session is not `running`, a call with no result shows as cancelled: it will not finish.
+pub(crate) fn messages(items: &[Item], running: bool) -> Vec<ChatcnMessage> {
     let mut out: Vec<ChatcnMessage> = Vec::new();
     for item in items {
         if let Item::User { text, images } = item {
@@ -42,20 +43,20 @@ pub(crate) fn messages(items: &[Item]) -> Vec<ChatcnMessage> {
             ));
         }
         if let Some(answer) = out.last_mut() {
-            add(answer, item);
+            add(answer, item, running);
         }
     }
     out
 }
 
-fn add(answer: &mut ChatcnMessage, item: &Item) {
+fn add(answer: &mut ChatcnMessage, item: &Item, running: bool) {
     match item {
         Item::User { .. } => {}
         Item::Assistant { markdown } => answer.parts.push(ChatcnPart::text(markdown.clone())),
         Item::Thinking { text } => answer.parts.push(ChatcnPart::reasoning(text.clone())),
         Item::Tool { .. } => answer
             .parts
-            .push(ChatcnPart::Tool(Box::new(tool_part(item)))),
+            .push(ChatcnPart::Tool(Box::new(tool_part(item, running)))),
         Item::Pending { request_id, card } => {
             let ask = Approval::new(request_id.0.clone());
             if let PendingCard::Permission {
@@ -118,7 +119,7 @@ fn add(answer: &mut ChatcnMessage, item: &Item) {
 }
 
 /// A tool call; a subagent's own calls go in `output.children`, its last words in `output.summary`.
-fn tool_part(item: &Item) -> ToolPart {
+fn tool_part(item: &Item, running: bool) -> ToolPart {
     let Item::Tool {
         id,
         name,
@@ -137,6 +138,7 @@ fn tool_part(item: &Item) -> ToolPart {
         Some(_) => ToolState::OutputAvailable,
         None => ToolState::InputAvailable,
     };
+    t.cancelled = result.is_none() && !running;
     if let Some(r) = result.as_ref().filter(|r| r.is_error) {
         t.error_text = Some(text_of(&r.content));
     }
@@ -230,12 +232,12 @@ mod tests {
             text: "go".to_owned(),
             images: vec![],
         };
-        let paired = messages(&[user.clone(), tool("t1"), ask(Some("t1"))]);
+        let paired = messages(&[user.clone(), tool("t1"), ask(Some("t1"))], true);
         assert_eq!(paired.len(), 2);
         let parts = paired.last().map(|m| m.parts.clone()).unwrap_or_default();
         assert!(matches!(parts.as_slice(), [ChatcnPart::Tool(t)]
             if t.state == ToolState::ApprovalRequested && t.approval.as_ref().is_some_and(|a| a.id == "r1")));
-        let alone = messages(&[user, ask(Some("gone"))]);
+        let alone = messages(&[user, ask(Some("gone"))], true);
         let parts = alone.last().map(|m| m.parts.clone()).unwrap_or_default();
         assert!(matches!(parts.as_slice(), [ChatcnPart::Tool(t)] if t.tool_call_id == "r1"));
     }

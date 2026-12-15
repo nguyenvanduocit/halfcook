@@ -20,10 +20,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 mac-usernotifications = "0.3"
 similar = "2"
 sha2 = "0.10"
-gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "f09d70b7634158d57f8500470991999f3599515e" }
-shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "f09d70b7634158d57f8500470991999f3599515e" }
+gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "bc24568a7508287108588c90dd070c6d515facff" }
+shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "bc24568a7508287108588c90dd070c6d515facff" }
 # Only the categories cove uses (chatcn D338): the coding-agent block and what it pulls in.
-chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "f09d70b7634158d57f8500470991999f3599515e", default-features = false, features = [
+chatcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "bc24568a7508287108588c90dd070c6d515facff", default-features = false, features = [
     "blocks",
     "conversation",
     "composer",

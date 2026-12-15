@@ -11,15 +11,12 @@ use crate::app::{AMBER, App, BLUE, Pane, State, column, dot, row, send_open, sta
 use crate::conversation::{open_session_info, status_of};
 use crate::present;
 
-pub(crate) const WIDTH: f32 = 260.0;
-
 pub(crate) fn session_details(app: App, pane: Pane) -> Element {
     let (s, p) = (app.s, pane);
     let t = theme();
     column(0.0)
         .named("session-details")
-        .width(WIDTH)
-        .flex_shrink(0.0)
+        .width(pct(100.0))
         .height(pct(100.0))
         .background(t.sidebar)
         .border_left(1.0)

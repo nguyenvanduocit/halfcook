@@ -11,8 +11,6 @@ use crate::items::{Cx, item_view};
 use crate::present;
 use crate::view::Item;
 
-const WIDTH: f32 = 420.0;
-
 /// The launching tool call, compared whole to skip a redraw. Its only floats are costs, never NaN, so equality is total.
 #[derive(Debug, Clone, PartialEq)]
 struct Tool(Item);
@@ -76,8 +74,7 @@ pub(crate) fn agent_pane(app: App, pane: Pane, tool_id: String) -> Element {
     );
     column(0.0)
         .named("agent-pane")
-        .width(WIDTH)
-        .flex_shrink(0.0)
+        .width(pct(100.0))
         .height(pct(100.0))
         .background(t.background)
         .border_left(1.0)
