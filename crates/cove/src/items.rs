@@ -10,7 +10,7 @@ use gui::{Color, Div, Element, Icon, ImageSource, Signal, div, icon, image, text
 use serde_json::Value;
 use shadcn::{BadgeVariant, ButtonSize, ButtonVariant, badge, button, input, native_select, native_select_option, theme};
 
-use crate::app::{AMBER, App, BLUE, GREEN, Shot, State, VIOLET, column, mono, open_url, row, send_open};
+use crate::app::{AMBER, App, BLUE, GREEN, RED, Shot, State, VIOLET, column, mono, open_url, row, send_open};
 use crate::diff::{FileDiff, Line, ToolBody};
 use crate::present::{self, Picked};
 use crate::view::{Item, PendingCard, ToolResult};
@@ -193,7 +193,7 @@ fn tool_body(cx: &Cx, key: &str, body: &ToolBody, result: Option<&ToolResult>, c
         ToolBody::NewFile { path, text: content } => col.child(
             column(0.0)
                 .child(text(format!("new file {path}")).font_weight(600).font_family(FontFamily::GEIST_MONO).text_size(12.0))
-                .children(content.lines().take(MAX_LINES).map(|l| line_view('+', l, Some(Color::hex(0xdcfce7))))),
+                .children(content.lines().take(MAX_LINES).map(|l| line_view('+', l, Some(Color::hex(GREEN).opacity(0.15))))),
         ),
         ToolBody::Raw(v) => col.child(
             mono(present::cut(&serde_json::to_string_pretty(v).unwrap_or_default(), MAX_TOOL_TEXT))
@@ -226,8 +226,8 @@ fn diff_view(d: &FileDiff) -> Div {
         for l in h.lines.iter().take(budget) {
             col = col.child(match l {
                 Line::Context(s) => line_view(' ', s, None),
-                Line::Added(s) => line_view('+', s, Some(Color::hex(0xdcfce7))),
-                Line::Removed(s) => line_view('-', s, Some(Color::hex(0xfee2e2))),
+                Line::Added(s) => line_view('+', s, Some(Color::hex(GREEN).opacity(0.15))),
+                Line::Removed(s) => line_view('-', s, Some(Color::hex(RED).opacity(0.15))),
             });
         }
         budget = budget.saturating_sub(h.lines.len());
@@ -248,7 +248,7 @@ fn card_box(accent: Color, glyph: Icon, title: impl Into<String>) -> Div {
         .radius(12.0)
         .border(1.0)
         .border_color(accent.opacity(0.45))
-        .background(accent.opacity(0.04))
+        .background(accent.opacity(0.08))
         .child(row(8.0).child(icon(glyph).size(16.0).text_color(accent)).child(text(title.into()).font_weight(600)))
 }
 

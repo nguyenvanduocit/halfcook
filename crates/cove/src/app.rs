@@ -21,10 +21,11 @@ use crate::net::{Cmd, Folders, Note, SignIn};
 use crate::view::Transcript;
 use crate::{conversation, dialogs, notify_rules, settings, sidebar};
 
-pub(crate) const GREEN: u32 = 0x16a34a;
-pub(crate) const BLUE: u32 = 0x2563eb;
-pub(crate) const AMBER: u32 = 0xd97706;
-pub(crate) const VIOLET: u32 = 0x7c3aed;
+pub(crate) const GREEN: u32 = 0x22c55e;
+pub(crate) const BLUE: u32 = 0x60a5fa;
+pub(crate) const AMBER: u32 = 0xf59e0b;
+pub(crate) const VIOLET: u32 = 0xa78bfa;
+pub(crate) const RED: u32 = 0xf87171;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ProjectView {
@@ -130,7 +131,9 @@ pub(crate) struct App {
 pub fn setup(local: Option<PathBuf>) -> impl FnOnce() -> Element + Clone + 'static {
     move || {
         gui::component::once::component(move || {
-            shadcn::install(shadcn::Theme::default(), shadcn::VEGA);
+            let mut theme = shadcn::Theme::default();
+            theme.scheme = shadcn::Scheme::Dark;
+            shadcn::install(theme, shadcn::VEGA);
             chatcn::theme::install(chatcn::Preset::Ink.into());
             root(start(local))
         })
