@@ -242,9 +242,9 @@ fn store_error(e: &StoreError) -> Response {
 
 fn session_error(e: &SessionError) -> Response {
     match e {
-        SessionError::NoSuchRequest(_) | SessionError::WrongKind(..) => {
-            error(ErrorCode::NotFound, e.to_string())
-        }
+        SessionError::NoSuchRequest(_)
+        | SessionError::WrongKind(..)
+        | SessionError::NoSuchQueued(_) => error(ErrorCode::NotFound, e.to_string()),
         SessionError::InvalidImage(_) => error(ErrorCode::InvalidImage, e.to_string()),
         SessionError::Store(s) => store_error(s),
         SessionError::Account(_) => error(ErrorCode::Forbidden, e.to_string()),
@@ -607,10 +607,7 @@ impl Daemon {
                 }
                 Response::Ok
             }
-            Request::Attach { session, .. } => {
-                self.handle(&session)?;
-                Response::Ok
-            }
+            Request::Attach { session, .. } => done(self.handle(&session)?.announce_live().await),
             Request::LoadBefore {
                 session,
                 before_seq,
@@ -702,6 +699,15 @@ impl Daemon {
             }
             Request::SetAccount { session, seat } => {
                 done(self.handle(&session)?.set_account(seat).await)
+            }
+            Request::EditQueued { session, id, text } => {
+                done(self.handle(&session)?.edit_queued(id, text).await)
+            }
+            Request::RemoveQueued { session, id } => {
+                done(self.handle(&session)?.remove_queued(id).await)
+            }
+            Request::ReorderQueue { session, ids } => {
+                done(self.handle(&session)?.reorder_queue(ids).await)
             }
             Request::ListFolders { path } => {
                 let home = crate::folders::home_dir();

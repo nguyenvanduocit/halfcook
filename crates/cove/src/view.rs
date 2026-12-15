@@ -184,7 +184,7 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
             }
         }
         EventKind::Error { kind, message } => items.push(Item::Error { kind, message }),
-        EventKind::PermissionRequested { request_id, tool_name, input, decision_reason, suggestions } => {
+        EventKind::PermissionRequested { request_id, tool_name, input, decision_reason, suggestions, .. } => {
             let can_always = suggestions.as_ref().and_then(Value::as_array).is_some_and(|s| !s.is_empty());
             items.push(Item::Pending {
                 request_id,
@@ -302,7 +302,7 @@ mod tests {
         let mut t = Transcript::default();
         let rid = RequestId("r1".into());
         t.apply(ev(1, EventKind::PermissionRequested {
-            request_id: rid.clone(), tool_name: "Bash".into(), input: json!({"command": "ls"}), decision_reason: None, suggestions: None,
+            request_id: rid.clone(), tool_use_id: None, tool_name: "Bash".into(), input: json!({"command": "ls"}), decision_reason: None, suggestions: None,
         }));
         assert!(matches!(t.items()[0], Item::Pending { card: PendingCard::Permission { .. }, .. }));
         t.apply(ev(2, EventKind::RequestResolved { request_id: rid, by: "mac".into() }));

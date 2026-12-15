@@ -13,9 +13,9 @@ use claude_code_agent::{
     ThinkingDisplay, ToolDecision, UserMessage,
 };
 use cove_proto::{
-    AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, ImageId, ImageInput,
-    PermissionDecision, PermissionMode, ProjectId, RequestId, SessionEvent, SessionId,
-    SessionStatus, TaskInfo, TitleSource, auto_title,
+    AttachFrom, ContextUse, ControlPush, ElicitationAction, ErrorKind, EventKind, FileChange,
+    ImageId, ImageInput, PermissionDecision, PermissionMode, ProjectId, QueuedPrompt, RequestId,
+    SessionEvent, SessionId, SessionLive, SessionStatus, TaskInfo, TitleSource, auto_title,
 };
 use futures_util::StreamExt as _;
 use serde_json::Value;
@@ -77,6 +77,8 @@ pub enum SessionError {
     Account(String),
     #[error("the session has shut down")]
     Closed,
+    #[error("prompt {0} is not waiting in the queue")]
+    NoSuchQueued(String),
 }
 
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
@@ -108,6 +110,15 @@ enum Cmd {
     SetPermissionMode(PermissionMode, Reply<()>),
     SetModel(Option<String>, Reply<()>),
     SetAccount(Option<String>, Reply<()>),
+    EditQueued {
+        id: String,
+        text: String,
+        reply: Reply<()>,
+    },
+    RemoveQueued(String, Reply<()>),
+    ReorderQueue(Vec<String>, Reply<()>),
+    /// Send the live state to clients now, changed or not: a client just attached.
+    AnnounceLive(Reply<()>),
     Subscribe(AttachFrom, Reply<mpsc::Receiver<SessionEvent>>),
     LoadBefore {
         before_seq: u64,
@@ -154,6 +165,7 @@ enum Pending {
 
 #[derive(Clone)]
 struct Queued {
+    id: String,
     text: String,
     ids: Vec<ImageId>,
     images: Vec<ImageInput>,
@@ -205,6 +217,10 @@ impl SessionHandle {
             inflight: None,
             account_retries: 0,
             disk_failure: None,
+            branch: None,
+            context: None,
+            changes: None,
+            announced: None,
         };
         tokio::spawn(async move {
             if actor.status != status {
@@ -316,6 +332,26 @@ impl SessionHandle {
         self.call(|reply| Cmd::SetModel(model, reply)).await
     }
 
+    /// Replaces the text of a prompt still waiting in the queue.
+    pub async fn edit_queued(&self, id: String, text: String) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::EditQueued { id, text, reply }).await
+    }
+
+    /// Drops a prompt still waiting in the queue.
+    pub async fn remove_queued(&self, id: String) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::RemoveQueued(id, reply)).await
+    }
+
+    /// Puts the named prompts first, in that order; the rest keep their order after them.
+    pub async fn reorder_queue(&self, ids: Vec<String>) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::ReorderQueue(ids, reply)).await
+    }
+
+    /// Sends the session's live state to clients now.
+    pub async fn announce_live(&self) -> Result<(), SessionError> {
+        self.call(Cmd::AnnounceLive).await
+    }
+
     /// Logged events from `from`, then live ones, without a gap. The stream ends when the reader
     /// falls too far behind; it re-attaches from its last seq.
     pub async fn subscribe(
@@ -402,6 +438,11 @@ struct Actor {
     account_retries: u32,
     /// Set when appending to the log failed; handled after the current step.
     disk_failure: Option<String>,
+    branch: Option<String>,
+    context: Option<ContextUse>,
+    changes: Option<Vec<FileChange>>,
+    /// The live state clients last heard; `None` sends it on the next step.
+    announced: Option<SessionLive>,
 }
 
 enum Next {
@@ -452,6 +493,7 @@ impl Actor {
             if let Some(reason) = self.disk_failure.take() {
                 self.on_disk_failure(reason).await;
             }
+            self.sync_live();
         }
         self.stop_claude().await;
     }
@@ -496,8 +538,12 @@ impl Actor {
                 };
                 self.withdraw_pending("interrupt");
                 // Stop means the whole session's work, so the subagents the turn launched stop too.
-                let agents: Vec<String> =
-                    self.tasks.iter().filter(|t| t.kind.holds_turn()).map(|t| t.id.clone()).collect();
+                let agents: Vec<String> = self
+                    .tasks
+                    .iter()
+                    .filter(|t| t.kind.holds_turn())
+                    .map(|t| t.id.clone())
+                    .collect();
                 let mut r = r;
                 for id in agents {
                     let stopped = self.stop_task(&id).await;
@@ -543,6 +589,44 @@ impl Actor {
             Cmd::SetAccount(seat, reply) => {
                 let r = self.set_account(seat).await;
                 let _ = reply.send(r);
+            }
+            Cmd::EditQueued { id, text, reply } => {
+                let r = match self.queue.iter_mut().find(|q| q.id == id) {
+                    Some(q) => {
+                        q.text = text;
+                        Ok(())
+                    }
+                    None => Err(SessionError::NoSuchQueued(id)),
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::RemoveQueued(id, reply) => {
+                let before = self.queue.len();
+                self.queue.retain(|q| q.id != id);
+                let r = if self.queue.len() < before {
+                    Ok(())
+                } else {
+                    Err(SessionError::NoSuchQueued(id))
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::ReorderQueue(ids, reply) => {
+                let r = match ids
+                    .iter()
+                    .find(|id| !self.queue.iter().any(|q| &q.id == *id))
+                {
+                    Some(id) => Err(SessionError::NoSuchQueued(id.clone())),
+                    None => {
+                        self.queue = reordered(std::mem::take(&mut self.queue), &ids);
+                        Ok(())
+                    }
+                };
+                let _ = reply.send(r);
+            }
+            Cmd::AnnounceLive(reply) => {
+                self.refresh_git().await;
+                self.announced = None;
+                let _ = reply.send(Ok(()));
             }
             Cmd::Subscribe(from, reply) => {
                 let _ = reply.send(self.subscribe(from));
@@ -614,6 +698,7 @@ impl Actor {
             });
         }
         self.queue.push_back(Queued {
+            id: ulid::Ulid::new().to_string(),
             text,
             ids,
             images,
@@ -861,6 +946,7 @@ impl Actor {
                     },
                     ToolAsk::Permission => EventKind::PermissionRequested {
                         request_id: request_id.clone(),
+                        tool_use_id: req.tool_use_id.clone(),
                         tool_name: req.tool_name.clone(),
                         input: req.input.clone(),
                         decision_reason: req.decision_reason.clone(),
@@ -1006,8 +1092,15 @@ impl Actor {
         }
         match &ev {
             AgentEvent::System { subtype, data } if subtype == "task_started" => {
-                if let (Some(task), Some(tool)) = (data["task_id"].as_str(), data["tool_use_id"].as_str()) {
+                if let (Some(task), Some(tool)) =
+                    (data["task_id"].as_str(), data["tool_use_id"].as_str())
+                {
                     self.task_started(task, tool);
+                }
+            }
+            AgentEvent::System { subtype, data } if subtype == "init" => {
+                if let Some(model) = data.get("model").and_then(Value::as_str) {
+                    self.model = Some(model.to_owned());
                 }
             }
             AgentEvent::Done(r) => self.remember_claude_id(r.session_id.clone()),
@@ -1078,6 +1171,8 @@ impl Actor {
             if !self.subagents_running() {
                 self.set_status(SessionStatus::Idle, reason);
             }
+            self.refresh_context().await;
+            self.refresh_git().await;
             if self.account.as_ref().is_some_and(Lease::unusable) {
                 // The next prompt resumes this conversation on another account.
                 self.stop_claude().await;
@@ -1252,7 +1347,11 @@ impl Actor {
     /// Links task `task` to the tool call `tool` that launched it; a listed task gets its link at once.
     fn task_started(&mut self, task: &str, tool: &str) {
         self.task_tools.insert(task.to_owned(), tool.to_owned());
-        let Some(t) = self.tasks.iter_mut().find(|t| t.id == task && t.tool_use_id.is_none()) else {
+        let Some(t) = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task && t.tool_use_id.is_none())
+        else {
             return;
         };
         t.tool_use_id = Some(tool.to_owned());
@@ -1422,6 +1521,78 @@ impl Actor {
     fn push(&self, push: ControlPush) {
         let _ = self.ctx.pushes.send(push);
     }
+
+    fn live(&self) -> SessionLive {
+        SessionLive {
+            queue: self
+                .queue
+                .iter()
+                .map(|q| QueuedPrompt {
+                    id: q.id.clone(),
+                    text: q.text.clone(),
+                    images: q.ids.clone(),
+                })
+                .collect(),
+            model: self.model.clone(),
+            branch: self.branch.clone(),
+            context: self.context,
+            changes: self.changes.clone(),
+        }
+    }
+
+    /// Tells clients the live state when it changed since they last heard it.
+    fn sync_live(&mut self) {
+        let live = self.live();
+        if self.announced.as_ref() == Some(&live) {
+            return;
+        }
+        self.push(ControlPush::Live {
+            session: self.id.clone(),
+            project: self.project.clone(),
+            live: live.clone(),
+        });
+        self.announced = Some(live);
+    }
+
+    /// The context use the CLI estimates from its last answer.
+    async fn refresh_context(&mut self) {
+        let Some(c) = &self.claude else {
+            return;
+        };
+        if let Ok(usage) = c.context_usage(false).await {
+            self.context = context_use(&usage).or(self.context);
+        }
+    }
+
+    async fn refresh_git(&mut self) {
+        let path = self.ctx.store().project(&self.project).map(|p| p.path);
+        let state = match path {
+            Some(path) => crate::gitstate::read(std::path::Path::new(&path)).await,
+            None => crate::gitstate::GitState::default(),
+        };
+        self.branch = state.branch;
+        self.changes = state.changes;
+    }
+}
+
+/// Reads the CLI's `get_context_usage` summary.
+fn context_use(usage: &Value) -> Option<ContextUse> {
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| usage.get(*k).and_then(Value::as_u64))
+    };
+    Some(ContextUse {
+        used: number(&["totalTokens", "total_tokens", "used_tokens"])?,
+        window: number(&["maxTokens", "max_tokens", "context_window"]),
+    })
+}
+
+/// `queue` with the prompts named in `ids` first, in that order, then the rest in their order.
+fn reordered(queue: VecDeque<Queued>, ids: &[String]) -> VecDeque<Queued> {
+    let (mut named, rest): (Vec<Queued>, Vec<Queued>) =
+        queue.into_iter().partition(|q| ids.contains(&q.id));
+    named.sort_by_key(|q| ids.iter().position(|id| *id == q.id));
+    named.into_iter().chain(rest).collect()
 }
 
 fn to_sdk_mode(mode: PermissionMode) -> claude_code_agent::PermissionMode {

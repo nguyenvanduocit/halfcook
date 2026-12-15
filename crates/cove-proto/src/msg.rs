@@ -248,6 +248,22 @@ pub enum Request {
         session: SessionId,
         seat: Option<String>,
     },
+    /// Replace the text of a prompt still waiting in the session's queue.
+    EditQueued {
+        session: SessionId,
+        id: String,
+        text: String,
+    },
+    /// Drop a prompt still waiting in the session's queue.
+    RemoveQueued {
+        session: SessionId,
+        id: String,
+    },
+    /// Put the queue in this order; waiting prompts not named keep their order after the named ones.
+    ReorderQueue {
+        session: SessionId,
+        ids: Vec<String>,
+    },
     /// Sub-folders of `path` on the host (its home folder when `None`), for the project picker.
     ListFolders {
         path: Option<String>,
@@ -378,6 +394,58 @@ pub enum ControlPush {
         project: ProjectId,
         mode: PermissionMode,
     },
+    /// The session's live state changed: sent whole, to every client.
+    Live {
+        session: SessionId,
+        project: ProjectId,
+        live: SessionLive,
+    },
+}
+
+/// What a session is now, beside its event log: kept by the host, never logged.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionLive {
+    /// Prompts waiting for the running turn to end, oldest first.
+    #[serde(default)]
+    pub queue: Vec<QueuedPrompt>,
+    /// The model the agent runs.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The checked-out branch; `None` when detached or not a git repo.
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub context: Option<ContextUse>,
+    /// Uncommitted changes against `HEAD`; `None` when the folder is not a git repo.
+    #[serde(default)]
+    pub changes: Option<Vec<FileChange>>,
+}
+
+/// A prompt waiting in a session's queue.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub images: Vec<ImageId>,
+}
+
+/// How much of the context window the last answer used, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextUse {
+    pub used: u64,
+    #[serde(default)]
+    pub window: Option<u64>,
+}
+
+/// One changed file and its unified diff.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub patch: String,
+    /// The patch was cut at the host's size cap.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// One message from server to client on the control connection.
@@ -498,6 +566,9 @@ pub enum EventKind {
     },
     PermissionRequested {
         request_id: RequestId,
+        /// The tool call it gates, to pair the request with its tool part.
+        #[serde(default)]
+        tool_use_id: Option<String>,
         tool_name: String,
         input: Value,
         decision_reason: Option<String>,

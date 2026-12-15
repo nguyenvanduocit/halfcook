@@ -9,6 +9,7 @@ pub mod deliver;
 pub mod envcap;
 pub mod eventlog;
 pub mod folders;
+pub mod gitstate;
 pub mod images;
 #[cfg(not(windows))]
 pub mod launchd;
