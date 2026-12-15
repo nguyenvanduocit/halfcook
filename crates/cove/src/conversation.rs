@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use chatcn::composer::{PromptEditor, PromptInputProps, PromptSubmit, SendStatus, prompt_input};
+use chatcn::composer::{PromptEditor, PromptInputProps, PromptSubmit, SendStatus, prompt_input, prompt_input_submit};
 use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::events::{Key, KeyEvent};
@@ -453,7 +453,9 @@ fn composer(app: App) -> Element {
             .tools(move || {
                 let a = attach.clone();
                 let mode_app = attach.clone();
+                // The composer sets a text cursor that its children inherit; its controls point.
                 row(2.0)
+                    .cursor(Cursor::Pointer)
                     .child(tooltip(
                         button(ButtonVariant::Ghost, ButtonSize::IconSm)
                             .named("attach-images")
@@ -480,11 +482,11 @@ fn composer(app: App) -> Element {
                             },
                         )
                         .size(SelectSize::Sm)
-                        .cursor(gui::style::Cursor::Pointer)
                         .border(0.0)
                         .background(None::<gui::Color>),
                     )
             })
+            .actions(|| div().cursor(Cursor::Pointer).child(prompt_input_submit()))
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
         )
         .into_element()
