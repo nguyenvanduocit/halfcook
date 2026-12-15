@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use chatcn::composer::{PromptEditor, PromptInputProps, PromptSubmit, SendStatus, prompt_input};
-use cove_proto::{Request, SessionId, SessionStatus};
+use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::events::{Key, KeyEvent};
 use gui::prelude::*;
@@ -143,10 +143,11 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
 
 // ── the open session ─────────────────────────────────────────────────────────
 
-pub(crate) fn conversation(app: App, host: String, id: SessionId) -> Element {
+/// The open session (`State::open`): mounted once while a session is open; its parts follow `open`.
+pub(crate) fn conversation(app: App) -> Element {
     let t = theme();
     let s = app.s;
-    let cx = Cx { app: app.clone(), host: host.clone(), expanded: Signal::new(std::collections::BTreeSet::new()) };
+    let cx = Cx { app: app.clone(), expanded: s.expanded };
     let scroll = ScrollHandle::new();
     // Offset and range at the last layout: follow new output while the reader is at the bottom, and load
     // earlier turns when they scroll up to the top.
@@ -156,6 +157,11 @@ pub(crate) fn conversation(app: App, host: String, id: SessionId) -> Element {
         let (prev_off, prev_max) = last.get();
         let (off, max) = (l.offset.1, l.max.1);
         last.set((off, max));
+        if hook.jump.replace(false) {
+            scroll.scroll_to((0.0, max));
+            last.set((max, max));
+            return true;
+        }
         if max > prev_max + 0.5 && prev_off >= prev_max - 8.0 && off < max - 0.5 {
             scroll.scroll_to((0.0, max));
             last.set((max, max));
@@ -171,7 +177,7 @@ pub(crate) fn conversation(app: App, host: String, id: SessionId) -> Element {
     column(0.0)
         .size(pct(100.0))
         .background(t.background)
-        .child(header(&app, &host, &id))
+        .child(header(&app))
         .child(
             div().flex_grow(1.0).min_height(0.0).overflow_y(Overflow::Scroll).track_scroll(&scroll).child(centred(
                 column(20.0)
@@ -192,7 +198,7 @@ pub(crate) fn conversation(app: App, host: String, id: SessionId) -> Element {
                         },
                     ))
                     .child(show(
-                        move || s.transcript.with(|t| t.items().is_empty()),
+                        move || s.loaded.get() && s.transcript.with(|t| t.items().is_empty()),
                         move || {
                             column(6.0)
                                 .align_items(Align::Center)
@@ -218,17 +224,20 @@ pub(crate) fn conversation(app: App, host: String, id: SessionId) -> Element {
 }
 
 /// The open session's status: the transcript's, else the session list's. Tracks both.
-fn status_of(s: State, host: &str, id: &SessionId) -> Option<SessionStatus> {
-    s.transcript.with(|t| t.header().status).or_else(|| s.hosts.with(|hs| find_session(hs, host, id)).map(|(x, _)| x.status))
+fn status_of(s: State) -> Option<SessionStatus> {
+    s.transcript.with(|t| t.header().status).or_else(|| open_session_info(s).map(|(x, _)| x.status))
 }
 
-fn header(app: &App, host: &str, id: &SessionId) -> Div {
+/// The open session's entry in the host lists, and its project. Tracks both.
+fn open_session_info(s: State) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
+    let (host, id) = s.open.get()?;
+    s.hosts.with(|hs| find_session(hs, &host, &id))
+}
+
+fn header(app: &App) -> Div {
     let t = theme();
     let s = app.s;
-    let (h1, id1, h2, id2, h3, id3, h4, id4) =
-        (host.to_owned(), id.clone(), host.to_owned(), id.clone(), host.to_owned(), id.clone(), host.to_owned(), id.clone());
     let (mode_app, stop_app) = (app.clone(), app.clone());
-    let rate_host = host.to_owned();
     column(6.0)
         .padding_x(24.0)
         .padding_y(12.0)
@@ -242,8 +251,7 @@ fn header(app: &App, host: &str, id: &SessionId) -> Div {
                         .min_width(0.0)
                         .child(
                             text_bound(move || {
-                                s.hosts
-                                    .with(|hs| find_session(hs, &h1, &id1))
+                                open_session_info(s)
                                     .map(|(x, _)| x.title)
                                     .filter(|t| !t.is_empty())
                                     .unwrap_or_else(|| "New session".to_owned())
@@ -254,15 +262,16 @@ fn header(app: &App, host: &str, id: &SessionId) -> Div {
                         )
                         .child(
                             text_bound(move || {
-                                let path = s.hosts.with(|hs| find_session(hs, &h2, &id2)).map(|(_, p)| p.path).unwrap_or_default();
-                                format!("{} · {path}", present::host_label(&h2))
+                                let path = open_session_info(s).map(|(_, p)| p.path).unwrap_or_default();
+                                let host = s.open.with(|o| o.as_ref().map(|(h, _)| present::host_label(h).to_owned())).unwrap_or_default();
+                                format!("{host} · {path}")
                             })
                             .text_size(12.0)
                             .text_color(t.muted_foreground)
                             .truncate(true),
                         ),
                 )
-                .child(dynamic_view(move || status_of(s, &h3, &id3), |st: &Option<SessionStatus>| match st {
+                .child(dynamic_view(move || status_of(s), |st: &Option<SessionStatus>| match st {
                     Some(st) => status_badge(*st).into_element(),
                     None => Element::Empty,
                 }))
@@ -276,7 +285,7 @@ fn header(app: &App, host: &str, id: &SessionId) -> Div {
                         }),
                 )
                 .child(show(
-                    move || status_of(s, &h4, &id4) == Some(SessionStatus::Running),
+                    move || status_of(s) == Some(SessionStatus::Running),
                     move || {
                         let a = stop_app.clone();
                         button(ButtonVariant::Outline, ButtonSize::Sm)
@@ -313,8 +322,8 @@ fn header(app: &App, host: &str, id: &SessionId) -> Div {
         .child(show(
             move || s.transcript.with(|t| t.header().last_error.is_some()),
             move || {
-                let h = rate_host.clone();
                 text_bound(move || {
+                    let h = s.open.with(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default();
                     s.transcript.with(|t| match &t.header().last_error {
                         Some((kind, msg)) => match present::error_action(*kind, &h) {
                             Some(action) => action,

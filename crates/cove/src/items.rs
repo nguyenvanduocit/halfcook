@@ -30,7 +30,6 @@ impl Eq for Shown {}
 #[derive(Clone)]
 pub(crate) struct Cx {
     pub(crate) app: App,
-    pub(crate) host: String,
     pub(crate) expanded: Signal<BTreeSet<String>>,
 }
 
@@ -92,7 +91,7 @@ pub(crate) fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
             .border(1.0)
             .border_color(t.destructive)
             .child(text(message.clone()).text_color(t.destructive))
-            .when_some(present::error_action(*kind, &cx.host), |c, action| c.child(text(action).font_weight(500)))
+            .when_some(present::error_action(*kind, &cx.app.s.open.with_untracked(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default()), |c, action| c.child(text(action).font_weight(500)))
             .into_element(),
         Item::Truncated => text("(the event above was cut to fit the size limit)")
             .text_size(12.0)

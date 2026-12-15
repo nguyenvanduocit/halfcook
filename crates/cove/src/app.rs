@@ -66,6 +66,10 @@ pub(crate) struct State {
     pub(crate) open: Signal<Option<(String, SessionId)>>,
     pub(crate) transcript: Signal<Transcript>,
     pub(crate) older_done: Signal<bool>,
+    /// The open session's history has arrived (or came from `App::seen`): until then the transcript shows nothing.
+    pub(crate) loaded: Signal<bool>,
+    /// The folded-open tool cards and thinking blocks of the open session, by item key.
+    pub(crate) expanded: Signal<std::collections::BTreeSet<String>>,
     pub(crate) loading_older: Signal<bool>,
     pub(crate) composer: Signal<String>,
     pub(crate) mode: Signal<String>,
@@ -124,6 +128,11 @@ pub(crate) struct App {
     pub(crate) next_image: Rc<Cell<u64>>,
     /// Where the image picker, on its own thread, hands the files it read.
     pub(crate) picked: Sender<Result<Vec<Vec<u8>>, String>>,
+    /// The transcripts of sessions opened before, by (host, session id): shown at once when one is opened again,
+    /// while its history is fetched anew.
+    seen: Rc<std::cell::RefCell<BTreeMap<(String, String), Transcript>>>,
+    /// Set when another session opens: the transcript's next layout scrolls to its end.
+    pub(crate) jump: Rc<Cell<bool>>,
 }
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
@@ -155,6 +164,8 @@ fn start(local: Option<PathBuf>) -> App {
         open: Signal::new(None),
         transcript: Signal::new(Transcript::default()),
         older_done: Signal::new(false),
+        loaded: Signal::new(false),
+        expanded: Signal::new(std::collections::BTreeSet::new()),
         loading_older: Signal::new(false),
         composer: Signal::new(String::new()),
         mode: Signal::new("default".to_owned()),
@@ -195,7 +206,7 @@ fn start(local: Option<PathBuf>) -> App {
             Err(e) => fail(e),
         })
     };
-    let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some(), next_image, picked };
+    let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some(), next_image, picked, seen: Rc::default(), jump: Rc::default() };
     let opener = app.clone();
     let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| open_session(&opener, host, session));
     let handler = app.clone();
@@ -303,6 +314,19 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             if is_open(s, &host, &ev.session) {
                 fetch_images(app, &host, std::slice::from_ref(&ev));
                 s.transcript.update(|t| t.apply(ev));
+            }
+        }
+        Note::Opened { host, session, events } => {
+            if is_open(s, &host, &session) {
+                fetch_images(app, &host, &events);
+                let mut t = Transcript::default();
+                for ev in events {
+                    t.apply(ev);
+                }
+                gui::batch(|| {
+                    s.transcript.update(|old| *old = t);
+                    s.loaded.set(true);
+                });
             }
         }
         Note::Older { host, session, events } => {
@@ -452,8 +476,18 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     if is_open(s, &host, &session) {
         return;
     }
+    // Keep the session being left, and show the one being opened as it was last seen.
+    let cached = {
+        let mut seen = app.seen.borrow_mut();
+        if let Some((h, id)) = s.open.get_untracked() {
+            seen.insert((h, id.0), s.transcript.get_untracked());
+        }
+        seen.get(&(host.clone(), session.0.clone())).cloned()
+    };
     gui::batch(|| {
-        s.transcript.update(|t| *t = Transcript::default());
+        s.loaded.set(cached.is_some());
+        s.expanded.update(std::collections::BTreeSet::clear);
+        s.transcript.update(|t| *t = cached.unwrap_or_default());
         s.older_done.set(false);
         s.loading_older.set(false);
         s.mode.set("default".to_owned());
@@ -462,6 +496,7 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     });
     s.remembered.update(|r| r.last_session = Some((host.clone(), session.clone())));
     save_remembered(app);
+    app.jump.set(true);
     send(app, Cmd::Open { host, session });
 }
 
@@ -612,12 +647,13 @@ fn root(app: App) -> Element {
         .text_size(14.0)
         .child(sidebar::sidebar(app.clone()))
         .child(
+            // Keyed by the kind of page only: switching sessions keeps the conversation mounted and swaps its data.
             column(0.0).flex_grow(1.0).min_width(0.0).height(pct(100.0)).child(dynamic_view(
-                move || (settings_open.get(), open.get()),
-                move |(settings, o)| match o {
-                    _ if *settings => settings::settings(main.clone()),
-                    Some((host, id)) => conversation::conversation(main.clone(), host.clone(), id.clone()),
-                    None => conversation::home(main.clone()),
+                move || (settings_open.get(), open.with(Option::is_some)),
+                move |(settings, session)| match (settings, session) {
+                    (true, _) => settings::settings(main.clone()),
+                    (false, true) => conversation::conversation(main.clone()),
+                    (false, false) => conversation::home(main.clone()),
                 },
             )),
         )

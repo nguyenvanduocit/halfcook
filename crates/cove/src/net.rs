@@ -68,6 +68,8 @@ pub enum Note {
     ProjectCreated { host: String, error: Option<String> },
     SessionCreated { host: String, session: SessionInfo },
     Event { host: String, ev: SessionEvent },
+    /// The last turns of a session just opened, all at once; live events follow as `Event`s.
+    Opened { host: String, session: SessionId, events: Vec<SessionEvent> },
     Older { host: String, session: SessionId, events: Vec<SessionEvent> },
     /// The answer to `ListFolders`.
     Folders { host: String, listing: Result<Folders, String> },
@@ -333,8 +335,27 @@ impl Net {
                 if let Some(old) = self.attached.take() {
                     old.abort();
                 }
-                let mut events = r.attach(session, AttachFrom::Tail { turns: TURNS });
                 self.attached = Some(tokio::spawn(async move {
+                    // The history in one reply, so the window draws it in one frame; then the live events after it.
+                    let req = Request::LoadBefore { session: session.clone(), before_seq: u64::MAX, turns: TURNS };
+                    let from = match r.call(req).await {
+                        Ok(Response::Events { events }) => {
+                            let next = events.last().map_or(1, |e| e.seq.saturating_add(1));
+                            notify(Note::Opened { host: host.clone(), session: session.clone(), events });
+                            AttachFrom::Seq { seq: next }
+                        }
+                        Ok(other) => {
+                            notify(Note::Failed(format!("{host}: unexpected reply {other:?}")));
+                            notify(Note::Opened { host: host.clone(), session: session.clone(), events: vec![] });
+                            AttachFrom::Tail { turns: TURNS }
+                        }
+                        Err(e) => {
+                            notify(Note::Failed(format!("{host}: history: {e}")));
+                            notify(Note::Opened { host: host.clone(), session: session.clone(), events: vec![] });
+                            AttachFrom::Tail { turns: TURNS }
+                        }
+                    };
+                    let mut events = r.attach(session, from);
                     while let Some(ev) = events.recv().await {
                         notify(Note::Event { host: host.clone(), ev });
                     }
