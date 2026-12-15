@@ -1,0 +1,267 @@
+//! Wire message types. Every enum is internally tagged with `"t"`; every variant is a unit or struct
+//! variant so the tag can sit beside its fields.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+macro_rules! id_type {
+    ($($name:ident),*) => {$(
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+        }
+    )*};
+}
+id_type!(ProjectId, SessionId, RequestId, Ticket, ImageId);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: ProjectId,
+    pub name: String,
+    pub path: String,
+    /// The folder no longer exists on the host.
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    Auto,
+    User,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Idle,
+    Running,
+    WaitingForUser,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub title_source: TitleSource,
+    pub created_at: String,
+    pub status: SessionStatus,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    Plan,
+    BypassPermissions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    AllowAlways,
+    Deny { message: String },
+}
+
+/// Where a data connection starts reading the session log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum AttachFrom {
+    /// Every event with `seq >= seq`.
+    Seq { seq: u64 },
+    /// The last `turns` turns (a turn starts at a `UserPrompt`).
+    Tail { turns: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInput {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ElicitationAction {
+    Accept { content: Value },
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    Generic,
+    AuthExpired,
+    RateLimited,
+    Disk,
+    ProjectMissing,
+    OpenElsewhere,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Request {
+    Hello { api_revision: u32 },
+    ListProjects,
+    CreateProject { name: String, path: String, create_dir: bool },
+    DeleteProject { project: ProjectId },
+    ListSessions { project: ProjectId, include_archived: bool },
+    CreateSession { project: ProjectId, title: Option<String> },
+    RenameSession { session: SessionId, title: String },
+    ArchiveSession { session: SessionId, archived: bool },
+    DeleteSession { session: SessionId },
+    Attach { session: SessionId, from: AttachFrom },
+    LoadBefore { session: SessionId, before_seq: u64, turns: u32 },
+    GetImage { session: SessionId, image: ImageId },
+    Prompt { session: SessionId, text: String, images: Vec<ImageInput> },
+    Interrupt { session: SessionId },
+    AnswerPermission { session: SessionId, request_id: RequestId, decision: PermissionDecision },
+    /// Question text → chosen label(s), as AskUserQuestion expects.
+    AnswerQuestion { session: SessionId, request_id: RequestId, answers: BTreeMap<String, String> },
+    AnswerPlan { session: SessionId, request_id: RequestId, approve: bool, mode_after: Option<PermissionMode> },
+    AnswerElicitation { session: SessionId, request_id: RequestId, action: ElicitationAction },
+    SetPermissionMode { session: SessionId, mode: PermissionMode },
+    SetModel { session: SessionId, model: Option<String> },
+    /// Local (unix socket) callers only.
+    NodeStatus,
+    /// Local callers only. The key travels inside the socket, never on argv.
+    NodeLogin { auth_key: Option<String> },
+    /// Local callers only.
+    NodeLogout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope<T> {
+    pub id: u64,
+    pub body: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    RevisionUnsupported,
+    NotFound,
+    InvalidPath,
+    InvalidImage,
+    Forbidden,
+    Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeAuth {
+    Authorized,
+    NeedsLogin,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeState {
+    pub state: NodeAuth,
+    pub hostname: String,
+    pub tailnet: Option<String>,
+    pub login_url: Option<String>,
+    pub key_expiry_hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Response {
+    Ok,
+    Hello { revision: u32, min_supported: u32 },
+    Projects { projects: Vec<Project> },
+    Project { project: Project },
+    Sessions { sessions: Vec<SessionInfo> },
+    Session { session: SessionInfo },
+    Attached { ticket: Ticket },
+    Events { events: Vec<SessionEvent> },
+    Image { media_type: String, data_base64: String },
+    Node { node: NodeState },
+    Error { code: ErrorCode, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ControlPush {
+    SessionsChanged { project: ProjectId },
+    StatusChanged {
+        session: SessionId,
+        project: ProjectId,
+        title: String,
+        status: SessionStatus,
+        reason: Option<ErrorKind>,
+    },
+}
+
+/// One message from server to client on the control connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Reply { id: u64, body: Response },
+    Push { push: ControlPush },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    pub id: String,
+    pub description: String,
+    pub status: String,
+}
+
+impl TaskInfo {
+    /// A task still holds the session open while its status is not terminal.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        !matches!(self.status.as_str(), "completed" | "failed" | "killed" | "stopped" | "cancelled")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub session: SessionId,
+    pub seq: u64,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum EventKind {
+    UserPrompt { text: String, images: Vec<ImageId> },
+    Text { text: String },
+    Thinking { text: String },
+    ToolUse { id: String, name: String, input: Value, server: bool },
+    ToolResult { tool_use_id: String, content: Value, is_error: bool, structured: Option<Value> },
+    Subagent { parent_tool_use_id: String, event: Box<EventKind> },
+    Done { cost_usd: Option<f64> },
+    Error { message: String, kind: ErrorKind },
+    PermissionRequested {
+        request_id: RequestId,
+        tool_name: String,
+        input: Value,
+        decision_reason: Option<String>,
+        suggestions: Option<Value>,
+    },
+    QuestionRequested { request_id: RequestId, questions: Value },
+    PlanRequested { request_id: RequestId, plan: String },
+    ElicitationRequested {
+        request_id: RequestId,
+        server: String,
+        message: String,
+        url: Option<String>,
+        schema: Option<Value>,
+    },
+    RequestResolved { request_id: RequestId, by: String },
+    BackgroundTasks { tasks: Vec<TaskInfo> },
+    RateLimited { resets_at: Option<String> },
+    StatusChanged { status: SessionStatus },
+}
