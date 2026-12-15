@@ -37,3 +37,8 @@ inherits = "release"
 opt-level = 1
 codegen-units = 256
 incremental = true
+
+# tailscale-rs fork: Device::peers (every tailnet peer, for host discovery) on top of the Windows
+# WSAECONNRESET fix (UDP receive keeps running on connection resets). Remove once upstream has both.
+[patch."https://github.com/tailscale/tailscale-rs"]
+tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "33f52ea1a178a707e213bd5fd121151a87d6cb77" }

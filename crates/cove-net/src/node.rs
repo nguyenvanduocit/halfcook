@@ -92,6 +92,17 @@ impl Node {
         Ok(self.device.self_node().await?.tailnet)
     }
 
+    /// Every peer of the tailnet, once control has sent the first peer list.
+    pub async fn peers(&self) -> Result<Vec<Peer>, NetError> {
+        Ok(self.device.peers().await?.into_iter().map(Peer::from).collect())
+    }
+
+    /// The name control assigned to this node: the requested name, or a de-duplicated one
+    /// (`cove-host-mac-1`). Peers see this name as the caller's hostname.
+    pub async fn assigned_name(&self) -> Result<String, NetError> {
+        Ok(self.device.self_node().await?.hostname)
+    }
+
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<Peer>, NetError> {
         Ok(self.device.peer_by_name(name).await?.map(Peer::from))
     }
