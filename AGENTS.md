@@ -41,7 +41,7 @@ Board: `.kanban/board.md` (index) | Tasks: `.kanban/tasks/T-NNN-slug.md` | Archi
 
 ## Builds
 
-A full Rust build here takes minutes, so it is the slowest step in any task.
+Run Cargo commands below through `scripts/cargo` (for example, `scripts/cargo check -p cove`). It selects Cargo and rustc together using the repository toolchain. See [development builds](docs/builds.md) for local shadcn-rs changes and measurements.
 
 - While iterating, build only what you changed: `cargo check -p <crate>` and `cargo test -p <crate> <filter>`. Run `cargo clippy --workspace --all-targets` and `cargo nextest run --workspace` once before committing. nextest runs every test binary in parallel and keeps going past a failure, so it finishes in the time of the slowest test.
 - Run `scripts/install-app.sh dev|release` once, when the change is ready to try in the app, not after every edit.

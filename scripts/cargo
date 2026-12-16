@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Keep Cargo, rustc, rustdoc and Clippy on the toolchain selected by this checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+toolchain="$(rustup show active-toolchain)"
+toolchain="${toolchain%% *}"
+rustc="$(rustup which --toolchain "$toolchain" rustc)"
+export PATH="${rustc%/*}:$PATH"
+run=(rustup run "$toolchain" cargo)
+
+if [[ -z ${COVE_SHADCN_PATH:-} ]]; then
+    exec "${run[@]}" "$@"
+fi
+
+# A path patch changes dependency sources in Cargo.lock. Give each invocation
+# a disposable copy, leaving the pinned graph intact even on failure.
+ui="$(cd "$COVE_SHADCN_PATH" && pwd -P)"
+if [[ $ui == *"'"* ]]; then
+    echo "COVE_SHADCN_PATH cannot contain a single quote" >&2
+    exit 1
+fi
+args=()
+for crate in gui shadcn chatcn; do
+    path="$ui/crates/$crate"
+    if [[ ! -f "$path/Cargo.toml" ]]; then
+        echo "Missing $path/Cargo.toml" >&2
+        exit 1
+    fi
+    args+=(--config "patch.'https://github.com/nguyenvanduocit/shadcn-rs'.$crate.path='$path'")
+done
+lockdir="$(mktemp -d "${TMPDIR:-/tmp}/cove-lock.XXXXXXXX")"
+trap 'rm -f "$lockdir/Cargo.lock"; rmdir "$lockdir"' EXIT
+cp Cargo.lock "$lockdir/Cargo.lock"
+export CARGO_RESOLVER_LOCKFILE_PATH="$lockdir/Cargo.lock"
+"${run[@]}" "${args[@]}" "$@"

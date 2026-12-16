@@ -10,11 +10,13 @@
 - [T-002](tasks/T-002-thinking-not-italic.md) Thinking block renders upright, not italic — low/XS
 
 ## Doing
-- [T-006](tasks/T-006-merge-cove-worktrees.md) Merge Cove worktrees — high/M
 - [T-005](tasks/T-005-select-chat-text.md) Select chat text — high/M
 
 ## Verify
 
 ## Done
+- [T-008](tasks/T-008-speed-up-cove-builds.md) Speed up Cove builds — high/M
+- [T-006](tasks/T-006-merge-cove-worktrees.md) Merge Cove worktrees — high/M
+- [T-007](tasks/T-007-review-cargo-rebuilds.md) Review Cargo rebuilds — medium/S
 
 ## Blocked

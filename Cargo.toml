@@ -31,13 +31,18 @@ expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
 
-# `scripts/install-app.sh dev`: the build you are working on, rebuilt often. Light optimization in many units with
-# incremental builds, so a rebuild after a shadcn-rs bump takes minutes; the release app keeps full optimization.
+# Keep optimized dependencies warm across local edits. Only the app and
+# the most expensive frequently edited packages skip optimization.
 [profile.dev-app]
 inherits = "release"
 opt-level = 1
 codegen-units = 256
 incremental = true
+
+[profile.dev-app.package]
+cove = { opt-level = 0 }
+cove-net = { opt-level = 0 }
+chatcn = { opt-level = 0 }
 
 # tailscale-rs fork: Device::peers (every tailnet peer, for host discovery) on top of the Windows
 # WSAECONNRESET fix (UDP receive keeps running on connection resets). Remove once upstream has both.

@@ -29,7 +29,7 @@ IDENTITY="${SIGN_IDENTITY:--}"
 
 command -v rsvg-convert >/dev/null || { echo "rsvg-convert is missing: brew install librsvg" >&2; exit 1; }
 
-cargo build --profile "$PROFILE" -p cove
+scripts/cargo build --profile "$PROFILE" -p cove
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

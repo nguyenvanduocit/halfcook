@@ -7,6 +7,8 @@ A desktop chat client for Claude Code sessions that run on another Mac.
 
 Neither needs the Tailscale app: each embeds its own tailnet node.
 
+For local development, see [building Cove and working on shadcn-rs](docs/builds.md).
+
 ## Install the host
 
 On the host machine (Apple silicon macOS):

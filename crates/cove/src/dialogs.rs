@@ -1,6 +1,5 @@
 //! The dialogs: New project (with its Finder-style folder picker) and the Delete project confirmation.
 use std::cell::Cell;
-use std::rc::Rc;
 
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
@@ -263,15 +262,14 @@ fn sidebar(app: App, home: String) -> Element {
 fn columns(app: App) -> Element {
     let s = app.s;
     let scroll = ScrollHandle::new();
-    let widest = Rc::new(Cell::new(0.0_f32));
-    scroll.on_layout(move |l| {
-        let grew = l.max.0 > widest.get() + 0.5;
-        widest.set(l.max.0);
-        if grew {
-            scroll.scroll_to((l.max.0, 0.0));
-        }
-        grew
-    });
+    gui::watch(
+        move || scroll.layout().map_or(0.0, |l| l.max.0),
+        move |width, previous| {
+            if *width > *previous + 0.5 {
+                scroll.scroll_to((*width, 0.0));
+            }
+        },
+    );
     let list = each(
         move || present::column_paths(&s.pf_root.get(), &s.pf_path.get()),
         |path: &String| path.clone(),
@@ -293,40 +291,52 @@ fn folder_column(app: App, path: String) -> Element {
     let s = app.s;
     let t = theme();
     let scroll = ScrollHandle::new();
-    // The render names the row to keep in view when it changes, the layout hook scrolls: a render must not
-    // write the scroll offset.
-    let shown = Rc::new(Cell::new(None::<usize>));
-    let reveal = Rc::new(Cell::new(None::<usize>));
-    let asked = reveal.clone();
-    scroll.on_layout(move |l| {
-        let Some(i) = asked.take() else { return false };
+    let at = path.clone();
+    let contents = gui::Computed::new(move || {
+        let chain = present::column_paths(&s.pf_root.get(), &s.pf_path.get());
+        let next = chain.iter().position(|p| *p == at).and_then(|i| chain.get(i + 1));
+        let open = next.map(|p| present::folder_name(p));
+        let picked = next.is_some() && next == chain.last();
+        let parent = chain.iter().position(|p| *p == at).and_then(|i| i.checked_sub(1)).and_then(|i| chain.get(i));
+        let missing = s.pf_listings.with(|m| match parent.and_then(|p| m.get(p)) {
+            Some(Listing::Ready(siblings)) => !siblings.contains(&present::folder_name(&at)),
+            _ => false,
+        });
+        (s.pf_listings.with(|m| m.get(&at).cloned()).unwrap_or(Listing::Loading), open, picked, missing)
+    });
+    // Reveal a new selection once its row has been laid out. Manual scrolling
+    // afterwards must not snap the reader back to the selected folder.
+    let selected = gui::Computed::new(move || {
+        contents.with(|(listing, open, _, missing)| match (listing, open) {
+            (Listing::Ready(folders), Some(name)) if !missing => folders.iter().position(|f| f == name),
+            _ => None,
+        })
+    });
+    let shown = Cell::new(None);
+    gui::Effect::new(move || {
+        let Some(i) = selected.get() else {
+            shown.set(None);
+            return;
+        };
+        if shown.get() == Some(i) {
+            return;
+        }
+        let Some(l) = scroll.layout() else { return };
         #[expect(clippy::cast_precision_loss, reason = "a row index is far below f32's exact range")]
         let top = COLUMN_PADDING + i as f32 * (ROW + ROW_GAP);
         let (offset, height) = (l.offset.1, l.bounds.height);
-        let to = if top < offset {
-            top - COLUMN_PADDING
+        if top + ROW > l.max.1 + height + 0.5 {
+            return;
+        }
+        shown.set(Some(i));
+        if top < offset {
+            scroll.scroll_to((0.0, top - COLUMN_PADDING));
         } else if top + ROW > offset + height {
-            top + ROW + COLUMN_PADDING - height
-        } else {
-            return false;
-        };
-        scroll.scroll_to((0.0, to.max(0.0)));
-        true
+            scroll.scroll_to((0.0, top + ROW + COLUMN_PADDING - height));
+        }
     });
-    let at = path.clone();
     let view = dynamic_view(
-        move || {
-            let chain = present::column_paths(&s.pf_root.get(), &s.pf_path.get());
-            let next = chain.iter().position(|p| *p == at).and_then(|i| chain.get(i + 1));
-            let open = next.map(|p| present::folder_name(p));
-            let picked = next.is_some() && next == chain.last();
-            let parent = chain.iter().position(|p| *p == at).and_then(|i| i.checked_sub(1)).and_then(|i| chain.get(i));
-            let missing = s.pf_listings.with(|m| match parent.and_then(|p| m.get(p)) {
-                Some(Listing::Ready(siblings)) => !siblings.contains(&present::folder_name(&at)),
-                _ => false,
-            });
-            (s.pf_listings.with(|m| m.get(&at).cloned()).unwrap_or(Listing::Loading), open, picked, missing)
-        },
+        move || contents.get(),
         move |(listing, open, picked, missing): &(Listing, Option<String>, bool, bool)| {
             let t = theme();
             let note = |label: String, color| text(label).text_size(12.0).text_color(color).padding(8.0).into_element();
@@ -339,10 +349,6 @@ fn folder_column(app: App, path: String) -> Element {
                 Listing::Ready(folders) if folders.is_empty() => return note("No sub-folders".to_owned(), t.muted_foreground),
                 Listing::Ready(folders) => folders,
             };
-            let at = open.as_ref().and_then(|o| folders.iter().position(|f| f == o));
-            if at.is_some() && shown.replace(at) != at {
-                reveal.set(at);
-            }
             let mut list = column(ROW_GAP).padding(COLUMN_PADDING).min_width(0.0);
             for name in folders {
                 let current = open.as_deref() == Some(name.as_str());
