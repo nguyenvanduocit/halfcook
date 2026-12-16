@@ -8,7 +8,7 @@ use gui::prelude::*;
 use gui::{Color, Element, Signal, div, text};
 use shadcn::{ButtonSize, ButtonVariant, button, theme};
 
-use crate::app::{App, GREEN, Pane, column, dot, row, send, send_open};
+use crate::app::{App, Pane, column, dot, row, send, send_open};
 use crate::conversation::status_of;
 use crate::net::Cmd;
 use crate::present;
@@ -51,7 +51,7 @@ fn poll_processes(app: App, p: Pane) {
 /// The light green of a working CLI.
 const WORKING: u32 = 0x4ade80;
 
-/// The process box's words, read from the host's answer.
+/// The tab's words, read from the host's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProcessView {
     /// "Reading…", why the host did not answer, or that no CLI runs; `None` with a table.
@@ -133,8 +133,7 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
         ("Idle", t.muted_foreground)
     };
     let header = row(8.0)
-        .padding_x(12.0)
-        .height(36.0)
+        .height(24.0)
         .child(dot(color, 6.0))
         .child(
             text(word)
@@ -165,26 +164,13 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
     let (interrupt_app, restart_app) = (app.clone(), app.clone());
     let cli_runs = !view.rows.is_empty();
     let footer = working || cli_runs || !view.version.is_empty();
-    column(0.0)
-        .named("process-box")
-        .radius(10.0)
-        .border(1.0)
-        .border_color(t.border)
-        .overflow(Overflow::Hidden)
+    column(8.0)
+        .named("processes")
         .child(header)
-        .when(working, |c| {
-            c.child(
-                div()
-                    .height(2.0)
-                    .width(pct(100.0))
-                    .background(Color::hex(GREEN)),
-            )
-        })
         .child(body)
         .when(footer, |c| c.child(
             row(8.0)
-                .padding_x(12.0)
-                .padding_bottom(12.0)
+                .padding_top(4.0)
                 .child(
                     text(view.version.clone())
                         .text_size(11.0)
@@ -231,8 +217,6 @@ fn process_table(rows: &[ProcessRow]) -> Element {
             .into_element()
     };
     column(0.0)
-        .padding_x(12.0)
-        .padding_y(8.0)
         .child(
             row(0.0)
                 .height(24.0)
@@ -296,11 +280,9 @@ fn proc_row(x: &ProcessRow) -> Element {
         .into_element()
 }
 
-/// A muted line inside the process box, for when there is no table to show.
+/// A muted line in place of the table, for when there is no table to show.
 fn note(words: &str) -> Element {
     div()
-        .padding_x(12.0)
-        .padding_y(10.0)
         .child(
             text(words.to_owned())
                 .text_size(12.0)
