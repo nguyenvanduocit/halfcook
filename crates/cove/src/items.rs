@@ -123,6 +123,16 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             body,
             result,
             children,
+            ..
+        } if crate::chat_parts::is_agent(name) => agent_rows(cx, id, input, result.as_ref(), children),
+        Item::Tool {
+            id,
+            name,
+            input,
+            body,
+            result,
+            children,
+            ..
         } => tool_card(cx, id, name, input, body, result.as_ref(), children),
         Item::Pending { request_id, card } => pending_card(cx, request_id, card),
         Item::Done { usd: None, .. } => Element::Empty,
@@ -516,6 +526,76 @@ fn tool_card(
             tool_body(&inner, &key, &name, &body, result.as_ref(), &children).into_element()
         })),
     )
+}
+
+/// An agent the main session launched, as content: "Ran subagent" with what it does and its model, then, once
+/// it answered, "Report from subagent". Either opens the agent in the right pane.
+fn agent_rows(cx: &Cx, id: &str, input: &Value, result: Option<&ToolResult>, children: &[Item]) -> Element {
+    let what = present::tool_summary("Agent", input);
+    let model = input.get("model").and_then(Value::as_str).map(present::model_name);
+    let reported = has_report(result, children);
+    let (pane, tool) = (cx.pane, id.to_owned());
+    let running = move || {
+        pane.transcript.with(|t| {
+            t.header()
+                .running_tasks
+                .iter()
+                .any(|x| x.tool_use_id.as_deref() == Some(tool.as_str()))
+        })
+    };
+    let launched = agent_row("agent-launched", id, cx.pane, "Ran subagent", &what, model, false);
+    let (pane, tool, what) = (cx.pane, id.to_owned(), what.clone());
+    column(10.0)
+        .child(launched)
+        .child(dynamic_view(
+            move || reported && !running(),
+            move |done: &bool| {
+                if *done {
+                    agent_row("agent-report", &tool, pane, "Report from subagent", &what, None, true)
+                } else {
+                    Element::Empty
+                }
+            },
+        ))
+        .into_element()
+}
+
+/// One clickable agent row: a muted `label`, what the agent does, then its model or a chevron.
+fn agent_row(
+    name: &'static str,
+    id: &str,
+    pane: Pane,
+    label: &str,
+    what: &str,
+    model: Option<String>,
+    chevron: bool,
+) -> Element {
+    let t = theme();
+    let id = id.to_owned();
+    row(8.0)
+        .named(name)
+        .cursor(Cursor::Pointer)
+        .on_click(move |_| pane.agent_open.set(Some(id.clone())))
+        .child(text(label.to_owned()).text_color(t.muted_foreground).flex_shrink(0.0))
+        .child(text(what.to_owned()).truncate(true).min_width(0.0))
+        .when_some(model, |r, m| r.child(text(m).text_color(t.muted_foreground).flex_shrink(0.0)))
+        .when(chevron, |r| {
+            r.child(icon(Icon::ChevronRight).size(14.0).text_color(t.muted_foreground))
+        })
+        .into_element()
+}
+
+/// The agent answered: a foreground agent's result is its report; a background one's is its last reply.
+fn has_report(result: Option<&ToolResult>, children: &[Item]) -> bool {
+    let launched_only = result.is_some_and(|r| {
+        r.content
+            .to_string()
+            .contains("Async agent launched")
+    });
+    if result.is_some() && !launched_only {
+        return true;
+    }
+    launched_only && matches!(children.last(), Some(Item::Assistant { .. }))
 }
 
 /// Opens the agent of tool call `id` in the right pane, where it can be watched beside the conversation.

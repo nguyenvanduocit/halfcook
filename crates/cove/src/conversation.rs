@@ -262,7 +262,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
     let actions = ChatActions {
         send: Rc::new(send),
         stop: Rc::new(move || send_open(&stop_app, pane, |session| Request::Interrupt { session })),
-        retry: Rc::new(retry),
+        retry: Some(Rc::new(retry)),
     };
     let modes: Vec<(String, String)> = present::MODES
         .iter()
@@ -368,7 +368,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
                 set_open_mode(&mode_app, pane, mode);
             }
         }),
-        on_pick_files: Callback::new(move |()| pick_images(&pick_app)),
+        on_pick_files: Some(Callback::new(move |()| pick_images(&pick_app))),
         on_paste: Rc::new(move || paste_image(&paste_app)),
         before_thread: older,
         banner,

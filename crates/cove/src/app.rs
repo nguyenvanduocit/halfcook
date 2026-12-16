@@ -1414,4 +1414,80 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "development aid: writes a picture"]
+    fn mock_agent_pane() {
+        use cove_proto::{EventKind, SessionEvent, TaskInfo, TaskKind};
+        let session = SessionId("mock".into());
+        let sub = |kind: EventKind| EventKind::Subagent { parent_tool_use_id: "agent1".into(), event: Box::new(kind) };
+        let tool = |id: &str, name: &str, input: serde_json::Value| {
+            sub(EventKind::ToolUse { id: id.into(), name: name.into(), input, server: false })
+        };
+        let done = |id: &str| sub(EventKind::ToolResult { tool_use_id: id.into(), content: serde_json::json!("ok"), is_error: false, structured: None });
+        let task = TaskInfo {
+            id: "a3d79ab66f8040616".into(),
+            description: "Fix cove UI bugs 1-3".into(),
+            status: "running".into(),
+            kind: TaskKind::Agent,
+            tool_use_id: Some("agent1".into()),
+        };
+        let mut events = vec![
+            EventKind::UserPrompt { text: "sửa 3 bug UI giúp tao".into(), images: vec![] },
+            EventKind::ToolUse { id: "agent1".into(), name: "Agent".into(), server: false, input: serde_json::json!({
+                "description": "Fix cove UI bugs 1-3", "subagent_type": "general-purpose", "run_in_background": true, "model": "haiku",
+                "prompt": "Fix the three UI bugs in crates/cove: the empty-state title wraps, the session row count is off by one, and the side panel loses its width on reopen. Verify each in Dev A with devtools."})},
+            EventKind::BackgroundTasks { tasks: vec![task] },
+            EventKind::ToolResult { tool_use_id: "agent1".into(), is_error: false, structured: None,
+                content: serde_json::json!("Async agent launched successfully.\nagentId: a3d79ab66f8040616 (internal ID)") },
+            EventKind::Text { text: "Started a background agent on the three bugs.".into() },
+            EventKind::Done { cost_usd: Some(0.42) },
+            sub(EventKind::Thinking { text: "Reading the project rules first.".into() }),
+            tool("s1", "Bash", serde_json::json!({"command": "cat AGENTS.md | head -150"})), done("s1"),
+            tool("s2", "Read", serde_json::json!({"file_path": "/tmp/a-split2.png"})), done("s2"),
+            tool("s3", "Bash", serde_json::json!({"command": "rg -n \"Start a session\" crates/cove/src"})), done("s3"),
+            sub(EventKind::Text { text: "Bug 1 is in `conversation.rs`: the title has no `min_width(0)`. Now the side panel layout in `chat.rs`.".into() }),
+            tool("s4", "Read", serde_json::json!({"file_path": "crates/cove/src/chat.rs"})), done("s4"),
+            tool("s5", "Bash", serde_json::json!({"command": "scripts/cargo check -p cove"})),
+        ];
+        let finished = std::env::var("COVE_MOCK_FINISHED").is_ok();
+        if finished {
+            events.extend([
+                done("s5"),
+                sub(EventKind::Text { text: "All three are fixed and checked in Dev A:\n\n1. Title wraps at word ends.\n2. The row count matches.\n3. The panel keeps its width.".into() }),
+                EventKind::BackgroundTasks { tasks: vec![] },
+            ]);
+        }
+        let component = move || {
+            let (events, session) = (events.clone(), session.clone());
+            gui::component::once::component(move || {
+                shadcn::install(cove_theme(), shadcn::VEGA);
+                let app = start(Some(PathBuf::from("/nonexistent/cove-mock.sock")), Channel::DevA);
+                app.s.reopen.set(None);
+                let mut t = Transcript::default();
+                for (seq, kind) in (1..).zip(events.clone()) {
+                    let secs = seq * 7;
+                    t.apply(SessionEvent {
+                        session: session.clone(),
+                        seq,
+                        at: format!("2026-12-16T10:{:02}:{:02}Z", secs / 60, secs % 60),
+                        truncated: false,
+                        kind,
+                    });
+                }
+                if let Some(pane) = app.s.panes.with_untracked(|p| p.values().next().copied()) {
+                    pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
+                    pane.transcript.update(|old| *old = t);
+                    pane.loaded.set(true);
+                    pane.agent_open.set(Some("agent1".into()));
+                }
+                root(app)
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1280, 820, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        let name = if finished { "finished" } else { "running" };
+        println!("{}", session.run(&format!("screenshot target/mock-agent-{name}.png")).unwrap());
+    }
 }

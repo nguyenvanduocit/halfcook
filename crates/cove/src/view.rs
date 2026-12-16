@@ -55,6 +55,8 @@ pub enum Item {
         body: ToolBody,
         result: Option<ToolResult>,
         children: Vec<Item>,
+        /// When it was called, in unix seconds; `None` when the event's time does not parse.
+        at: Option<i64>,
     },
     Pending {
         request_id: RequestId,
@@ -278,6 +280,7 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
                 body,
                 result: None,
                 children: vec![],
+                at,
             });
         }
         EventKind::ToolResult {

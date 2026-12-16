@@ -31,10 +31,11 @@ pub(crate) struct Turn {
     pub fold: Option<Fold>,
 }
 
-/// The work of a finished answer, shown as one line until it is opened: `parts[..hidden]`, titled `title`.
+/// The work of a finished answer, shown as one line until it is opened: `parts[from..to]`, titled `title`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fold {
-    pub hidden: usize,
+    pub from: usize,
+    pub to: usize,
     pub title: String,
 }
 
@@ -144,7 +145,8 @@ fn answer_turn(
                 ended = *at;
                 continue;
             }
-            Item::Tool { id, .. } => {
+            // A launched agent is content, as a reply is: it ends a group of steps rather than joining one.
+            Item::Tool { id, name, .. } if !is_agent(name) => {
                 steps.push((format!("tool/{id}"), (*item).clone()));
                 continue;
             }
@@ -205,13 +207,18 @@ fn flush(parts: &mut Vec<Part>, steps: &mut Vec<(String, Item)>) {
     }
 }
 
-/// The fold of a finished answer: everything before its last reply, when that holds a tool call or an earlier
-/// reply (thoughts alone are not worth a fold).
+/// The fold of a finished answer: the work before its last reply and after the last agent it launched (an agent
+/// is content, never folded), when that holds a tool call or an earlier reply (thoughts alone are not worth a fold).
 fn fold_of(parts: &[Part]) -> Option<Fold> {
     let reply = parts.iter().rposition(
         |p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Assistant { .. })),
     )?;
-    let before = parts.get(..reply)?;
+    let from = parts
+        .get(..reply)?
+        .iter()
+        .rposition(|p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Tool { name, .. } if is_agent(name))))
+        .map_or(0, |a| a.saturating_add(1));
+    let before = parts.get(from..reply)?;
     let worked = before
         .iter()
         .flat_map(Part::items)
@@ -222,7 +229,8 @@ fn fold_of(parts: &[Part]) -> Option<Fold> {
     let steps: Vec<Item> = before.iter().flat_map(Part::items).cloned().collect();
     let title = run_title(&steps);
     Some(Fold {
-        hidden: reply,
+        from,
+        to: reply,
         title: if title.is_empty() {
             "View turn details".to_owned()
         } else {
@@ -237,6 +245,7 @@ fn item_key(i: usize, item: &Item) -> String {
         Item::Assistant { .. } => format!("text/{i}"),
         Item::Thinking { .. } => format!("thinking/{i}"),
         Item::Error { .. } => format!("error/{i}"),
+        Item::Tool { id, .. } => format!("tool/{id}"),
         _ => format!("item/{i}"),
     }
 }
@@ -321,7 +330,7 @@ pub(crate) fn run_state(tools: &[Item], live: bool) -> RunState {
 /// counts once; thoughts count for nothing, and a run of thoughts alone is "Thought".
 pub(crate) fn run_title(tools: &[Item]) -> String {
     let (mut edited, mut read) = (BTreeSet::new(), BTreeSet::new());
-    let (mut commands, mut searches, mut other) = (0_usize, 0_usize, 0_usize);
+    let (mut commands, mut searches, mut agents, mut other) = (0_usize, 0_usize, 0_usize, 0_usize);
     for t in tools {
         let Item::Tool {
             id, name, input, ..
@@ -345,6 +354,7 @@ pub(crate) fn run_title(tools: &[Item]) -> String {
             }
             "Bash" => commands = commands.saturating_add(1),
             "Grep" | "Glob" | "WebSearch" => searches = searches.saturating_add(1),
+            n if is_agent(n) => agents = agents.saturating_add(1),
             _ => other = other.saturating_add(1),
         }
     }
@@ -356,6 +366,7 @@ pub(crate) fn run_title(tools: &[Item]) -> String {
         counted(commands, "ran", "command", "commands"),
         counted(read.len(), "read", "file", "files"),
         counted(searches, "searched", "time", "times"),
+        counted(agents, "ran", "subagent", "subagents"),
         counted(other, "used", "other tool", "other tools"),
     ]
     .into_iter()
@@ -422,6 +433,11 @@ pub(crate) fn latest_todos(items: &[Item]) -> Vec<Todo> {
         .collect()
 }
 
+/// A tool call that launches an agent, whose work nests under it.
+pub(crate) fn is_agent(tool: &str) -> bool {
+    matches!(tool, "Task" | "Agent")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -437,6 +453,7 @@ mod tests {
             body: ToolBody::Raw(Value::Null),
             result: None,
             children: vec![],
+            at: None,
         }
     }
 
@@ -489,7 +506,8 @@ mod tests {
         assert_eq!(
             done.fold,
             Some(Fold {
-                hidden: 3,
+                from: 0,
+                to: 3,
                 title: "Ran 2 commands".into()
             })
         );

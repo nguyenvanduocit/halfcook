@@ -216,6 +216,15 @@ pub const MODELS: [(&str, &str); 4] = [
     ("haiku", "Haiku"),
 ];
 
+/// How `model` reads: a select alias by its label ("Haiku"), any other id as it is.
+#[must_use]
+pub fn model_name(model: &str) -> String {
+    MODELS
+        .iter()
+        .find(|(v, _)| *v == model)
+        .map_or_else(|| model.to_owned(), |(_, label)| (*label).to_owned())
+}
+
 /// The select value naming `model`.
 #[must_use]
 pub fn model_value(model: Option<&str>) -> String {

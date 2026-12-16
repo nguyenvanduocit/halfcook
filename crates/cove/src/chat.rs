@@ -37,8 +37,8 @@ pub(crate) struct ChatActions {
     /// Sends a prompt in any status (the host queues one sent during a turn); `true` when it went.
     pub send: Rc<dyn Fn(String) -> bool>,
     pub stop: Rc<dyn Fn()>,
-    /// Sends again the prompt of the answer with this turn key.
-    pub retry: Rc<dyn Fn(String)>,
+    /// Sends again the prompt of the answer with this turn key; `None`: answers have no Retry.
+    pub retry: Option<Rc<dyn Fn(String)>>,
 }
 
 /// What a pane's chat shows and does.
@@ -61,7 +61,8 @@ pub(crate) struct ChatProps {
     pub modes: Vec<(String, String)>,
     pub mode: Rc<dyn Fn() -> String>,
     pub on_mode: Callback<String>,
-    pub on_pick_files: Callback<()>,
+    /// `None`: the composer has no Attach button.
+    pub on_pick_files: Option<Callback<()>>,
     /// ⌘V in the composer: attaches the clipboard's image when it holds one; `true` when it did (the paste is
     /// then taken, else the text is pasted).
     pub on_paste: Rc<dyn Fn() -> bool>,
@@ -293,16 +294,9 @@ fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>
     // A role and a key are the turn's for its whole life under its key.
     let (role, key) = gui::untrack(|| turn.with(|t| (t.role, t.key.clone())));
     let live = Computed::new(move || turn.with(|t| t.live));
-    // The parts in sight: those after the fold, or all of them.
-    let shown = Computed::new(move || {
-        turn.with(|t| {
-            let from = t.fold.as_ref().map_or(0, |f| f.hidden);
-            t.parts
-                .get(from..)
-                .map(<[Part]>::to_vec)
-                .unwrap_or_default()
-        })
-    });
+    // The parts in sight: the fold's as one summary line in their place, or all of them.
+    let fold_key = format!("turn/{key}");
+    let shown = Computed::new(move || turn.with(|t| rows(t, &fold_key)));
     let cx = p.cx.clone();
     // A turn that ended while the reader had one of its steps open stays as it ran.
     let as_ran = Signal::new(false);
@@ -311,7 +305,7 @@ fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>
         turn.with_untracked(|t| {
             let keys: Vec<&str> = t
                 .parts
-                .get(..t.fold.as_ref().map_or(0, |f| f.hidden))
+                .get(t.fold.as_ref().map_or(0..0, |f| f.from..f.to))
                 .unwrap_or_default()
                 .iter()
                 .map(Part::key)
@@ -329,62 +323,81 @@ fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>
     });
     let shown = Computed::new(move || {
         if as_ran.get() {
-            turn.with(|t| t.parts.clone())
+            turn.with(|t| t.parts.iter().cloned().map(Row::Part).collect())
         } else {
             shown.get()
         }
     });
     let parts = parts_view(cx.clone(), shown, live);
-    let fold_key = format!("turn/{key}");
-    let folded = dynamic_view(
-        move || {
-            if as_ran.get() {
-                return None;
-            }
-            turn.with(|t| {
-                t.fold.as_ref().map(|f| {
-                    let hidden = t
-                        .parts
-                        .get(..f.hidden)
-                        .map(<[Part]>::to_vec)
-                        .unwrap_or_default();
-                    (f.title.clone(), hidden)
-                })
-            })
-        },
-        move |fold: &Option<(String, Vec<Part>)>| match fold {
-            Some((title, hidden)) => summary_line(&cx, &fold_key, title, hidden.clone()),
-            None => Element::Empty,
-        },
-    );
     let footer = match role {
         Role::User => Element::Empty,
         Role::Assistant => answer_footer(p, turn, key, stopped),
     };
     column(if role == Role::User { 2.0 } else { 4.0 })
-        .child(folded)
         .child(parts)
         .child(footer)
         .into_element()
 }
 
-/// `parts`, each kept by its key and drawn again only when it changes.
-fn parts_view(cx: Cx, parts: Computed<Vec<Part>>, live: Computed<bool>) -> Element {
+/// A row of an answer: one of its parts, or its folded work as one summary line that opens to `hidden`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Row {
+    Part(Part),
+    Fold {
+        key: String,
+        title: String,
+        hidden: Vec<Part>,
+    },
+}
+
+impl Row {
+    fn key(&self) -> &str {
+        match self {
+            Row::Part(p) => p.key(),
+            Row::Fold { key, .. } => key,
+        }
+    }
+}
+
+/// `t`'s parts as rows, with its fold, if any, as one row keyed `key` where the folded parts were.
+fn rows(t: &Turn, key: &str) -> Vec<Row> {
+    let at = |r: std::ops::Range<usize>| {
+        t.parts
+            .get(r)
+            .map(<[Part]>::to_vec)
+            .unwrap_or_default()
+    };
+    let Some(f) = &t.fold else {
+        return t.parts.iter().cloned().map(Row::Part).collect();
+    };
+    let mut out: Vec<Row> = at(0..f.from).into_iter().map(Row::Part).collect();
+    out.push(Row::Fold {
+        key: key.to_owned(),
+        title: f.title.clone(),
+        hidden: at(f.from..f.to),
+    });
+    out.extend(at(f.to..t.parts.len()).into_iter().map(Row::Part));
+    out
+}
+
+/// `parts`, each row kept by its key and drawn again only when it changes.
+fn parts_view(cx: Cx, parts: Computed<Vec<Row>>, live: Computed<bool>) -> Element {
     each(
         move || parts.get(),
-        |part: &Part| part.key().to_owned(),
+        |row: &Row| row.key().to_owned(),
         move |r| {
             let cx = cx.clone();
             dynamic_view(
                 move || (r.item(), live.get()),
-                move |(part, live): &(Part, bool)| {
-                    part_view(
-                        &Cx {
-                            live: *live,
-                            ..cx.clone()
-                        },
-                        part,
-                    )
+                move |(row, live): &(Row, bool)| {
+                    let cx = Cx {
+                        live: *live,
+                        ..cx.clone()
+                    };
+                    match row {
+                        Row::Part(part) => part_view(&cx, part),
+                        Row::Fold { key, title, hidden } => summary_line(&cx, key, title, hidden.clone()),
+                    }
                 },
             )
         },
@@ -535,14 +548,13 @@ fn answer_footer(
                             gui::port(|_: (gui::clipboard::Wrote, ())| {}),
                         );
                     }))
-                    .child(quiet_icon(
-                        "chat-retry",
-                        "Retry",
-                        Icon::RefreshCw,
-                        move || {
+                    .child(match retry {
+                        Some(retry) => quiet_icon("chat-retry", "Retry", Icon::RefreshCw, move || {
                             retry(k.clone());
-                        },
-                    ))
+                        })
+                        .into_element(),
+                        None => Element::Empty,
+                    })
                     .child({
                         // How long it worked; hovered, what it cost.
                         let hovered = Signal::new(false);
@@ -813,26 +825,33 @@ fn composer(
         .row_gap(2.0)
         .padding_x(6.0)
         .padding_bottom(6.0)
-        .child(
-            button(ButtonVariant::Ghost, ButtonSize::IconSm)
+        .child(match pick {
+            Some(pick) => button(ButtonVariant::Ghost, ButtonSize::IconSm)
                 .named("chat-attach")
                 .aria_label("Attach images")
                 .child(icon(Icon::Plus).size(16.0))
                 .on_click(move |_| {
                     pick.call(());
-                }),
-        )
+                })
+                .into_element(),
+            None => Element::Empty,
+        })
         .child(settings())
-        .child(quiet_select(
-            Icon::ShieldAlert,
-            "Mode",
-            vec![(None, modes)],
-            false,
-            move || mode(),
-            move |v| {
-                on_mode.call(v.to_owned());
-            },
-        ))
+        .child(if modes.is_empty() {
+            Element::Empty
+        } else {
+            quiet_select(
+                Icon::ShieldAlert,
+                "Mode",
+                vec![(None, modes)],
+                false,
+                move || mode(),
+                move |v| {
+                    on_mode.call(v.to_owned());
+                },
+            )
+            .into_element()
+        })
         .child(
             // The context meter and Send stay at the right end, of the first line or of the line they wrap onto.
             row(2.0)
