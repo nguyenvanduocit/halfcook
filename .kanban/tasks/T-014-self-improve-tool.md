@@ -7,21 +7,23 @@
 Spec: docs/superpowers/specs/2026-12-16-self-improve-design.md · Plan: Tasks 4-5
 
 ## Criteria
-- [ ] Scenario: a report opens a session on the receiving host
+- [x] Scenario: a report opens a session on the receiving host
   - Given `cove-host self-improve ~/projects/cove` ran on this Mac
   - When a session on any host calls `mcp__cove__self_improve` with text "send hangs"
   - Then a session titled `self-improve: send hangs` opens in the cove project, in bypass mode, its first prompt starts with `From: <reporter>` and lists host.txt, cove-host.log, session.json, transcript.txt, metrics.json
-  - Proof (partial): test self_improve_opens_a_report_session PASS (f90224c, 2026-12-16). Open: the same on this Mac's real host, after its reinstall.
-- [ ] Scenario: no receiving project
+  - Proof: test self_improve_opens_a_report_session PASS (f90224c); real host: `cove-host self-improve ~/projects/cove`, then `self_improve` opened `self-improve: end-to-end check (test, delete me)` in bypass mode, prompt starting `From: …/01M9ZRD6EPMRT4XP84JN8DYXTE`, with the five host files; its agent replied with `send` (2026-12-17). Review fixes in 7000653.
+- [x] Scenario: no receiving project
   - Given no host has run `cove-host self-improve`
   - When an agent calls `self_improve`
   - Then the tool fails and names the `cove-host self-improve` command, and no session opens
   - Proof: test self_improve_opens_a_report_session PASS, its no-target and two-target cases (f90224c, 2026-12-16)
-- [ ] Scenario: oversized report is trimmed, not dropped
+- [x] Scenario: oversized report is trimmed, not dropped
   - Given the caller's own files nearly fill the 12 MB budget
   - When an agent calls `self_improve` with them
   - Then the report arrives within 12 MB with a `trimmed.txt` naming the host files it cut
   - Proof: test self_improve_opens_a_report_session PASS, its near-budget case (f90224c, 2026-12-16)
 
+- **completed**: 2026-12-17
+
 ## Next
-Reinstall cove-host on this Mac (`cove-host reload` restarts every session here: wait for the other sessions), run `cove-host self-improve ~/projects/cove`, call `self_improve`, record the session it opens.
+Done. host.txt names the session's `claude` once this Mac's host runs 7000653 or later.
