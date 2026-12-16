@@ -302,6 +302,11 @@ impl Daemon {
         &self.state_dir
     }
 
+    /// The environment `claude` runs with (the captured login shell's); empty = the daemon's own.
+    pub(crate) fn claude_env(&self) -> &[(String, String)] {
+        &self.ctx.env
+    }
+
     pub(crate) async fn self_name(&self) -> String {
         if let Some(name) = self.lock_name().clone() {
             return name;

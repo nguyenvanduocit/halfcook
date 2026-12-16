@@ -56,9 +56,9 @@ pub(crate) fn about(hosts: &[HostView], host: &str, session: &str) -> String {
 }
 
 /// The window's debug files, asked of its devtools: `screenshot.png`, `components.txt`, `memory.txt` and `perf.txt`
-/// (its frame log's slow frames and hangs), then `app.txt` from `about`. A part the window did not answer is named in
-/// `app.txt` instead. Blocks until the window answers: call it off the UI thread.
-pub(crate) fn collect(devtools: &Local, mut about: String) -> Vec<Picked> {
+/// (its frame log's slow frames and hangs), and `about` (the text of `app.txt`) with every part the window did not
+/// answer named in it. Blocks until the window answers: call it off the UI thread.
+pub(crate) fn collect(devtools: &Local, mut about: String) -> (Vec<Picked>, String) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -102,28 +102,64 @@ pub(crate) fn collect(devtools: &Local, mut about: String) -> Vec<Picked> {
             parts.push((name.to_owned(), text.into_bytes()));
         }
     }
+    left_out(&mut about, &missing);
+    (parts, about)
+}
+
+/// Names `missing` at the end of `about`.
+fn left_out(about: &mut String, missing: &[String]) {
     if !missing.is_empty() {
         about.push_str("\nleft out:\n");
         for m in missing {
             about.push_str(&format!("- {m}\n"));
         }
     }
-    parts.push(("app.txt".to_owned(), about.into_bytes()));
-    parts
 }
 
-/// The composer's own `files`, then each of `parts` that still fits `MAX_FILES` and `FILE_BUDGET`; a part that does
-/// not fit is left out.
-pub(crate) fn with_parts(files: Vec<AttachedFile>, parts: Vec<Picked>) -> Vec<FileInput> {
-    let mut total: usize = files.iter().map(|f| f.bytes.len()).sum();
+/// Room kept for the names of the parts `with_parts` leaves out.
+const LEFT_OUT_ROOM: usize = 4 * 1024;
+
+/// The composer's own `files`, then each of `parts` that still fits `MAX_FILES` and `FILE_BUDGET` beside `used` bytes
+/// (the prompt's images and text), then `app.txt` from `about`, naming every part that did not fit. A slot and room
+/// are kept for `app.txt` while parts are added.
+pub(crate) fn with_parts(
+    files: Vec<AttachedFile>,
+    used: usize,
+    parts: Vec<Picked>,
+    mut about: String,
+) -> Vec<FileInput> {
+    let mut total = files
+        .iter()
+        .fold(used, |n, f| n.saturating_add(f.bytes.len()));
+    let kept = about.len().saturating_add(LEFT_OUT_ROOM);
     let mut out: Vec<FileInput> = files.into_iter().map(AttachedFile::into_input).collect();
+    let mut skipped = Vec::new();
     for (name, bytes) in parts {
-        if out.len() < cove_proto::MAX_FILES
-            && total.saturating_add(bytes.len()) <= cove_proto::FILE_BUDGET
+        let after = total.saturating_add(bytes.len());
+        if out.len().saturating_add(1) < cove_proto::MAX_FILES
+            && after.saturating_add(kept) <= cove_proto::FILE_BUDGET
         {
-            total = total.saturating_add(bytes.len());
+            total = after;
             out.push(AttachedFile { id: 0, name, bytes }.into_input());
+        } else {
+            skipped.push(format!(
+                "{name}: {}, over what one prompt carries",
+                crate::attach_files::human_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            ));
         }
+    }
+    left_out(&mut about, &skipped);
+    if out.len() < cove_proto::MAX_FILES
+        && total.saturating_add(about.len()) <= cove_proto::FILE_BUDGET
+    {
+        out.push(
+            AttachedFile {
+                id: 0,
+                name: "app.txt".to_owned(),
+                bytes: about.into_bytes(),
+            }
+            .into_input(),
+        );
     }
     out
 }
@@ -143,9 +179,14 @@ pub(crate) fn start(app: &App, p: Undelivered, files: Vec<AttachedFile>) {
     let spawned = std::thread::Builder::new()
         .name("self-improve".to_owned())
         .spawn(move || {
-            let parts = collect(&devtools, app_txt);
+            let (parts, app_txt) = collect(&devtools, app_txt);
+            // The prompt's images and text travel in the same message as the files.
+            let used = p.images.iter().fold(p.text.len(), |n, i| {
+                n.saturating_add(i.data_base64.len() / 4 * 3)
+            });
+            let files = with_parts(files, used, parts, app_txt);
             // The window closed: no session to send the report to.
-            let _ = collected.send((p, with_parts(files, parts)));
+            let _ = collected.send((p, files));
         });
     match spawned {
         Ok(_) => {

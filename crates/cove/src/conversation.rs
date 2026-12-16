@@ -533,14 +533,20 @@ pub(crate) fn add_image(s: Pane, next: &Cell<u64>, bytes: &[u8]) {
 
 /// Adds file `bytes`, named `name`, to the composer, or says why not.
 pub(crate) fn add_file(s: Pane, next: &Cell<u64>, name: String, bytes: Vec<u8>) {
-    let (count, total) = s
+    let (count, files) = s
         .attached_files
         .with_untracked(|v| (v.len(), v.iter().map(|f| f.bytes.len()).sum::<usize>()));
+    // Images travel in the same message, so they count against the same budget.
+    let images = s.attached.with_untracked(|v| {
+        v.iter()
+            .map(|a| a.input.data_base64.len() / 4 * 3)
+            .sum::<usize>()
+    });
     let refused = if count >= cove_proto::MAX_FILES {
         Some(format!("At most {} files per prompt.", cove_proto::MAX_FILES))
-    } else if total.saturating_add(bytes.len()) > cove_proto::FILE_BUDGET {
+    } else if files.saturating_add(images).saturating_add(bytes.len()) > cove_proto::FILE_BUDGET {
         Some(format!(
-            "Files of one prompt are at most {} together.",
+            "Files and images of one prompt are at most {} together.",
             attach_files::human_size(cove_proto::FILE_BUDGET as u64)
         ))
     } else {

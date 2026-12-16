@@ -21,7 +21,12 @@ const TURNS: u32 = 5;
 const CLAUDE_VERSION_WAIT: Duration = Duration::from_secs(5);
 
 /// The host's parts of a report filed by `me`, from the daemon whose state is in `state_dir`.
-pub async fn host_parts(agents: &Agents, me: &AgentAddr, state_dir: &Path) -> Vec<Part> {
+pub async fn host_parts(
+    agents: &Agents,
+    me: &AgentAddr,
+    state_dir: &Path,
+    claude_env: &[(String, String)],
+) -> Vec<Part> {
     let session = match agents.status(me).await {
         Ok(info) => serde_json::to_string_pretty(&json!({ "address": me.to_string(), "session": info }))
             .unwrap_or_else(|e| format!("cannot write the session: {e}")),
@@ -39,7 +44,7 @@ pub async fn host_parts(agents: &Agents, me: &AgentAddr, state_dir: &Path) -> Ve
         .await
         .unwrap_or_else(|e| format!("cannot read the processes: {e}"));
     vec![
-        Part::text("host.txt", host_text(me).await),
+        Part::text("host.txt", host_text(me, claude_env).await),
         Part::text("cove-host.log", log),
         Part::text("session.json", session),
         Part::text("transcript.txt", transcript),
@@ -47,12 +52,13 @@ pub async fn host_parts(agents: &Agents, me: &AgentAddr, state_dir: &Path) -> Ve
     ]
 }
 
-async fn host_text(me: &AgentAddr) -> String {
-    let claude = tokio::time::timeout(
-        CLAUDE_VERSION_WAIT,
-        tokio::process::Command::new("claude").arg("--version").output(),
-    )
-    .await;
+/// `claude_env`: the environment sessions run `claude` with, so the version is of the `claude` they run.
+async fn host_text(me: &AgentAddr, claude_env: &[(String, String)]) -> String {
+    let mut command = tokio::process::Command::new(crate::launcher::claude_binary(claude_env));
+    if !claude_env.is_empty() {
+        command.env_clear().envs(claude_env.iter().map(|(k, v)| (k, v)));
+    }
+    let claude = tokio::time::timeout(CLAUDE_VERSION_WAIT, command.arg("--version").output()).await;
     let claude = match claude {
         Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
         Ok(Ok(out)) => format!("failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
@@ -90,7 +96,8 @@ fn log_tail(path: &Path) -> String {
     lines.get(from..).unwrap_or_default().join("\n")
 }
 
-/// Memory and CPU time of this daemon and of every `claude` it started, as JSON.
+/// Memory and CPU time of this daemon and of every process its sessions started (`claude` and what it runs), as
+/// JSON.
 fn metrics() -> String {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let me = std::process::id();
@@ -115,12 +122,12 @@ fn metrics() -> String {
         })
     };
     let daemon = sys.process(sysinfo::Pid::from_u32(me)).map(row);
-    let claude: Vec<_> = sys
+    let sessions: Vec<_> = sys
         .processes()
         .values()
         .filter(|p| p.environ().iter().any(|e| e.to_string_lossy() == marker))
         .map(row)
         .collect();
-    serde_json::to_string_pretty(&json!({ "daemon": daemon, "claude": claude }))
+    serde_json::to_string_pretty(&json!({ "daemon": daemon, "session_processes": sessions }))
         .unwrap_or_else(|e| format!("cannot write the metrics: {e}"))
 }

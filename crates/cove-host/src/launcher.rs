@@ -30,44 +30,44 @@ pub struct RealLauncher {
 }
 
 impl RealLauncher {
-    #[cfg(not(windows))]
     #[must_use]
     pub fn new(env: &[(String, String)]) -> RealLauncher {
-        let path = env
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or_default();
-        let binary = path
-            .split(':')
-            .map(|dir| PathBuf::from(dir).join("claude"))
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("claude"));
         RealLauncher {
-            binary,
+            binary: claude_binary(env),
             env: env.to_vec(),
         }
     }
+}
 
-    /// Windows spells the variable `Path`, separates entries with `;`, and the CLI is `claude.exe`
-    /// (native install) or `claude.cmd` (npm).
-    #[cfg(windows)]
-    #[must_use]
-    pub fn new(env: &[(String, String)]) -> RealLauncher {
-        let path = env
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or_default();
-        let binary = std::env::split_paths(path)
-            .flat_map(|dir| ["claude.exe", "claude.cmd"].map(|name| dir.join(name)))
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("claude"));
-        RealLauncher {
-            binary,
-            env: env.to_vec(),
-        }
-    }
+/// The `claude` on `env`'s `PATH`; plain `claude` when none is there.
+#[cfg(not(windows))]
+#[must_use]
+pub fn claude_binary(env: &[(String, String)]) -> PathBuf {
+    let path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    path.split(':')
+        .map(|dir| PathBuf::from(dir).join("claude"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("claude"))
+}
+
+/// Windows spells the variable `Path`, separates entries with `;`, and the CLI is `claude.exe` (native install) or
+/// `claude.cmd` (npm).
+#[cfg(windows)]
+#[must_use]
+pub fn claude_binary(env: &[(String, String)]) -> PathBuf {
+    let path = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default();
+    std::env::split_paths(path)
+        .flat_map(|dir| ["claude.exe", "claude.cmd"].map(|name| dir.join(name)))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("claude"))
 }
 
 #[async_trait]

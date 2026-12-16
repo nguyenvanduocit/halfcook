@@ -59,7 +59,9 @@ impl ImageStore {
     /// The image's media type and bytes.
     pub fn get(&self, session: &SessionId, id: &ImageId) -> Result<(String, Vec<u8>), StoreError> {
         let not_found = || StoreError::NotFound(format!("image {id}"));
-        if id.0.len() != 64 || !id.0.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Both ids name folders: a session id is a ULID, an image id a sha256.
+        let plain = !session.0.is_empty() && session.0.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !plain || id.0.len() != 64 || !id.0.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(not_found());
         }
         let dir = self.dir.join(session.0.as_str()).join("images");

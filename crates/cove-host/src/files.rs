@@ -9,8 +9,8 @@ use sha2::{Digest as _, Sha256};
 use crate::agents::AgentError;
 use crate::store::StoreError;
 
-/// Longest file name kept, in characters.
-const MAX_NAME: usize = 120;
+/// Longest file name kept, in UTF-8 bytes: under the 255 bytes APFS and ext4 allow.
+const MAX_NAME: usize = 200;
 /// Hex digits of the content hash that name a file's folder.
 const ID_LEN: usize = 16;
 
@@ -26,8 +26,12 @@ impl FileStore {
         }
     }
 
-    fn files_dir(&self, session: &SessionId) -> PathBuf {
-        self.dir.join(session.0.as_str()).join("files")
+    /// `sessions/<session>/files`; a session id that is not a plain id (ULID letters and digits) names no folder.
+    fn files_dir(&self, session: &SessionId) -> Result<PathBuf, StoreError> {
+        if session.0.is_empty() || !session.0.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(StoreError::NotFound(format!("session {session}")));
+        }
+        Ok(self.dir.join(session.0.as_str()).join("files"))
     }
 
     /// Stores `file` at `sessions/<session>/files/<hash>/<name>`; the same bytes under the same name are stored once.
@@ -45,7 +49,7 @@ impl FileStore {
         hash.update([0]);
         hash.update(&bytes);
         let id = FileId(hex(&hash.finalize()).chars().take(ID_LEN).collect());
-        let dir = self.files_dir(session).join(&id.0);
+        let dir = self.files_dir(session)?.join(&id.0);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&name);
         if !path.exists() {
@@ -63,7 +67,7 @@ impl FileStore {
         if id.0.len() != ID_LEN || !id.0.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(not_found());
         }
-        let dir = self.files_dir(session).join(&id.0);
+        let dir = self.files_dir(session)?.join(&id.0);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),
@@ -81,17 +85,18 @@ impl FileStore {
     }
 }
 
-/// The name a file is stored under: its last path component, no leading dots, at most [`MAX_NAME`] characters,
-/// `file` when nothing is left.
+/// The name a file is stored under: its last path component, no leading dots, at most [`MAX_NAME`] bytes (cut
+/// between characters), `file` when nothing is left.
 #[must_use]
 pub fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cut: String = last
-        .trim_start_matches('.')
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_NAME)
-        .collect();
+    let mut cut = String::new();
+    for c in last.trim_start_matches('.').chars().filter(|c| !c.is_control()) {
+        if cut.len().saturating_add(c.len_utf8()) > MAX_NAME {
+            break;
+        }
+        cut.push(c);
+    }
     if cut.trim().is_empty() {
         "file".to_owned()
     } else {

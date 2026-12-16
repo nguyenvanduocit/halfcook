@@ -510,10 +510,11 @@ impl Agents {
         let given = crate::files::read_attachments(paths)?;
         let (host, project) = self.report_target().await?;
         let d = self.daemon()?;
-        let parts = crate::improve::collect::host_parts(self, me, d.state_dir()).await;
+        let parts = crate::improve::collect::host_parts(self, me, d.state_dir(), d.claude_env()).await;
+        // The caller's files and the report's text share the budget with the host's parts.
         let fixed = given
             .iter()
-            .fold(0_usize, |n, f| n.saturating_add(f.data_base64.len() / 4 * 3));
+            .fold(text.len(), |n, f| n.saturating_add(f.data_base64.len() / 4 * 3));
         let (mut parts, cut) =
             crate::improve::report::fit(parts, fixed, cove_proto::FILE_BUDGET).map_err(|size| {
                 AgentError::BadInput(format!(
@@ -546,7 +547,13 @@ impl Agents {
             "{text}\n\n---\nYou are working on Cove's code. This report came from {me}; reply to it with \
              mcp__cove__send when you need more or have a fix to try."
         );
-        self.deliver(me, &to, &prompt, &files).await?;
+        if let Err(e) = self.deliver(me, &to, &prompt, &files).await {
+            // A report that never arrived leaves no empty session behind; the delivery's error is the one to tell.
+            if let Err(cleanup) = self.delete_session(&to).await {
+                tracing::warn!(%to, %cleanup, "could not delete the report session that got no report");
+            }
+            return Err(e);
+        }
         Ok(to)
     }
 
@@ -645,6 +652,20 @@ impl Agents {
         text: &str,
         files: &[FileInput],
     ) -> Result<(), AgentError> {
+        // A host older than files ignores them in a delivery, so it is asked first. `GetFile` came with them: a
+        // host that answers it (a missing file is an answer) stores what a delivery carries.
+        if !files.is_empty() {
+            let probe = Request::GetFile {
+                session: session_of(to)?,
+                file: cove_proto::FileId("0".repeat(16)),
+            };
+            if let Err(AgentError::Host(ErrorCode::Unsupported, _)) = self.call(&to.host, probe).await {
+                return Err(AgentError::BadInput(format!(
+                    "host {} is too old to receive files; update its cove-host, or send the text alone",
+                    to.host
+                )));
+            }
+        }
         let req = Request::Deliver {
             session: session_of(to)?,
             from: from.clone(),
