@@ -665,6 +665,50 @@ async fn rate_limited_account_hands_the_next_start_to_another() {
 }
 
 #[tokio::test]
+async fn a_turn_refused_for_its_rate_limit_ends_rate_limited() {
+    // What the CLI sends when the weekly limit is hit: the structured event, then a plain error.
+    let refused = Turn::new()
+        .emit(json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "resetsAt": 4_102_444_800_i64}
+        }))
+        .result(json!({
+            "subtype": "success", "is_error": true,
+            "result": "You've hit your weekly limit · resets 2am (Asia/Saigon)"
+        }));
+    let sim = Simulator::new(Script::new().turn(refused));
+    let mut f = fixture(&sim, None, None, LONG);
+    let (a, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("hi".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, idle).await;
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            EventKind::Error {
+                kind: ErrorKind::RateLimited,
+                ..
+            }
+        )),
+        "{kinds:?}"
+    );
+    let mut reason = None;
+    while let Ok(p) = f.pushes.try_recv() {
+        if let ControlPush::StatusChanged {
+            session,
+            status: SessionStatus::Idle,
+            reason: r,
+            ..
+        } = p
+            && session == a
+        {
+            reason = r;
+        }
+    }
+    assert_eq!(reason, Some(ErrorKind::RateLimited));
+}
+
+#[tokio::test]
 async fn revoked_oauth_is_reported_on_the_assigned_seat() {
     let failure = Turn::new().result(json!({
         "subtype": "success", "is_error": true,

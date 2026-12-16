@@ -253,6 +253,7 @@ impl SessionHandle {
             last_seat: None,
             inflight: None,
             account_retries: 0,
+            rate_limited: false,
             disk_failure: None,
             draft: None,
             branch: None,
@@ -468,6 +469,8 @@ struct Actor {
     turn: Option<Turn>,
     /// The owner stopped the running turn.
     interrupted: bool,
+    /// The running turn's account was refused for its rate limit; its closing error says so.
+    rate_limited: bool,
     pending: BTreeMap<RequestId, Pending>,
     /// The live background tasks of the last `BackgroundTasks` event, ambient ones left out.
     tasks: Vec<TaskInfo>,
@@ -814,6 +817,7 @@ impl Actor {
         let message = user_message(q);
         self.turn = Some(Turn::Prompted(vec![message.uuid.clone()]));
         self.interrupted = false;
+        self.rate_limited = false;
         self.set_status(SessionStatus::Running, None);
         let sent = match &self.claude {
             Some(c) => c.send_prompt(&message).await.map_err(|e| e.to_string()),
@@ -1237,6 +1241,17 @@ impl Actor {
             Some(done) => Some(done),
             None => map_event(&ev, &self.ctx.host_name),
         };
+        if matches!(mapped, Some(EventKind::RateLimited { .. })) {
+            self.rate_limited = true;
+        }
+        // The CLI closes a refused turn with a plain error ("You've hit your weekly limit"); the
+        // structured `rate_limit_event` before it is what names the cause.
+        if self.rate_limited
+            && let Some(EventKind::Error { kind, .. }) = &mut mapped
+            && *kind == ErrorKind::Generic
+        {
+            *kind = ErrorKind::RateLimited;
+        }
         let mut rejected = false;
         if let Some(lease) = &self.account {
             match (&ev, &mut mapped) {
