@@ -1,276 +1,433 @@
-//! A session's transcript as chatcn messages (pure): what the coding-agent block draws.
-use chatcn::contract::{Approval, ToolPart};
-use chatcn::{ChatcnMessage, ChatcnPart, Role, ToolState};
-use serde_json::{Value, json};
+//! A session's transcript as turns (pure): what a pane's chat draws. Each turn is a prompt or an answer. In an
+//! answer, consecutive tool calls and finished thoughts group into one run; a finished answer folds the work before
+//! its last reply into one summary line.
+use std::collections::BTreeSet;
 
-use crate::view::{Item, PendingCard};
+use serde_json::Value;
 
-/// The tool part a pending question is drawn as.
-pub(crate) const QUESTION_TOOL: &str = "AskUserQuestion";
-/// The tool part a pending plan is drawn as.
-pub(crate) const PLAN_TOOL: &str = "ExitPlanMode";
-/// The tool part a pending MCP request is drawn as.
-pub(crate) const ELICITATION_TOOL: &str = "mcp_elicitation";
-/// A data part with the turn's cost: `{"usd": f64}`.
-pub(crate) const COST_PART: &str = "cove-cost";
-/// A data part with a failure: `{"kind": ErrorKind, "message": String}`.
-pub(crate) const ERROR_PART: &str = "cove-error";
-/// A data part saying the event before it was cut to fit.
-pub(crate) const TRUNCATED_PART: &str = "cove-truncated";
+use crate::view::Item;
 
-pub(crate) const TEXT_PART: &str = "cove-text";
-pub(crate) const COPY_PART: &str = "cove-copy";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    User,
+    Assistant,
+}
 
-/// The coding-agent block overrides render_text after applying our hooks.
-/// Use its data slots for settled text, keeping the last streaming part on
-/// the incremental Markdown renderer until it stops receiving tokens.
-pub(crate) fn display_messages(items: &[Item], running: bool) -> Vec<ChatcnMessage> {
-    let mut rows = messages(items, running);
-    let last = rows.len().saturating_sub(1);
-    for (index, row) in rows.iter_mut().enumerate() {
-        let active = running && index == last && row.role == Role::Assistant;
-        let tail = row.parts.len().saturating_sub(1);
-        let mut has_text = false;
-        for (i, part) in row.parts.iter_mut().enumerate() {
-            if let ChatcnPart::Text { text, .. } = part
-                && !(active && i == tail)
-            {
-                has_text |= !text.is_empty();
-                *part = data(TEXT_PART, Value::String(std::mem::take(text)));
-            }
-        }
-        if has_text && row.role == Role::Assistant && !active {
-            row.parts.push(data(COPY_PART, Value::Null));
+/// One prompt, or everything Claude did for one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Turn {
+    /// Names the turn among the others while items are appended.
+    pub key: String,
+    pub role: Role,
+    pub parts: Vec<Part>,
+    /// The answer's cost, once its turn is done and Claude reported one.
+    pub cost: Option<f64>,
+    /// The answer Claude is still writing: the last one while the session runs.
+    pub live: bool,
+    /// When the prompt was sent and when the answer ended, in unix seconds.
+    pub started: Option<i64>,
+    pub ended: Option<i64>,
+    /// A finished answer with work before its last reply: that work, folded into one summary line.
+    pub fold: Option<Fold>,
+}
+
+/// The work of a finished answer, shown as one line until it is opened: `parts[..hidden]`, titled `title`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fold {
+    pub hidden: usize,
+    pub title: String,
+}
+
+/// What a turn shows, each named by what it is (a tool call by its id), never by where it sits.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Part {
+    /// One item; `streaming` for the thought Claude is still writing, shown open.
+    One {
+        key: String,
+        item: Box<Item>,
+        streaming: bool,
+    },
+    /// Two or more tool calls and finished thoughts in a row, grouped into one line that opens to them.
+    Run { key: String, steps: Vec<Item> },
+}
+
+/// Compared whole to skip a redraw. Its only floats are costs, never NaN, so equality is total.
+impl Eq for Part {}
+
+impl Part {
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Part::One { key, .. } | Part::Run { key, .. } => key,
         }
     }
-    rows
+
+    /// The items it holds, a run's one by one.
+    pub(crate) fn items(&self) -> Vec<&Item> {
+        match self {
+            Part::One { item, .. } => vec![item.as_ref()],
+            Part::Run { steps, .. } => steps.iter().collect(),
+        }
+    }
 }
 
-pub(crate) fn display_text(message: &ChatcnMessage) -> String {
-    message
-        .parts
-        .iter()
-        .filter_map(|p| match p {
-            ChatcnPart::Data { name, data, .. } if name == TEXT_PART => data.as_str(),
-            ChatcnPart::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// The transcript as messages: each user prompt starts one, and what follows it until the next forms one answer.
-/// While the session is not `running`, a call with no result shows as cancelled: it will not finish.
-pub(crate) fn messages(items: &[Item], running: bool) -> Vec<ChatcnMessage> {
-    let mut out: Vec<ChatcnMessage> = Vec::new();
-    for item in items {
-        if let Item::User { text, images } = item {
-            let mut m = ChatcnMessage::new(format!("u{}", out.len()), Role::User)
-                .part(ChatcnPart::text(text.clone()));
-            for id in images {
-                m = m.part(ChatcnPart::File {
-                    media_type: "image/*".to_owned(),
-                    filename: None,
-                    url: format!("cove-image:{}", id.0),
-                });
+/// The transcript as turns: each user prompt is one, and what follows it until the next prompt or the end of a
+/// turn forms one answer. A turn Claude starts on its own is an answer of its own.
+pub(crate) fn turns(items: &[Item], running: bool) -> Vec<Turn> {
+    // Each answer's items with their index, and the prompt before it.
+    let mut out: Vec<Turn> = Vec::new();
+    let mut answer: Vec<(usize, &Item)> = Vec::new();
+    let mut prompt: Option<Option<i64>> = None;
+    let mut answering = false;
+    for (i, item) in items.iter().enumerate() {
+        if let Item::User { at, .. } = item {
+            if answering {
+                out.push(answer_turn(
+                    out.len(),
+                    &std::mem::take(&mut answer),
+                    prompt.take(),
+                    false,
+                ));
             }
-            out.push(m);
+            out.push(Turn {
+                key: format!("t{}", out.len()),
+                role: Role::User,
+                parts: vec![Part::One {
+                    key: format!("user/{i}"),
+                    item: Box::new(item.clone()),
+                    streaming: false,
+                }],
+                cost: None,
+                live: false,
+                started: *at,
+                ended: None,
+                fold: None,
+            });
+            prompt = Some(*at);
+            answering = false;
             continue;
         }
-        if out.last().is_none_or(|m| m.role != Role::Assistant) {
-            out.push(ChatcnMessage::new(
-                format!("a{}", out.len()),
-                Role::Assistant,
+        answering = true;
+        answer.push((i, item));
+        if let Item::Done { .. } = item {
+            out.push(answer_turn(
+                out.len(),
+                &std::mem::take(&mut answer),
+                prompt.take(),
+                false,
             ));
+            answering = false;
         }
-        if let Some(answer) = out.last_mut() {
-            add(answer, item, running);
-        }
+    }
+    if answering {
+        out.push(answer_turn(out.len(), &answer, prompt, running));
     }
     out
 }
 
-fn add(answer: &mut ChatcnMessage, item: &Item, running: bool) {
-    match item {
-        Item::User { .. } => {}
-        Item::Assistant { markdown } => answer.parts.push(ChatcnPart::text(markdown.clone())),
-        Item::Thinking { text } => answer.parts.push(ChatcnPart::reasoning(text.clone())),
-        Item::Tool { .. } => answer
-            .parts
-            .push(ChatcnPart::Tool(Box::new(tool_part(item, running)))),
-        Item::Pending { request_id, card } => {
-            let ask = Approval::new(request_id.0.clone());
-            if let PendingCard::Permission {
-                tool_use_id: Some(id),
-                ..
-            } = card
-                && let Some(part) = answer.parts.iter_mut().find_map(|p| match p {
-                    ChatcnPart::Tool(t) if t.tool_call_id == *id => Some(t),
-                    _ => None,
-                })
-            {
-                part.state = ToolState::ApprovalRequested;
-                part.approval = Some(ask);
-                return;
+/// One answer from its items; `prompt` is the time of the prompt it answers, if one started it.
+fn answer_turn(
+    n: usize,
+    items: &[(usize, &Item)],
+    prompt: Option<Option<i64>>,
+    live: bool,
+) -> Turn {
+    let mut parts: Vec<Part> = Vec::new();
+    let (mut cost, mut ended) = (None, None);
+    // The grouped steps waiting for the next item that is not one.
+    let mut steps: Vec<(String, Item)> = Vec::new();
+    let last = items.len().saturating_sub(1);
+    for (pos, (i, item)) in items.iter().enumerate() {
+        let streaming = live && pos == last && matches!(item, Item::Thinking { .. });
+        match item {
+            Item::Done { usd, at } => {
+                cost = *usd;
+                ended = *at;
+                continue;
             }
-            let (name, input) = match card {
-                PendingCard::Permission {
-                    tool_name,
-                    input,
-                    decision_reason,
-                    ..
-                } => {
-                    let mut ask = ask.clone();
-                    ask.reason.clone_from(decision_reason);
-                    let mut t = ToolPart::new(request_id.0.clone(), tool_name.clone());
-                    t.state = ToolState::ApprovalRequested;
-                    t.input = Some(input.clone());
-                    t.approval = Some(ask);
-                    answer.parts.push(ChatcnPart::Tool(Box::new(t)));
-                    return;
-                }
-                PendingCard::Question { questions } => {
-                    (QUESTION_TOOL, json!({ "questions": questions }))
-                }
-                PendingCard::Plan { plan } => (PLAN_TOOL, json!({ "plan": plan })),
-                PendingCard::Elicitation {
-                    server,
-                    message,
-                    url,
-                } => (
-                    ELICITATION_TOOL,
-                    json!({ "server": server, "message": message, "url": url }),
-                ),
-            };
-            let mut t = ToolPart::new(request_id.0.clone(), name);
-            t.state = ToolState::ApprovalRequested;
-            t.input = Some(input);
-            t.approval = Some(ask);
-            answer.parts.push(ChatcnPart::Tool(Box::new(t)));
+            Item::Tool { id, .. } => {
+                steps.push((format!("tool/{id}"), (*item).clone()));
+                continue;
+            }
+            Item::Thinking { .. } if !streaming => {
+                steps.push((format!("thinking/{i}"), (*item).clone()));
+                continue;
+            }
+            _ => {}
         }
-        Item::Cost { usd } => answer.parts.push(data(COST_PART, json!({ "usd": usd }))),
-        Item::Error { kind, message } => {
-            answer.parts.push(data(
-                ERROR_PART,
-                json!({ "kind": kind, "message": message }),
-            ));
-        }
-        Item::Truncated => answer.parts.push(data(TRUNCATED_PART, Value::Null)),
-    }
-}
-
-/// A tool call; a subagent's own calls go in `output.children`, its last words in `output.summary`.
-fn tool_part(item: &Item, running: bool) -> ToolPart {
-    let Item::Tool {
-        id,
-        name,
-        input,
-        result,
-        children,
-        ..
-    } = item
-    else {
-        return ToolPart::new("", "");
-    };
-    let mut t = ToolPart::new(id.clone(), name.clone());
-    t.input = Some(input.clone());
-    t.state = match result {
-        Some(r) if r.is_error => ToolState::OutputError,
-        Some(_) => ToolState::OutputAvailable,
-        None => ToolState::InputAvailable,
-    };
-    t.cancelled = result.is_none() && !running;
-    if let Some(r) = result.as_ref().filter(|r| r.is_error) {
-        t.error_text = Some(text_of(&r.content));
-    }
-    let content = result.as_ref().map_or(Value::Null, |r| r.content.clone());
-    t.output = if children.is_empty() {
-        result.as_ref().map(|_| content)
-    } else {
-        let calls: Vec<Value> = children
-            .iter()
-            .filter_map(|c| match c {
-                Item::Tool {
-                    id,
-                    name,
-                    input,
-                    result,
-                    ..
-                } => Some(json!({
-                    "id": id,
-                    "name": name,
-                    "input": input,
-                    "done": result.is_some(),
-                    "is_error": result.as_ref().is_some_and(|r| r.is_error),
-                })),
-                _ => None,
-            })
-            .collect();
-        let summary = children.iter().rev().find_map(|c| match c {
-            Item::Assistant { markdown } => Some(markdown.clone()),
-            _ => None,
+        flush(&mut parts, &mut steps);
+        parts.push(Part::One {
+            key: item_key(*i, item),
+            item: Box::new((*item).clone()),
+            streaming,
         });
-        Some(
-            json!({ "tool_use_id": id, "content": content, "children": calls, "summary": summary }),
-        )
+    }
+    flush(&mut parts, &mut steps);
+    let fold = if live || prompt.is_none() {
+        None
+    } else {
+        fold_of(&parts)
     };
-    t
-}
-
-/// A tool result's text: a string, or the text blocks of a content array.
-fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => other.to_string(),
+    Turn {
+        key: format!("t{n}"),
+        role: Role::Assistant,
+        parts,
+        cost,
+        live,
+        started: prompt.flatten(),
+        ended,
+        fold,
     }
 }
 
-fn data(name: &str, data: Value) -> ChatcnPart {
-    ChatcnPart::Data {
-        name: name.to_owned(),
-        id: None,
-        data,
+/// Ends a group: one step stands alone, more form a run named after the first.
+fn flush(parts: &mut Vec<Part>, steps: &mut Vec<(String, Item)>) {
+    match steps.len() {
+        0 => {}
+        1 => {
+            if let Some((key, item)) = steps.pop() {
+                parts.push(Part::One {
+                    key,
+                    item: Box::new(item),
+                    streaming: false,
+                });
+            }
+        }
+        _ => {
+            let key = steps
+                .first()
+                .map(|(k, _)| format!("run/{k}"))
+                .unwrap_or_default();
+            parts.push(Part::Run {
+                key,
+                steps: std::mem::take(steps).into_iter().map(|(_, i)| i).collect(),
+            });
+        }
     }
+}
+
+/// The fold of a finished answer: everything before its last reply, when that holds a tool call or an earlier
+/// reply (thoughts alone are not worth a fold).
+fn fold_of(parts: &[Part]) -> Option<Fold> {
+    let reply = parts.iter().rposition(
+        |p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Assistant { .. })),
+    )?;
+    let before = parts.get(..reply)?;
+    let worked = before
+        .iter()
+        .flat_map(Part::items)
+        .any(|i| matches!(i, Item::Tool { .. } | Item::Assistant { .. }));
+    if !worked {
+        return None;
+    }
+    let steps: Vec<Item> = before.iter().flat_map(Part::items).cloned().collect();
+    let title = run_title(&steps);
+    Some(Fold {
+        hidden: reply,
+        title: if title.is_empty() {
+            "View turn details".to_owned()
+        } else {
+            title
+        },
+    })
+}
+
+fn item_key(i: usize, item: &Item) -> String {
+    match item {
+        Item::Pending { request_id, .. } => format!("pending/{}", request_id.0),
+        Item::Assistant { .. } => format!("text/{i}"),
+        Item::Thinking { .. } => format!("thinking/{i}"),
+        Item::Error { .. } => format!("error/{i}"),
+        _ => format!("item/{i}"),
+    }
+}
+
+/// How long a turn took, as "3s", "3m 5s" or "2h 4m": its two largest units, a zero one left out.
+pub(crate) fn duration(seconds: i64) -> String {
+    let s = seconds.max(0);
+    let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60);
+    let unit = |n: i64, u: &str| (n > 0).then(|| format!("{n}{u}"));
+    let parts: Vec<String> = if h > 0 {
+        [unit(h, "h"), unit(m, "m")].into_iter().flatten().collect()
+    } else if m > 0 {
+        [unit(m, "m"), unit(sec, "s")]
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        vec![format!("{sec}s")]
+    };
+    parts.join(" ")
+}
+
+/// A turn's words: a prompt's text, or an answer's text blocks one after another.
+pub(crate) fn turn_text(turn: &Turn) -> String {
+    turn.parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::One { item, .. } => match item.as_ref() {
+                Item::User { text, .. } | Item::Assistant { markdown: text } => Some(text.trim()),
+                _ => None,
+            },
+            Part::Run { .. } => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Whether a prompt carries images: it cannot be sent again as it was, a transcript image id is no upload.
+pub(crate) fn has_images(turn: &Turn) -> bool {
+    turn.parts.iter().any(|p| match p {
+        Part::One { item, .. } => {
+            matches!(item.as_ref(), Item::User { images, .. } if !images.is_empty())
+        }
+        Part::Run { .. } => false,
+    })
+}
+
+/// A folded run's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunState {
+    Running,
+    Failed,
+    Cancelled,
+    Done,
+}
+
+/// Running while a call has no result and the answer is live, cancelled when it will not get one; failed when a
+/// call failed.
+pub(crate) fn run_state(tools: &[Item], live: bool) -> RunState {
+    let results = tools.iter().map(|t| match t {
+        Item::Tool { result, .. } => result.as_ref().map(|r| r.is_error),
+        _ => Some(false),
+    });
+    let (mut unfinished, mut failed) = (false, false);
+    for r in results {
+        match r {
+            None => unfinished = true,
+            Some(true) => failed = true,
+            Some(false) => {}
+        }
+    }
+    match (unfinished, live, failed) {
+        (true, true, _) => RunState::Running,
+        (true, false, _) => RunState::Cancelled,
+        (false, _, true) => RunState::Failed,
+        (false, _, false) => RunState::Done,
+    }
+}
+
+/// What a run of tool calls did: "Edited 2 files, ran 3 commands, and read 4 files". A file edited or read twice
+/// counts once; thoughts count for nothing, and a run of thoughts alone is "Thought".
+pub(crate) fn run_title(tools: &[Item]) -> String {
+    let (mut edited, mut read) = (BTreeSet::new(), BTreeSet::new());
+    let (mut commands, mut searches, mut other) = (0_usize, 0_usize, 0_usize);
+    for t in tools {
+        let Item::Tool {
+            id, name, input, ..
+        } = t
+        else {
+            continue;
+        };
+        let path = || {
+            ["file_path", "notebook_path"]
+                .iter()
+                .find_map(|k| input.get(*k).and_then(Value::as_str))
+                .unwrap_or(id)
+                .to_owned()
+        };
+        match name.as_str() {
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+                edited.insert(path());
+            }
+            "Read" => {
+                read.insert(path());
+            }
+            "Bash" => commands = commands.saturating_add(1),
+            "Grep" | "Glob" | "WebSearch" => searches = searches.saturating_add(1),
+            _ => other = other.saturating_add(1),
+        }
+    }
+    let counted = |n: usize, verb: &str, one: &str, many: &str| {
+        (n > 0).then(|| format!("{verb} {n} {}", if n == 1 { one } else { many }))
+    };
+    let said: Vec<String> = [
+        counted(edited.len(), "edited", "file", "files"),
+        counted(commands, "ran", "command", "commands"),
+        counted(read.len(), "read", "file", "files"),
+        counted(searches, "searched", "time", "times"),
+        counted(other, "used", "other tool", "other tools"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let thought = tools.iter().any(|t| matches!(t, Item::Thinking { .. }));
+    let joined = match said.as_slice() {
+        [] if thought => "thought".to_owned(),
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    };
+    let mut chars = joined.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// One entry of Claude's todo list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Todo {
+    pub text: String,
+    pub state: TodoState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TodoState {
+    Pending,
+    Active,
+    Done,
+}
+
+/// The todos of the newest TodoWrite call, if Claude made one: the active one named by its `activeForm`.
+pub(crate) fn latest_todos(items: &[Item]) -> Vec<Todo> {
+    let Some(input) = items.iter().rev().find_map(|i| match i {
+        Item::Tool { name, input, .. } if name.eq_ignore_ascii_case("TodoWrite") => Some(input),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    input
+        .get("todos")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let field = |k: &str| t.get(k).and_then(Value::as_str);
+            let state = match field("status") {
+                Some("completed") => TodoState::Done,
+                Some("in_progress") => TodoState::Active,
+                _ => TodoState::Pending,
+            };
+            let text = match state {
+                TodoState::Active => field("activeForm").or_else(|| field("content")),
+                _ => field("content"),
+            }?;
+            Some(Todo {
+                text: text.to_owned(),
+                state,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use cove_proto::RequestId;
     use serde_json::json;
 
     use super::*;
     use crate::view::ToolBody;
-
-    #[test]
-    fn selectable_messages_keep_edit_copy_and_streaming_text() {
-        let items = [
-            Item::User {
-                text: "hỏi".into(),
-                images: vec![],
-            },
-            Item::Assistant {
-                markdown: "**một**".into(),
-            },
-            tool("step"),
-            Item::Assistant {
-                markdown: "hai".into(),
-            },
-        ];
-        let live = display_messages(&items, true);
-        assert_eq!(live.last().map(ChatcnMessage::text).as_deref(), Some("hai"));
-        let done = display_messages(&items, false);
-        let [prompt, reply] = done.as_slice() else { return assert_eq!(done.len(), 2) };
-        assert_eq!(display_text(prompt), "hỏi");
-        assert_eq!(display_text(reply), "**một**\n\nhai");
-        assert!(
-            matches!(reply.parts.last(), Some(ChatcnPart::Data { name, .. }) if name == COPY_PART)
-        );
-    }
 
     fn tool(id: &str) -> Item {
         Item::Tool {
@@ -283,29 +440,74 @@ mod tests {
         }
     }
 
+    fn said(s: &str) -> Item {
+        Item::Assistant {
+            markdown: s.to_owned(),
+        }
+    }
+
     #[test]
-    fn permission_marks_its_tool_call_or_stands_alone() {
-        let ask = |id: Option<&str>| Item::Pending {
-            request_id: RequestId("r1".to_owned()),
-            card: PendingCard::Permission {
-                tool_use_id: id.map(str::to_owned),
-                tool_name: "Bash".to_owned(),
-                input: json!({}),
-                decision_reason: None,
-                can_always: false,
+    fn turns_group_steps_fold_finished_answers_and_end_at_done() {
+        let thought = || Item::Thinking { text: "hm".into() };
+        let items = [
+            Item::User {
+                text: "go".into(),
+                images: vec![],
+                at: Some(100),
             },
+            thought(),
+            said("one"),
+            tool("a"),
+            thought(),
+            tool("b"),
+            said("two"),
+            Item::Done {
+                usd: Some(0.5),
+                at: Some(285),
+            },
+            // A turn Claude starts on its own, with no prompt, still thinking.
+            said("three"),
+            tool("c"),
+            thought(),
+        ];
+        let t = turns(&items, true);
+        let keys: Vec<Vec<&str>> = t
+            .iter()
+            .map(|t| t.parts.iter().map(Part::key).collect())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                vec!["user/0"],
+                vec!["thinking/1", "text/2", "run/tool/a", "text/6"],
+                vec!["text/8", "tool/c", "thinking/10"]
+            ]
+        );
+        let [_, done, live] = t.as_slice() else {
+            return assert_eq!(t.len(), 3);
         };
-        let user = Item::User {
-            text: "go".to_owned(),
-            images: vec![],
-        };
-        let paired = messages(&[user.clone(), tool("t1"), ask(Some("t1"))], true);
-        assert_eq!(paired.len(), 2);
-        let parts = paired.last().map(|m| m.parts.clone()).unwrap_or_default();
-        assert!(matches!(parts.as_slice(), [ChatcnPart::Tool(t)]
-            if t.state == ToolState::ApprovalRequested && t.approval.as_ref().is_some_and(|a| a.id == "r1")));
-        let alone = messages(&[user, ask(Some("gone"))], true);
-        let parts = alone.last().map(|m| m.parts.clone()).unwrap_or_default();
-        assert!(matches!(parts.as_slice(), [ChatcnPart::Tool(t)] if t.tool_call_id == "r1"));
+        assert_eq!(
+            done.fold,
+            Some(Fold {
+                hidden: 3,
+                title: "Ran 2 commands".into()
+            })
+        );
+        assert_eq!(
+            (done.cost, done.started, done.ended, done.live),
+            (Some(0.5), Some(100), Some(285), false)
+        );
+        assert_eq!(turn_text(done), "one\n\ntwo");
+        assert!(live.live && live.fold.is_none());
+        assert!(matches!(
+            live.parts.last(),
+            Some(Part::One {
+                streaming: true,
+                ..
+            })
+        ));
+        assert_eq!(duration(185), "3m 5s");
+        assert_eq!(duration(180), "3m");
+        assert_eq!(duration(7440), "2h 4m");
     }
 }

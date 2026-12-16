@@ -3,3 +3,4 @@
 .DS_Store
 /docs/references/
 /crates/cove/target/
+/.build-history.jsonl

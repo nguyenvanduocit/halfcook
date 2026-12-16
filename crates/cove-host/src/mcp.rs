@@ -64,7 +64,13 @@ fn page_request(args: &Value) -> Result<PageRequest, AgentError> {
 }
 
 fn out<T: Serialize>(r: Result<T, AgentError>) -> ToolResult {
-    match r.and_then(|v| serde_json::to_value(v).map_err(|e| AgentError::BadInput(e.to_string()))) {
+    let value =
+        r.and_then(|v| serde_json::to_value(v).map_err(|e| AgentError::BadInput(e.to_string())));
+    tool_result(value)
+}
+
+fn tool_result(value: Result<Value, AgentError>) -> ToolResult {
+    match value {
         Ok(v) => ToolResult::from_value(v),
         Err(e) => ToolResult::error(e.to_string()),
     }

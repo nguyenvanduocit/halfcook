@@ -1,33 +1,26 @@
-//! What a pane shows: the start page when it has no session, else its session in chatcn's coding-agent block.
+//! What a pane shows: the start page when it has no session, else its session's chat.
 use std::cell::Cell;
 use std::rc::Rc;
 
-use chatcn::StreamStatus;
-use chatcn::blocks::{
-    BlockChatActions, BlockPrompt, BlockSlot, CodingAgentProps, CodingWorkspace, coding_agent,
-};
-use chatcn::code::parse_patch;
-use chatcn::contract::ApprovalScope;
-use chatcn::planning::{ContextMeterProps, QueuedMessage};
-use chatcn::runs::PermissionModeOption;
-use cove_proto::{PermissionDecision, Request, RequestId, SessionStatus};
+use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{Callback, Div, Element, Icon, Signal, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, select, button, theme, toast, tooltip};
+use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast};
 
 use crate::agent_pane::agent_pane;
 use crate::app::{
     App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older,
-    new_project, new_session, now_unix, open_info, set_open_model, set_open_effort, open_mode, row, send, send_open, set_open_mode,
+    new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
 };
 use crate::attach_images::{self, Attached};
-use crate::chat_parts;
-use crate::items::picture;
+use crate::chat::{self, ChatActions, ChatProps, Side, Slot};
+use crate::chat_parts::{self, Role, Turn};
+use crate::items::{Cx, picture};
+use crate::model_settings::model_settings;
 use crate::net::Cmd;
 use crate::present;
 use crate::queue::edit_queue;
-use crate::renderers;
 use crate::session_details::session_details;
 
 // ── start page ───────────────────────────────────────────────────────────────
@@ -65,7 +58,11 @@ pub(crate) fn home(app: App) -> Element {
                         button(ButtonVariant::Outline, ButtonSize::Default)
                             .icon_start(icon(Icon::Plus).size(16.0))
                             .child("New project")
-                            .on_click(move |_| new_project(&app, &default_host(s))),
+                            .on_click(move |_| {
+                                if let Some(host) = default_host(s) {
+                                    new_project(&app, &host);
+                                }
+                            }),
                     ),
                 ),
         )
@@ -160,17 +157,21 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
                         .min_width(0.0)
                         .child(text(p.name.clone()).font_weight(500).truncate(true))
                         .child(
-                            text(format!("{} · {}", present::host_label(&host), p.path))
+                            text(format!("{} · {}", crate::app::host_label(app.s, &host), p.path))
                                 .text_size(12.0)
                                 .text_color(t.muted_foreground)
                                 .truncate(true),
                         ),
                 )
                 .child(
+                    // Gives way before the name does: its shrink weight dwarfs the name column's, so a narrow
+                    // pane truncates it to nothing before the name loses a letter.
                     text(when)
                         .text_size(12.0)
                         .text_color(t.muted_foreground)
-                        .flex_shrink(0.0),
+                        .flex_shrink(1000.0)
+                        .min_width(0.0)
+                        .truncate(true),
                 )
                 .child(
                     icon(Icon::ArrowRight)
@@ -185,48 +186,16 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
 
 // ── a pane's session ─────────────────────────────────────────────────────────
 
-/// `pane`'s session as chatcn's coding-agent block: the thread, the composer with the host's queue, the changes the
-/// session made, and the session's details (or one of its agents) in the side panel.
+/// `pane`'s session as a chat: the thread, the composer with the host's queue, and the session's details (or one of
+/// its agents) in the side panel.
 pub(crate) fn conversation(app: App, pane: Pane) -> Element {
     let st = app.s;
-    let messages = move || {
-        let running = status_of(st, pane) == Some(SessionStatus::Running);
+    let running = move || status_of(st, pane) == Some(SessionStatus::Running);
+    let turns = move || {
         pane.transcript
-            .with(|t| chat_parts::display_messages(t.items(), running))
+            .with(|t| chat_parts::turns(t.items(), running()))
     };
-    let status = move || {
-        if pane.transcript.with(|t| t.header().last_error.is_some()) {
-            StreamStatus::Error
-        } else if status_of(st, pane) == Some(SessionStatus::Running) {
-            StreamStatus::Streaming
-        } else {
-            StreamStatus::Ready
-        }
-    };
-    let error = move || {
-        pane.transcript
-            .with(|t| t.header().last_error.as_ref().map(|(_, m)| m.clone()))
-    };
-    let title = move || open_session_info(st, pane).map(|(x, _)| x.title);
-    let host = move || {
-        pane.open
-            .with(|o| o.as_ref().map(|(h, _)| h.clone()).unwrap_or_default())
-    };
-    let (
-        send_app,
-        queue_app,
-        stop_app,
-        allow_app,
-        deny_app,
-        mode_app,
-        pick_app,
-        side_app,
-        older_app,
-        banner_app,
-    ) = (
-        app.clone(),
-        app.clone(),
-        app.clone(),
+    let (send_app, retry_app, queue_app, stop_app, mode_app, pick_app, paste_app) = (
         app.clone(),
         app.clone(),
         app.clone(),
@@ -235,8 +204,10 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         app.clone(),
         app.clone(),
     );
-    let send = move |p: BlockPrompt| {
-        let text = p.text.trim().to_owned();
+    let (side_app, older_app, banner_app, settings_app) =
+        (app.clone(), app.clone(), app.clone(), app.clone());
+    let send = move |text: String| {
+        let text = text.trim().to_owned();
         let images: Vec<_> = pane
             .attached
             .get_untracked()
@@ -262,91 +233,42 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         pane.attached.set(Vec::new());
         true
     };
-    let enqueue = send.clone();
-    let retry_app = app.clone();
-    let actions = BlockChatActions::default()
-        .on_send(send)
-        // The host queues a prompt sent during a turn and shows it in the live queue.
-        .on_enqueue(enqueue)
-        .regenerate(Some(Callback::new(move |answer: Option<String>| {
-            let Some((host, session)) = pane.open.get_untracked() else { return };
-            let thread = messages();
-            let prompt = match answer {
-                Some(id) => thread.windows(2).find_map(|pair| match pair {
-                    [prompt, reply] if reply.id == id => Some(prompt),
-                    _ => None,
-                }),
-                None => thread.iter().rev().find(|m| m.role == chatcn::Role::User),
-            };
-            // Retry only text prompts. A transcript image ID is not an upload.
-            if let Some(prompt) = prompt.filter(|m| m.role == chatcn::Role::User && m.parts.len() == 1) {
-                send_prompt(&retry_app, Undelivered {
-                    host, session, text: chat_parts::display_text(prompt), images: Vec::new(), error: String::new(),
-                });
-            }
-        })))
-        .on_edit(move |(id, _): (String, String)| {
-            if let Some(prompt) = messages().iter().find(|m| m.id == id && m.role == chatcn::Role::User) {
-                pane.composer.set(chat_parts::display_text(prompt));
-            }
-        })
-        .stop(Some(Callback::new(move |()| {
-            send_open(&stop_app, pane, |session| Request::Interrupt { session })
-        })))
-        .approve(Some(Callback::new(
-            move |(id, scope): (String, ApprovalScope)| {
-                let decision = if scope == ApprovalScope::Always {
-                    PermissionDecision::AllowAlways
-                } else {
-                    PermissionDecision::Allow
-                };
-                send_open(&allow_app, pane, |session| Request::AnswerPermission {
+    // Retry sends a text prompt again; a transcript image id is no upload, so a prompt with images is not retried.
+    let retry = move |answer: String| {
+        let Some((host, session)) = pane.open.get_untracked() else {
+            return;
+        };
+        let thread: Vec<Turn> = turns();
+        let prompt = thread
+            .windows(2)
+            .find_map(|pair| match pair {
+                [prompt, reply] if reply.key == answer && prompt.role == Role::User => Some(prompt),
+                _ => None,
+            })
+            .filter(|p| !chat_parts::has_images(p));
+        if let Some(prompt) = prompt {
+            send_prompt(
+                &retry_app,
+                Undelivered {
+                    host,
                     session,
-                    request_id: RequestId(id),
-                    decision,
-                });
-            },
-        )))
-        .deny(Some(Callback::new(
-            move |(id, why): (String, Option<String>)| {
-                let message = why.unwrap_or_else(|| "The user denied this in cove.".to_owned());
-                send_open(&deny_app, pane, |session| Request::AnswerPermission {
-                    session,
-                    request_id: RequestId(id),
-                    decision: PermissionDecision::Deny { message },
-                });
-            },
-        )));
-    let modes: Vec<PermissionModeOption> = present::MODES
+                    text: chat_parts::turn_text(prompt),
+                    images: Vec::new(),
+                    error: String::new(),
+                },
+            );
+        }
+    };
+    let actions = ChatActions {
+        send: Rc::new(send),
+        stop: Rc::new(move || send_open(&stop_app, pane, |session| Request::Interrupt { session })),
+        retry: Rc::new(retry),
+    };
+    let modes: Vec<(String, String)> = present::MODES
         .iter()
-        .map(|(_, v, label)| PermissionModeOption::new(*v, *label, mode_icon(v)))
+        .map(|(_, v, label)| ((*v).to_owned(), (*label).to_owned()))
         .collect();
-    let mode = gui::Bind::value(move || present::mode_value(open_mode(st, pane)).to_owned())
-        .on_change(move |v: String| {
-            if let Some(mode) = present::mode_of(&v) {
-                set_open_mode(&mode_app, pane, mode);
-            }
-        });
-    let queue = gui::Bind::value(move || {
-        pane.live.with(|l| {
-            l.queue
-                .iter()
-                .map(|q| QueuedMessage::new(q.id.clone(), q.text.clone()))
-                .collect::<Vec<_>>()
-        })
-    })
-    .on_change(move |next: Vec<QueuedMessage>| edit_queue(&queue_app, pane, &next));
-    let side_open =
-        gui::Bind::value(move || pane.details.get() || pane.agent_open.with(Option::is_some))
-            .on_change(move |open: bool| {
-                gui::batch(|| {
-                    if !open {
-                        pane.agent_open.set(None);
-                    }
-                    pane.details.set(open);
-                });
-            });
-    let side: BlockSlot = Rc::new(move || {
+    let side: Slot = Rc::new(move || {
         let a = side_app.clone();
         dynamic_view(
             move || pane.agent_open.get(),
@@ -357,7 +279,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         )
         .into_element()
     });
-    let older: BlockSlot = Rc::new(move || {
+    let older: Slot = Rc::new(move || {
         let a = older_app.clone();
         show(
             move || {
@@ -384,115 +306,93 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         )
         .into_element()
     });
-    let banner: BlockSlot = Rc::new(move || {
+    let banner: Slot = Rc::new(move || {
         let retry = banner_app.clone();
-        let (model_app, effort_app) = (banner_app.clone(), banner_app.clone());
-        column(8.0)
-            .child(row(6.0)
-                    .child(setting_select(
-                        "Model",
-                        present::MODELS.to_vec(),
-                        move || present::model_value(open_info(st, pane).and_then(|x| x.model).as_deref()),
-                        move |v| set_open_model(&model_app, pane, present::model_of(v)),
-                    ))
-                    .child(setting_select(
-                        "Effort",
-                        present::EFFORTS.iter().map(|(_, v, label)| (*v, *label)).collect(),
-                        move || present::effort_value(open_info(st, pane).and_then(|x| x.effort)).to_owned(),
-                        move |v| {
-                            if let Some(effort) = present::effort_of(v) {
-                                set_open_effort(&effort_app, pane, effort);
-                            }
-                        },
-                    ))
-            )
-            .child(show(
-                move || {
-                    st.undelivered.with(|u| {
-                        u.as_ref().is_some_and(|u| {
-                            pane.open
-                                .with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone())))
-                        })
+        show(
+            move || {
+                st.undelivered.with(|u| {
+                    u.as_ref().is_some_and(|u| {
+                        pane.open
+                            .with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone())))
                     })
-                },
-                move || undelivered_banner(&retry),
-            ))
-            .child(show(
-                move || !pane.attached.with(Vec::is_empty),
-                move || attachment_tray(pane),
-            ))
-            .into_element()
-    });
-    let details: BlockSlot = Rc::new(move || {
-        tooltip(
-            button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                .named("session-details")
-                .child(icon(Icon::PanelLeft).size(16.0))
-                .on_click(move |_| pane.details.update(|d| *d = !*d)),
-            text("Session details"),
+                })
+            },
+            move || undelivered_banner(&retry),
         )
         .into_element()
     });
-    coding_agent(
-        CodingAgentProps::default()
-            .messages(messages)
-            .status(status)
-            .error(error)
-            .title(title)
-            .branch(move || pane.live.with(|l| l.branch.clone().unwrap_or_default()))
-            .model(move || pane.live.with(|l| l.model.clone().unwrap_or_default()))
-            .context(move || {
-                pane.live.with(|l| {
-                    let c = l.context?;
-                    let mut meter = ContextMeterProps::new(c.window?, Vec::new());
-                    meter.used = Some(c.used);
-                    Some(meter)
-                })
+    let settings: Slot = Rc::new(move || model_settings(settings_app.clone(), pane));
+    let attachments: Slot = Rc::new(move || attachment_tray(pane));
+    chat::chat(ChatProps {
+        cx: Cx {
+            app: app.clone(),
+            pane,
+            live: false,
+        },
+        turns: Rc::new(turns),
+        busy: Rc::new(running),
+        actions,
+        draft: pane.composer,
+        queue: Rc::new(move || {
+            pane.live.with(|l| {
+                l.queue
+                    .iter()
+                    .map(|q| (q.id.clone(), q.text.clone()))
+                    .collect()
             })
-            .workspace(move || CodingWorkspace {
-                files: pane.live.with(|l| {
-                    l.changes.as_ref().map(|files| {
-                        files
-                            .iter()
-                            .flat_map(|f| parse_patch(&f.patch, false))
-                            .map(|d| (d.changed(), d))
-                            .collect()
-                    })
-                }),
-                ..CodingWorkspace::default()
+        }),
+        on_queue: Callback::new(move |next: Vec<(String, String)>| {
+            edit_queue(&queue_app, pane, &next)
+        }),
+        can_steer: Rc::new(move || pane.live.with(|l| l.can_steer)),
+        on_steer: {
+            let app = app.clone();
+            Callback::new(move |id: String| {
+                send_open(&app, pane, |session| Request::SteerQueued { session, id });
             })
-            .queue(queue)
-            .steer(false)
-            .mode_while_busy(true)
-            .permission_modes(modes)
-            .permission_mode(mode)
-            .attachments(true)
-            .on_pick_files(move |_| pick_images(&pick_app))
-            .draft(pane.composer)
-            .message_parts(renderers::data_parts(host, actions.regenerate.clone()))
-            .actions(actions)
-            .header_actions(Some(details))
-            .before_thread(Some(older))
-            .banner(Some(banner))
-            .side_panel(Some(side))
-            .side_panel_open(side_open)
-            .tool_renderers(Some(renderers::renderers(&app, pane)))
-            .placeholder("Message Claude…".to_owned())
-            .queue_placeholder("Queue a message for after this turn…".to_owned())
-            .empty_title("No messages yet".to_owned())
-            .empty_description("Ask Claude something below.".to_owned())
-            .full_height(true),
-    )
-}
-
-/// The glyph of a permission mode in the picker.
-fn mode_icon(mode: &str) -> Icon {
-    match mode {
-        "plan" => Icon::ListChecks,
-        "acceptEdits" => Icon::Pencil,
-        "bypassPermissions" => Icon::ShieldAlert,
-        _ => Icon::Eye,
-    }
+        },
+        todos: Rc::new(move || {
+            pane.transcript
+                .with(|t| chat_parts::latest_todos(t.items()))
+        }),
+        context: Rc::new(move || {
+            pane.live.with(|l| {
+                let c = l.context?;
+                Some((c.used, c.window?))
+            })
+        }),
+        modes,
+        mode: Rc::new(move || present::mode_value(open_mode(st, pane)).to_owned()),
+        on_mode: Callback::new(move |v: String| {
+            if let Some(mode) = present::mode_of(&v) {
+                set_open_mode(&mode_app, pane, mode);
+            }
+        }),
+        on_pick_files: Callback::new(move |()| pick_images(&pick_app)),
+        on_paste: Rc::new(move || paste_image(&paste_app)),
+        before_thread: older,
+        banner,
+        settings,
+        attachments,
+        has_attachments: Rc::new(move || !pane.attached.with(Vec::is_empty)),
+        focused: Rc::new(move || st.layout.with(|w| w.focus() == Some(pane.id))),
+        focus_request: pane.focus_composer,
+        side_panel: side,
+        // An agent the user opened shows even in a narrow pane; the details wait for room beside the thread.
+        side: Rc::new(move || {
+            if pane.agent_open.with(Option::is_some) {
+                Side::Always
+            } else if pane.details.get() {
+                Side::IfRoom
+            } else {
+                Side::Closed
+            }
+        }),
+        placeholder: "Message Claude…".to_owned(),
+        queue_placeholder: "Queue a message for after this turn…".to_owned(),
+        empty_title: "No messages yet".to_owned(),
+        empty_description: "Ask Claude something below.".to_owned(),
+    })
 }
 
 /// `pane`'s session's status: the transcript's, else the session list's. Tracks both.
@@ -539,6 +439,22 @@ fn pick_images(app: &App) {
     }
 }
 
+/// Hands the clipboard's image, if it holds one, to `app.picked`; `true` when it did (the paste is then taken).
+fn paste_image(app: &App) -> bool {
+    match attach_images::clipboard_png() {
+        Ok(Some(png)) => {
+            // The window closed: nothing to attach to.
+            let _ = app.picked.send(Ok(vec![png]));
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            fail(e);
+            false
+        }
+    }
+}
+
 /// The composer's images, each with a remove button.
 fn attachment_tray(s: Pane) -> Element {
     row(8.0)
@@ -556,6 +472,7 @@ fn attachment_tray(s: Pane) -> Element {
                             .child(picture(&a.thumb, 64.0))
                             .child(
                                 button(ButtonVariant::Ghost, ButtonSize::IconXs)
+                                    .aria_label("Remove image")
                                     .child(icon(Icon::CircleX).size(14.0))
                                     .on_click(move |_| {
                                         s.attached.update(|v| v.retain(|x| x.id != id));
@@ -587,7 +504,7 @@ pub(crate) fn send_prompt(app: &App, p: Undelivered) {
             },
         );
     } else {
-        let error = format!("{} is not connected", present::host_label(&p.host));
+        let error = format!("{} is not connected", crate::app::host_label(s, &p.host));
         s.undelivered.set(Some(Undelivered { error, ..p }));
     }
 }
@@ -649,30 +566,4 @@ fn undelivered_banner(app: &App) -> Div {
                 .child("Dismiss")
                 .on_click(move |_| s.undelivered.set(None)),
         )
-}
-
-fn setting_select(
-    placeholder: &'static str,
-    items: Vec<(&'static str, &'static str)>,
-    value: impl Fn() -> String + 'static,
-    on_change: impl Fn(&str) + 'static,
-) -> Element {
-    select(
-        gui::Bind::value(move || Some(value())).on_change(move |v: Option<String>| {
-            if let Some(v) = v {
-                on_change(&v);
-            }
-        }),
-        move |cx| {
-            let items = items.clone();
-            vec![
-                cx.value(placeholder),
-                cx.content(move |c| items.iter().map(|(v, label)| c.item(*v, *label).finish()).collect()).min_width(200.0).finish(),
-            ]
-        },
-    )
-    .size(SelectSize::Sm)
-    .border(0.0)
-    .background(None::<gui::Color>)
-    .into_element()
 }

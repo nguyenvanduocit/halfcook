@@ -10,12 +10,14 @@ pub mod envcap;
 pub mod eventlog;
 pub mod folders;
 pub mod gitstate;
+pub mod host_id;
 pub mod images;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 pub mod launcher;
 pub mod mapping;
 pub mod mcp;
+pub mod models;
 pub mod peers;
 pub mod procscan;
 #[cfg(windows)]

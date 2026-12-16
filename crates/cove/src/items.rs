@@ -17,9 +17,11 @@ use shadcn::{
 };
 
 use crate::app::{
-    AMBER, App, BLUE, GREEN, Pane, RED, Shot, State, VIOLET, column, mono, open_url, row, send_open,
+    AMBER, App, BLUE, GREEN, Pane, RED, Shot, State, VIOLET, column, mono, open_url, row, send,
+    send_open,
 };
 use crate::diff::{FileDiff, Line, ToolBody};
+use crate::net::Cmd;
 use crate::present::{self, Picked};
 use crate::view::{Item, PendingCard, ToolResult};
 
@@ -37,21 +39,22 @@ pub(crate) struct Cx {
     pub(crate) live: bool,
 }
 
-/// `img` in a box `height` pixels high, its width keeping the aspect.
+/// `img` `height` pixels high, keeping its aspect; narrower and shorter when that is wider than its parent.
 pub(crate) fn picture(img: &ImageSource, height: f32) -> Div {
     let (w, h) = img.size();
-    let width = if h == 0 {
-        height
+    let ratio = if h == 0 {
+        1.0
     } else {
-        height * f32::from(u16::try_from(w).unwrap_or(u16::MAX))
+        f32::from(u16::try_from(w).unwrap_or(u16::MAX))
             / f32::from(u16::try_from(h).unwrap_or(u16::MAX))
     };
     div()
-        .width(width)
-        .height(height)
+        .width(height * ratio)
+        .max_width(pct(100.0))
+        .aspect_ratio(ratio)
         .radius(8.0)
         .overflow(Overflow::Hidden)
-        .child(image(img.clone()).width(width).height(height))
+        .child(image(img.clone()).width(pct(100.0)).height(pct(100.0)))
 }
 
 /// The icon beside a tool call's name.
@@ -107,7 +110,11 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             })
             .into_element()
         }
-        Item::Assistant { markdown: md } => div().child(crate::chat_text::reply(md)).into_element(),
+        Item::Assistant { markdown: md } => div()
+            .child(crate::chat_text::reply(md, &|src, alt| {
+                reply_picture(cx, src, alt)
+            }))
+            .into_element(),
         Item::Thinking { text: body } => thought(cx, &format!("thinking/{key}"), body, false),
         Item::Tool {
             id,
@@ -180,7 +187,11 @@ pub(crate) fn thought(cx: &Cx, key: &str, words: &str, writing: bool) -> Element
 
 /// A sent message's images, each shown once loaded.
 fn sent_images(s: State, ids: &[ImageId]) -> Div {
-    let mut r = row(6.0).flex_wrap(true);
+    // As wide as the message, so a picture wider than that shrinks instead of spilling out of the pane.
+    let mut r = row(6.0)
+        .flex_wrap(true)
+        .width(pct(100.0))
+        .justify_content(Justify::End);
     for id in ids {
         let key = id.0.clone();
         r = r.child(dynamic_view(
@@ -202,6 +213,74 @@ fn sent_images(s: State, ids: &[ImageId]) -> Div {
         ));
     }
     r
+}
+
+/// An image a reply names: an http(s) URL this app downloads, or a file on the session's host (absolute,
+/// `~/`-relative or relative to its project). Asked for once it shows; other sources show as their alt text.
+fn reply_picture(cx: &Cx, src: &str, alt: &str) -> Element {
+    let t = theme();
+    let label = if alt.is_empty() { src } else { alt }.to_owned();
+    let web = src.starts_with("https://") || src.starts_with("http://");
+    let on_host = !src.contains("://") || src.starts_with("file://");
+    let open = cx.pane.open.get_untracked();
+    let Some((host, session)) = open.filter(|_| web || on_host) else {
+        return text(format!("[image: {label}]"))
+            .text_color(t.muted_foreground)
+            .into_element();
+    };
+    // A URL looks the same from every session; a path means a file on one session's host.
+    let key = if web {
+        src.to_owned()
+    } else {
+        format!("{host}\n{}\n{src}", session.0)
+    };
+    let (app, wanted, source) = (cx.app.clone(), key.clone(), src.to_owned());
+    gui::on_mounted(move || {
+        let mut missing = false;
+        app.s.images.update(|m| {
+            if !m.contains_key(&wanted) {
+                m.insert(wanted.clone(), Shot::Loading);
+                missing = true;
+            }
+        });
+        if missing {
+            send(
+                &app,
+                if web {
+                    Cmd::FetchImage {
+                        url: source,
+                        key: wanted,
+                    }
+                } else {
+                    Cmd::ReadImage {
+                        host,
+                        session,
+                        path: source,
+                        key: wanted,
+                    }
+                },
+            );
+        }
+    });
+    let s = cx.app.s;
+    dynamic_view(
+        move || s.images.with(|m| m.get(&key).cloned()),
+        move |shot: &Option<Shot>| {
+            let t = theme();
+            match shot {
+                Some(Shot::Ready(img)) => picture(img, 320.0).into_element(),
+                Some(Shot::Failed(e)) => text(format!("{label}: image unavailable ({e})"))
+                    .text_size(13.0)
+                    .text_color(t.muted_foreground)
+                    .into_element(),
+                Some(Shot::Loading) | None => text("loading image…")
+                    .text_size(13.0)
+                    .text_color(t.muted_foreground)
+                    .into_element(),
+            }
+        },
+    )
+    .into_element()
 }
 
 /// What a step row says: a muted icon and label, and a detail after the label.
@@ -445,6 +524,7 @@ fn open_agent(s: Pane, id: &str) -> Element {
     tooltip(
         button(ButtonVariant::Ghost, ButtonSize::IconSm)
             .named("open-agent")
+            .aria_label("Open agent")
             .child(icon(Icon::ExternalLink).size(12.0))
             .on_click(move |_| s.agent_open.set(Some(id.clone()))),
         text("Open agent"),
@@ -479,15 +559,19 @@ fn tool_body(
                     .take(MAX_LINES)
                     .map(|l| line_view('+', l, Some(Color::hex(GREEN).opacity(0.15)))),
             ),
-        ToolBody::Raw(v) => {
-            tool_text(&present::cut(&present::tool_input_text(name, v), MAX_TOOL_TEXT))
-        }
+        ToolBody::Raw(v) => tool_text(&present::cut(
+            &present::tool_input_text(name, v),
+            MAX_TOOL_TEXT,
+        )),
     };
     let mut col = column(0.0).child(section(input));
     if let Some(r) = result {
         let shown = present::cut(&present::result_text(&r.content), MAX_TOOL_TEXT);
-        let out = tool_text(&shown)
-            .text_color(if r.is_error { t.destructive } else { t.muted_foreground });
+        let out = tool_text(&shown).text_color(if r.is_error {
+            t.destructive
+        } else {
+            t.muted_foreground
+        });
         col = col.child(section(out).border_top(1.0).border_color(t.border));
     }
     if !children.is_empty() {
@@ -679,7 +763,9 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
                     .padding(10.0)
                     .radius(6.0)
                     .background(t.background)
-                    .child(crate::chat_text::reply(plan)),
+                    .child(crate::chat_text::reply(plan, &|src, alt| {
+                        reply_picture(cx, src, alt)
+                    })),
             )
             .child(
                 row(8.0)

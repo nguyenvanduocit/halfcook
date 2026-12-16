@@ -11,8 +11,8 @@ use shadcn::{
 };
 
 use crate::app::{
-    App, HostView, ProjectView, archive_session, column, current_project, dot, focused_session,
-    new_project, new_session, open_session, row, status_color,
+    AMBER, App, BLUE, GREEN, HostView, ProjectView, archive_session, column, current_project, dot,
+    focused_session, new_project, new_session, open_session, row,
 };
 use crate::net::SignIn;
 use crate::{present, settings};
@@ -49,6 +49,7 @@ fn top(app: &App) -> Div {
     let a = app.clone();
     let start = button(ButtonVariant::Ghost, ButtonSize::IconSm)
         .named("new-session")
+        .aria_label("New session")
         .child(icon(Icon::Pencil).size(15.0))
         .disabled(move || current_project(s).is_none())
         .on_click(move |_| {
@@ -56,15 +57,18 @@ fn top(app: &App) -> Div {
                 new_session(&a, host, project);
             }
         });
-    // Beside the window's buttons, on their line.
+    // Beside the window's buttons, on their line. The window's title bar: a press moves the window, a double click
+    // zooms or minimizes it as the system setting says; the new-session button still takes its own presses.
     row(8.0)
+        .window_drag(true)
         .height(crate::app::title_row_height)
         .padding_left(crate::app::title_row_start)
         .padding_right(10.0)
         .margin_bottom(6.0)
         .child(text("cove").font_weight(600).text_size(15.0).flex_grow(1.0))
         .child(tooltip(
-            div().child(start),
+            // The tooltip's trigger: a disabled button takes no hover of its own.
+            div().aria_label("New session").child(start),
             text_bound(move || {
                 if current_project(s).is_some() {
                     "New session"
@@ -76,9 +80,10 @@ fn top(app: &App) -> Div {
         ))
 }
 
-/// A small icon button that shows only while `hovered` holds.
-fn hover_action(hovered: Signal<bool>, glyph: Icon) -> shadcn::Button {
+/// A small icon button, called `label`, that shows only while `hovered` holds.
+fn hover_action(hovered: Signal<bool>, glyph: Icon, label: &'static str) -> shadcn::Button {
     button(ButtonVariant::Ghost, ButtonSize::IconXs)
+        .aria_label(label)
         .child(icon(glyph).size(14.0))
         .opacity(move || if hovered.get() { 1.0 } else { 0.0 })
 }
@@ -119,7 +124,7 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     let key = format!("h:{name}");
     let hovered = Signal::new(false);
     let (a, host) = (app.clone(), name.clone());
-    let glyph = if name == crate::hosts::THIS_MAC {
+    let glyph = if r.with_item(|h| h.local) {
         Icon::House
     } else {
         Icon::Cloud
@@ -139,7 +144,7 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
                 .on_click(move |_| toggle(s, &k1))
                 .child(icon(glyph).size(15.0).text_color(t.muted_foreground))
                 .child(
-                    text(present::host_label(&name))
+                    text_bound(move || r.with_item(|h| h.label.clone()))
                         .text_size(13.0)
                         .font_weight(600)
                         .truncate(true)
@@ -161,7 +166,7 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
                 .child(div().flex_grow(1.0).height(20.0)),
         )
         .child(tooltip(
-            hover_action(hovered, Icon::Plus)
+            hover_action(hovered, Icon::Plus, "New project")
                 .named("host-new-project")
                 .on_click(move |_| new_project(&a, &host)),
             text("New project"),
@@ -273,7 +278,7 @@ fn project_section(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div
                 .child(div().flex_grow(1.0).height(20.0)),
         )
         .child(tooltip(
-            hover_action(hovered, Icon::Plus)
+            hover_action(hovered, Icon::Plus, "New session")
                 .named("project-new-session")
                 .on_click(move |_| new_session(&a, h1.clone(), id1.clone())),
             text("New session"),
@@ -281,7 +286,7 @@ fn project_section(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div
         .child(
             dropdown_menu()
                 .child(dropdown_menu_trigger(
-                    hover_action(hovered, Icon::Ellipsis).named("project-menu"),
+                    hover_action(hovered, Icon::Ellipsis, "Project actions").named("project-menu"),
                 ))
                 .child(
                     dropdown_menu_content().child(
@@ -368,7 +373,10 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
             }
         })
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
-        .child(session_glyph())
+        .child(dynamic_view(
+            move || r.with_item(|x| x.status),
+            |status| status_glyph(*status),
+        ))
         .child(
             text_bound(move || {
                 r.with_item(|x| {
@@ -384,32 +392,13 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
             .min_width(0.0)
             .flex_grow(1.0),
         )
-        .child(dynamic_view(
-            move || r.with_item(|x| x.status),
-            move |status| {
-                let status = *status;
-                if matches!(
-                    status,
-                    SessionStatus::Running | SessionStatus::WaitingForUser
-                ) {
-                    row(5.0)
-                        .flex_shrink(0.0)
-                        .child(dot(status_color(status), 6.0))
-                        .child(
-                            text(present::status_word(status))
-                                .text_size(11.0)
-                                .text_color(status_color(status)),
-                        )
-                } else {
-                    let at = at.clone();
-                    row(0.0).flex_shrink(0.0).child(
-                        text_bound(move || present::ago(&at, now.get()))
-                            .text_size(11.0)
-                            .text_color(theme().muted_foreground),
-                    )
-                }
-            },
-        ));
+        .child(
+            row(0.0).flex_shrink(0.0).child(
+                text_bound(move || present::ago(&at, now.get()))
+                    .text_size(11.0)
+                    .text_color(t.muted_foreground),
+            ),
+        );
     context_menu()
         .child(context_menu_trigger(area))
         .child(
@@ -425,21 +414,36 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         .into_element()
 }
 
-/// The tile in front of a Claude Code session.
-fn session_glyph() -> Div {
-    div()
+/// The status in front of a session: a ring around a dot while the session is active, a plain dot once it settles.
+fn status_glyph(status: SessionStatus) -> Div {
+    let (color, active) = match status {
+        SessionStatus::Running => (Color::hex(BLUE), true),
+        SessionStatus::WaitingForUser => (Color::hex(AMBER), true),
+        SessionStatus::Idle => (Color::hex(GREEN), false),
+        SessionStatus::Stopped => (theme().muted_foreground, false),
+    };
+    let frame = div()
         .size(20.0)
-        .radius(5.0)
         .flex_shrink(0.0)
-        .background(Color::hex(CLAUDE))
         .display(Display::Flex)
         .align_items(Align::Center)
-        .justify_content(Justify::Center)
-        .child(icon(Icon::Sparkles).size(12.0).text_color(Color::WHITE))
+        .justify_content(Justify::Center);
+    if active {
+        frame.child(
+            div()
+                .size(14.0)
+                .radius(7.0)
+                .border(1.5)
+                .border_color(color)
+                .display(Display::Flex)
+                .align_items(Align::Center)
+                .justify_content(Justify::Center)
+                .child(dot(color, 6.0)),
+        )
+    } else {
+        frame.child(dot(color, 8.0))
+    }
 }
-
-/// Claude's own orange.
-const CLAUDE: u32 = 0xd9_77_57;
 
 /// Settings, and this Mac's Tailscale sign-in while it needs the user.
 fn footer(app: App) -> Div {

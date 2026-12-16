@@ -634,6 +634,7 @@ fn control_icon(
     tooltip(
         button(ButtonVariant::Ghost, ButtonSize::IconXs)
             .named(name)
+            .aria_label(label)
             .child(icon(glyph).size(13.0))
             .on_click(move |_| act()),
         text(label),

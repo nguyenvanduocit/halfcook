@@ -10,10 +10,12 @@ use gui::ImageSource;
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// Most images one prompt carries.
 pub const MAX_IMAGES: usize = 10;
-/// Longest side of a composer thumbnail, in pixels.
-const THUMB: u32 = 160;
-/// Longest side of an image shown in a sent message, in pixels.
-const SHOWN: u32 = 640;
+/// Most pixels (width, height) a composer thumbnail keeps: it shows 64 points high, twice that on a Retina screen.
+const THUMB: (u32, u32) = (1024, 128);
+/// Most pixels (width, height) an image in a sent message keeps: it shows 120 points high, at most a pane wide.
+pub const SENT: (u32, u32) = (2048, 240);
+/// Most pixels (width, height) an image in a reply keeps: it shows up to 320 points high, at most a pane wide.
+pub const REPLY: (u32, u32) = (2048, 640);
 
 /// An image waiting in the composer.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,20 +74,20 @@ pub fn attach(bytes: &[u8], already: usize, id: u64) -> Result<Attached, String>
     })
 }
 
-/// A sent message's image (base64) decoded for display.
-pub fn shown(data_base64: &str) -> Result<ImageSource, String> {
+/// An image (base64) decoded for display, scaled down to fit `fit` pixels.
+pub fn shown(data_base64: &str, fit: (u32, u32)) -> Result<ImageSource, String> {
     let bytes = STANDARD
         .decode(data_base64)
         .map_err(|e| format!("bad image data: {e}"))?;
-    decode(&bytes, SHOWN)
+    decode(&bytes, fit)
 }
 
-/// `bytes` decoded and scaled to fit `side` pixels.
-fn decode(bytes: &[u8], side: u32) -> Result<ImageSource, String> {
+/// `bytes` decoded and scaled down, keeping the aspect, to fit `(width, height)` pixels.
+pub fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Result<ImageSource, String> {
     let img =
         image::load_from_memory(bytes).map_err(|e| format!("Could not read the image: {e}"))?;
-    let img = if img.width() > side || img.height() > side {
-        img.thumbnail(side, side)
+    let img = if img.width() > width || img.height() > height {
+        img.thumbnail(width, height)
     } else {
         img
     };
@@ -128,6 +130,26 @@ pub fn pick_files() -> Result<Vec<Vec<u8>>, String> {
         .collect()
 }
 
+/// The clipboard's image as PNG bytes; `None` when it holds none. Reads the clipboard, never writes it.
+pub fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+    let img = match clipboard.get_image() {
+        Ok(img) => img,
+        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        Err(e) => return Err(format!("clipboard: {e}")),
+    };
+    let (w, h) = (
+        u32::try_from(img.width).map_err(|e| e.to_string())?,
+        u32::try_from(img.height).map_err(|e| e.to_string())?,
+    );
+    let rgba = image::RgbaImage::from_raw(w, h, img.bytes.into_owned())
+        .ok_or_else(|| "clipboard: the image's size does not match its pixels".to_owned())?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    rgba.write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| format!("clipboard: {e}"))?;
+    Ok(Some(png.into_inner()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -144,7 +166,7 @@ mod tests {
         let a = attach(&png, 0, 7).unwrap();
         assert_eq!(
             (a.input.media_type.as_str(), a.thumb.size()),
-            ("image/png", (160, 80))
+            ("image/png", (256, 128))
         );
         assert_eq!(STANDARD.decode(&a.input.data_base64).unwrap(), png);
         assert_eq!(

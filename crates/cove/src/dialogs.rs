@@ -3,7 +3,9 @@ use std::cell::Cell;
 
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
-use gui::{Element, FocusHandle, Icon, Key, KeyEvent, NamedKey, ScrollHandle, div, icon, text, text_bound};
+use gui::{
+    Element, FocusHandle, Icon, Key, KeyEvent, NamedKey, ScrollHandle, div, icon, text, text_bound,
+};
 use shadcn::{ButtonSize, ButtonVariant, alert_dialog, button, dialog, input, theme};
 
 use crate::app::{App, Listing, State, column, mono, row, send};
@@ -18,56 +20,103 @@ const COLUMN_PADDING: f32 = 6.0;
 /// The width of one column.
 const COLUMN: f32 = 200.0;
 /// The home sub-folders the sidebar lists under Favorites when the host has them.
-const FAVORITES: [(&str, Icon); 3] = [("Desktop", Icon::Frame), ("Documents", Icon::FileText), ("Downloads", Icon::Download)];
+const FAVORITES: [(&str, Icon); 3] = [
+    ("Desktop", Icon::Frame),
+    ("Documents", Icon::FileText),
+    ("Downloads", Icon::Download),
+];
 
 /// Makes a project on the dialog's host: a folder picked or typed (created when missing) and a name.
 pub(crate) fn new_project(app: App) -> Element {
     let s = app.s;
     let (typed, picker, create) = (app.clone(), app.clone(), app.clone());
-    dialog(text_bound(move || format!("New project on {}", present::host_label(&s.form_host.get().unwrap_or_default()))), |p| {
-        p.named("new-project-dialog")
-            .max_width(880.0)
-            .width(pct(100.0))
-            .description("A project is a folder on the host; its sessions run Claude Code there.")
-            .child(
-                column(6.0)
-                    .min_width(0.0)
-                    .child(text("Folder").text_size(13.0).font_weight(500))
-                    .child(input().model(s.pf_path).placeholder("/absolute/path/on/the/host").on_change(move |v: String| fetch(&typed, &v))),
+    dialog(
+        text_bound(move || {
+            format!(
+                "New project on {}",
+                crate::app::host_label(s, &s.form_host.get().unwrap_or_default())
             )
-            .child(folder_picker(picker))
-            .child(
-                column(6.0)
-                    .child(text("Name").text_size(13.0).font_weight(500))
-                    .child(input().model(s.pf_name).placeholder(move || {
-                        let folder = present::folder_name(present::clean_path(&s.pf_path.get()));
-                        if folder.is_empty() { "Named after the folder".to_owned() } else { folder }
-                    })),
-            )
-            .child(show(
-                move || s.pf_error.get().is_some(),
-                move || {
-                    row(6.0)
-                        .child(icon(Icon::CircleAlert).size(14.0).text_color(theme().destructive))
-                        .child(text_bound(move || s.pf_error.get().unwrap_or_default()).text_size(13.0).text_color(theme().destructive))
-                },
-            ))
-            .footer(|f| {
-                f.close(button(ButtonVariant::Outline, ButtonSize::Sm).child("Cancel")).child(
-                    button(ButtonVariant::Default, ButtonSize::Sm)
-                        .child("Create project")
-                        .disabled(move || s.pf_path.get().trim().is_empty())
-                        .on_click(move |_| {
-                            let Some(host) = s.form_host.get_untracked() else { return };
-                            s.pf_error.set(None);
-                            let path = s.pf_path.get_untracked().trim().to_owned();
-                            let name = s.pf_name.get_untracked().trim().to_owned();
-                            let name = if name.is_empty() { present::folder_name(&path) } else { name };
-                            send(&create, Cmd::CreateProject { host, name, path, create_dir: true });
-                        }),
+        }),
+        |p| {
+            p.named("new-project-dialog")
+                .max_width(880.0)
+                .width(pct(100.0))
+                .description(
+                    "A project is a folder on the host; its sessions run Claude Code there.",
                 )
-            })
-    })
+                .child(
+                    column(6.0)
+                        .min_width(0.0)
+                        .child(text("Folder").text_size(13.0).font_weight(500))
+                        .child(
+                            input()
+                                .model(s.pf_path)
+                                .placeholder("/absolute/path/on/the/host")
+                                .on_change(move |v: String| fetch(&typed, &v)),
+                        ),
+                )
+                .child(folder_picker(picker))
+                .child(
+                    column(6.0)
+                        .child(text("Name").text_size(13.0).font_weight(500))
+                        .child(input().model(s.pf_name).placeholder(move || {
+                            let folder =
+                                present::folder_name(present::clean_path(&s.pf_path.get()));
+                            if folder.is_empty() {
+                                "Named after the folder".to_owned()
+                            } else {
+                                folder
+                            }
+                        })),
+                )
+                .child(show(
+                    move || s.pf_error.get().is_some(),
+                    move || {
+                        row(6.0)
+                            .child(
+                                icon(Icon::CircleAlert)
+                                    .size(14.0)
+                                    .text_color(theme().destructive),
+                            )
+                            .child(
+                                text_bound(move || s.pf_error.get().unwrap_or_default())
+                                    .text_size(13.0)
+                                    .text_color(theme().destructive),
+                            )
+                    },
+                ))
+                .footer(|f| {
+                    f.close(button(ButtonVariant::Outline, ButtonSize::Sm).child("Cancel"))
+                        .child(
+                            button(ButtonVariant::Default, ButtonSize::Sm)
+                                .child("Create project")
+                                .disabled(move || s.pf_path.get().trim().is_empty())
+                                .on_click(move |_| {
+                                    let Some(host) = s.form_host.get_untracked() else {
+                                        return;
+                                    };
+                                    s.pf_error.set(None);
+                                    let path = s.pf_path.get_untracked().trim().to_owned();
+                                    let name = s.pf_name.get_untracked().trim().to_owned();
+                                    let name = if name.is_empty() {
+                                        present::folder_name(&path)
+                                    } else {
+                                        name
+                                    };
+                                    send(
+                                        &create,
+                                        Cmd::CreateProject {
+                                            host,
+                                            name,
+                                            path,
+                                            create_dir: true,
+                                        },
+                                    );
+                                }),
+                        )
+                })
+        },
+    )
     .open(s.pf_open)
     .into_element()
 }
@@ -83,13 +132,18 @@ fn retry_home(app: &App) {
 /// Asks the host for each folder the columns show for `selected` that is not listed yet.
 fn fetch(app: &App, selected: &str) {
     let s = app.s;
-    let Some(host) = s.form_host.get_untracked() else { return };
+    let Some(host) = s.form_host.get_untracked() else {
+        return;
+    };
     let root = s.pf_root.get_untracked();
     if root.is_empty() {
         return;
     }
     let missing: Vec<String> = s.pf_listings.with_untracked(|m| {
-        present::column_paths(&root, selected).into_iter().filter(|p| !m.contains_key(p)).collect()
+        present::column_paths(&root, selected)
+            .into_iter()
+            .filter(|p| !m.contains_key(p))
+            .collect()
     });
     if missing.is_empty() {
         return;
@@ -100,7 +154,13 @@ fn fetch(app: &App, selected: &str) {
         }
     });
     for path in missing {
-        send(app, Cmd::ListFolders { host: host.clone(), path: Some(path) });
+        send(
+            app,
+            Cmd::ListFolders {
+                host: host.clone(),
+                path: Some(path),
+            },
+        );
     }
 }
 
@@ -146,35 +206,64 @@ fn folder_picker(app: App) -> Element {
     let s: State = app.s;
     let t = theme();
     let focus = FocusHandle::new();
-    let frame = column(0.0).min_width(0.0).radius(8.0).border(1.0).border_color(t.border).overflow_x(Overflow::Hidden);
-    let body = dynamic_view(move || s.pf_home.get(), move |home: &Option<Result<String, String>>| {
-        let t = theme();
-        let center = |e: Element| column(8.0).height(380.0).justify_content(Justify::Center).align_items(Align::Center).child(e);
-        match home {
-            None => center(text("Loading folders…").text_size(13.0).text_color(t.muted_foreground).into_element()).into_element(),
-            Some(Err(e)) => {
-                let a = app.clone();
-                center(text(e.clone()).text_size(13.0).text_color(t.destructive).into_element())
-                    .child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Try again").on_click(move |_| retry_home(&a)))
-                    .into_element()
-            }
-            Some(Ok(home)) => column(0.0)
-                .min_width(0.0)
-                .child({
-                    let keys = app.clone();
-                    row(0.0)
-                        .align_items(Align::Stretch)
-                        .height(380.0)
-                        .track_focus(focus)
-                        .tab_stop(false)
-                        .on_key_down(move |e: &KeyEvent| arrow(&keys, e))
-                        .child(sidebar(app.clone(), home.clone()))
-                        .child(columns(app.clone()))
-                })
-                .child(path_bar(app.clone()))
+    let frame = column(0.0)
+        .min_width(0.0)
+        .radius(8.0)
+        .border(1.0)
+        .border_color(t.border)
+        .overflow_x(Overflow::Hidden);
+    let body = dynamic_view(
+        move || s.pf_home.get(),
+        move |home: &Option<Result<String, String>>| {
+            let t = theme();
+            let center = |e: Element| {
+                column(8.0)
+                    .height(380.0)
+                    .justify_content(Justify::Center)
+                    .align_items(Align::Center)
+                    .child(e)
+            };
+            match home {
+                None => center(
+                    text("Loading folders…")
+                        .text_size(13.0)
+                        .text_color(t.muted_foreground)
+                        .into_element(),
+                )
                 .into_element(),
-        }
-    });
+                Some(Err(e)) => {
+                    let a = app.clone();
+                    center(
+                        text(e.clone())
+                            .text_size(13.0)
+                            .text_color(t.destructive)
+                            .into_element(),
+                    )
+                    .child(
+                        button(ButtonVariant::Outline, ButtonSize::Xs)
+                            .child("Try again")
+                            .on_click(move |_| retry_home(&a)),
+                    )
+                    .into_element()
+                }
+                Some(Ok(home)) => column(0.0)
+                    .min_width(0.0)
+                    .child({
+                        let keys = app.clone();
+                        row(0.0)
+                            .align_items(Align::Stretch)
+                            .height(380.0)
+                            .track_focus(focus)
+                            .tab_stop(false)
+                            .on_key_down(move |e: &KeyEvent| arrow(&keys, e))
+                            .child(sidebar(app.clone(), home.clone()))
+                            .child(columns(app.clone()))
+                    })
+                    .child(path_bar(app.clone()))
+                    .into_element(),
+            }
+        },
+    );
     frame.child(body).into_element()
 }
 
@@ -189,7 +278,11 @@ fn place(glyph: Icon, label: String, current: bool, on_click: impl Fn() + 'stati
         .cursor(Cursor::Pointer)
         .when(current, |r| r.background(t.accent))
         .on_click(move |_| on_click())
-        .child(icon(glyph).size(14.0).text_color(if current { t.foreground } else { t.muted_foreground }))
+        .child(icon(glyph).size(14.0).text_color(if current {
+            t.foreground
+        } else {
+            t.muted_foreground
+        }))
         .child(text(label).text_size(13.0).truncate(true).min_width(0.0))
         .into_element()
 }
@@ -213,36 +306,85 @@ fn sidebar(app: App, home: String) -> Element {
     let places = dynamic_view(
         move || {
             let favorites: Vec<String> = s.pf_listings.with(|m| match m.get(&home) {
-                Some(Listing::Ready(folders)) => FAVORITES.iter().filter(|(n, _)| folders.iter().any(|f| f == n)).map(|(n, _)| (*n).to_owned()).collect(),
+                Some(Listing::Ready(folders)) => FAVORITES
+                    .iter()
+                    .filter(|(n, _)| folders.iter().any(|f| f == n))
+                    .map(|(n, _)| (*n).to_owned())
+                    .collect(),
                 _ => Vec::new(),
             });
             let picked = present::clean_path(&s.pf_path.get()).to_owned();
-            (home.clone(), s.pf_recent.get(), favorites, s.pf_root.get(), picked, s.form_host.get().unwrap_or_default())
+            (
+                home.clone(),
+                s.pf_recent.get(),
+                favorites,
+                s.pf_root.get(),
+                picked,
+                s.form_host.get().unwrap_or_default(),
+            )
         },
-        move |(home, recent, favorites, root, picked, host): &(String, Vec<String>, Vec<String>, String, String, String)| {
+        move |(home, recent, favorites, root, picked, host): &(
+            String,
+            Vec<String>,
+            Vec<String>,
+            String,
+            String,
+            String,
+        )| {
             let mut c = column(0.0).min_width(0.0);
             if !recent.is_empty() {
                 c = c.child(section("Recent"));
                 for r in recent.iter().take(5) {
                     let (a, r2, home) = (app.clone(), r.clone(), home.clone());
-                    c = c.child(place(Icon::Clock, present::folder_name(r), picked == r, move || {
-                        open_place(&a, if present::within(&r2, &home) { &home } else { "/" }, &r2);
-                    }));
+                    c = c.child(place(
+                        Icon::Clock,
+                        present::folder_name(r),
+                        picked == r,
+                        move || {
+                            open_place(
+                                &a,
+                                if present::within(&r2, &home) {
+                                    &home
+                                } else {
+                                    "/"
+                                },
+                                &r2,
+                            );
+                        },
+                    ));
                 }
             }
             c = c.child(section("Favorites"));
             let a = app.clone();
             let h = home.clone();
-            c = c.child(place(Icon::House, present::folder_name(home), root == home, move || open_place(&a, &h, &h)));
-            for (name, glyph) in FAVORITES.iter().filter(|(n, _)| favorites.iter().any(|f| f == n)) {
+            c = c.child(place(
+                Icon::House,
+                present::folder_name(home),
+                root == home,
+                move || open_place(&a, &h, &h),
+            ));
+            for (name, glyph) in FAVORITES
+                .iter()
+                .filter(|(n, _)| favorites.iter().any(|f| f == n))
+            {
                 let path = present::child_path(home, name);
                 let a = app.clone();
                 let p = path.clone();
-                c = c.child(place(*glyph, (*name).to_owned(), *root == path, move || open_place(&a, &p, &p)));
+                c = c.child(place(
+                    *glyph,
+                    (*name).to_owned(),
+                    *root == path,
+                    move || open_place(&a, &p, &p),
+                ));
             }
             let a = app.clone();
             c.child(section("Locations"))
-                .child(place(Icon::Slash, present::host_label(host).to_owned(), root == "/", move || open_place(&a, "/", "/")))
+                .child(place(
+                    Icon::Slash,
+                    crate::app::host_label(s, host),
+                    root == "/",
+                    move || open_place(&a, "/", "/"),
+                ))
                 .into_element()
         },
     );
@@ -294,21 +436,37 @@ fn folder_column(app: App, path: String) -> Element {
     let at = path.clone();
     let contents = gui::Computed::new(move || {
         let chain = present::column_paths(&s.pf_root.get(), &s.pf_path.get());
-        let next = chain.iter().position(|p| *p == at).and_then(|i| chain.get(i + 1));
+        let next = chain
+            .iter()
+            .position(|p| *p == at)
+            .and_then(|i| chain.get(i + 1));
         let open = next.map(|p| present::folder_name(p));
         let picked = next.is_some() && next == chain.last();
-        let parent = chain.iter().position(|p| *p == at).and_then(|i| i.checked_sub(1)).and_then(|i| chain.get(i));
+        let parent = chain
+            .iter()
+            .position(|p| *p == at)
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| chain.get(i));
         let missing = s.pf_listings.with(|m| match parent.and_then(|p| m.get(p)) {
             Some(Listing::Ready(siblings)) => !siblings.contains(&present::folder_name(&at)),
             _ => false,
         });
-        (s.pf_listings.with(|m| m.get(&at).cloned()).unwrap_or(Listing::Loading), open, picked, missing)
+        (
+            s.pf_listings
+                .with(|m| m.get(&at).cloned())
+                .unwrap_or(Listing::Loading),
+            open,
+            picked,
+            missing,
+        )
     });
     // Reveal a new selection once its row has been laid out. Manual scrolling
     // afterwards must not snap the reader back to the selected folder.
     let selected = gui::Computed::new(move || {
         contents.with(|(listing, open, _, missing)| match (listing, open) {
-            (Listing::Ready(folders), Some(name)) if !missing => folders.iter().position(|f| f == name),
+            (Listing::Ready(folders), Some(name)) if !missing => {
+                folders.iter().position(|f| f == name)
+            }
             _ => None,
         })
     });
@@ -322,7 +480,10 @@ fn folder_column(app: App, path: String) -> Element {
             return;
         }
         let Some(l) = scroll.layout() else { return };
-        #[expect(clippy::cast_precision_loss, reason = "a row index is far below f32's exact range")]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a row index is far below f32's exact range"
+        )]
         let top = COLUMN_PADDING + i as f32 * (ROW + ROW_GAP);
         let (offset, height) = (l.offset.1, l.bounds.height);
         if top + ROW > l.max.1 + height + 0.5 {
@@ -339,14 +500,25 @@ fn folder_column(app: App, path: String) -> Element {
         move || contents.get(),
         move |(listing, open, picked, missing): &(Listing, Option<String>, bool, bool)| {
             let t = theme();
-            let note = |label: String, color| text(label).text_size(12.0).text_color(color).padding(8.0).into_element();
+            let note = |label: String, color| {
+                text(label)
+                    .text_size(12.0)
+                    .text_color(color)
+                    .padding(8.0)
+                    .into_element()
+            };
             if *missing {
-                return note("A new folder: Create project makes it.".to_owned(), t.muted_foreground);
+                return note(
+                    "A new folder: Create project makes it.".to_owned(),
+                    t.muted_foreground,
+                );
             }
             let folders = match listing {
                 Listing::Loading => return note("Loading…".to_owned(), t.muted_foreground),
                 Listing::Failed(e) => return note(e.clone(), t.muted_foreground),
-                Listing::Ready(folders) if folders.is_empty() => return note("No sub-folders".to_owned(), t.muted_foreground),
+                Listing::Ready(folders) if folders.is_empty() => {
+                    return note("No sub-folders".to_owned(), t.muted_foreground);
+                }
                 Listing::Ready(folders) => folders,
             };
             let mut list = column(ROW_GAP).padding(COLUMN_PADDING).min_width(0.0);
@@ -369,7 +541,14 @@ fn folder_column(app: App, path: String) -> Element {
                         .when_some(bg, |r, b| r.background(b))
                         .on_click(move |_| pick(&a, &child))
                         .child(icon(Icon::Folder).size(14.0).text_color(glyph_color))
-                        .child(text(name.clone()).text_size(13.0).text_color(fg).truncate(true).min_width(0.0).flex_grow(1.0))
+                        .child(
+                            text(name.clone())
+                                .text_size(13.0)
+                                .text_color(fg)
+                                .truncate(true)
+                                .min_width(0.0)
+                                .flex_grow(1.0),
+                        )
                         .child(icon(Icon::ChevronRight).size(12.0).text_color(glyph_color)),
                 );
             }
@@ -393,7 +572,11 @@ fn path_bar(app: App) -> Element {
     let crumbs = dynamic_view(
         move || {
             let picked = present::clean_path(&s.pf_path.get()).to_owned();
-            if picked.starts_with('/') { picked } else { s.pf_root.get() }
+            if picked.starts_with('/') {
+                picked
+            } else {
+                s.pf_root.get()
+            }
         },
         move |path: &String| {
             let t = theme();
@@ -402,22 +585,43 @@ fn path_bar(app: App) -> Element {
             let mut r = row(2.0).min_width(0.0).overflow_x(Overflow::Hidden);
             for (i, (label, at)) in all.into_iter().enumerate() {
                 if i > 0 {
-                    r = r.child(icon(Icon::ChevronRight).size(12.0).text_color(t.muted_foreground));
+                    r = r.child(
+                        icon(Icon::ChevronRight)
+                            .size(12.0)
+                            .text_color(t.muted_foreground),
+                    );
                 }
                 let current = i == last;
                 let a = app.clone();
                 r = r.child(
-                    div().padding_x(4.0).padding_y(2.0).radius(4.0).cursor(Cursor::Pointer).flex_shrink(0.0).on_click(move |_| pick(&a, &at)).child(
-                        mono(label)
-                            .text_color(if current { t.foreground } else { t.muted_foreground })
-                            .font_weight(if current { 600 } else { 400 }),
-                    ),
+                    div()
+                        .padding_x(4.0)
+                        .padding_y(2.0)
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .flex_shrink(0.0)
+                        .on_click(move |_| pick(&a, &at))
+                        .child(
+                            mono(label)
+                                .text_color(if current {
+                                    t.foreground
+                                } else {
+                                    t.muted_foreground
+                                })
+                                .font_weight(if current { 600 } else { 400 }),
+                        ),
                 );
             }
             r.into_element()
         },
     );
-    row(0.0).padding_x(8.0).padding_y(4.0).border_top(1.0).border_color(theme().border).child(crumbs).into_element()
+    row(0.0)
+        .padding_x(8.0)
+        .padding_y(4.0)
+        .border_top(1.0)
+        .border_color(theme().border)
+        .child(crumbs)
+        .into_element()
 }
 
 /// Asks before deleting the project `deleting` names: its sessions and their history go with it.
@@ -432,7 +636,7 @@ pub(crate) fn delete_project(app: App) -> Element {
                 .media(Icon::Trash2)
                 .description(format!(
                     "Its sessions and their history on {} are deleted too. The folder and its files stay. This cannot be undone.",
-                    present::host_label(&host)
+                    crate::app::host_label(s, &host)
                 ))
                 .footer(|f| {
                     f.cancel("Cancel").action("Delete project", move |()| {

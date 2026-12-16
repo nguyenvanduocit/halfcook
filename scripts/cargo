@@ -20,7 +20,7 @@ if [[ $ui == *"'"* ]]; then
     exit 1
 fi
 args=()
-for crate in gui shadcn chatcn; do
+for crate in gui shadcn; do
     path="$ui/crates/$crate"
     if [[ ! -f "$path/Cargo.toml" ]]; then
         echo "Missing $path/Cargo.toml" >&2

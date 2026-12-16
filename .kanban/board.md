@@ -10,11 +10,14 @@
 - [T-002](tasks/T-002-thinking-not-italic.md) Thinking block renders upright, not italic — low/XS
 
 ## Doing
+- [T-011](tasks/T-011-turn-state-from-cli-facts.md) Turn state from the CLI's own facts (prompt uuids, origin) — high/M
 - [T-005](tasks/T-005-select-chat-text.md) Select chat text — high/M
 
 ## Verify
+- [T-010](tasks/T-010-model-picker-from-claude.md) Model picker lists what each host's Claude Code offers — high/M
 
 ## Done
+- [T-009](tasks/T-009-apply-cargo-build-analysis.md) Apply Cargo build analysis — medium/M
 - [T-008](tasks/T-008-speed-up-cove-builds.md) Speed up Cove builds — high/M
 - [T-006](tasks/T-006-merge-cove-worktrees.md) Merge Cove worktrees — high/M
 - [T-007](tasks/T-007-review-cargo-rebuilds.md) Review Cargo rebuilds — medium/S

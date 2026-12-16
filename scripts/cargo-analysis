@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Opt-in Cargo build analysis. Keep the normal toolchain and artifacts intact.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+    build|check|test) ;;
+    report) case "${2:-}" in sessions|timings|rebuilds) ;; *) echo 'Expected report sessions, timings or rebuilds' >&2; exit 2;; esac ;;
+    *) echo 'Usage: scripts/cargo-analysis build|check|test ... OR report sessions|timings|rebuilds ...' >&2; exit 2 ;;
+esac
+if [[ -n ${COVE_SHADCN_PATH:-} ]]; then
+    echo 'Use the pinned dependency graph for frozen build analysis. Unset COVE_SHADCN_PATH.' >&2
+    exit 2
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --target-dir*|--config*|--build-dir*) echo 'Keep the isolated analysis directory and configuration.' >&2; exit 2 ;;
+    esac
+done
+export RUSTUP_TOOLCHAIN=nightly
+rustup which --toolchain nightly cargo >/dev/null
+if ! scripts/cargo -Zhelp | grep 'build-analysis' >/dev/null; then
+    echo 'This nightly lacks build-analysis. Use scripts/cargo with --timings instead.' >&2
+    exit 1
+fi
+exec scripts/cargo -Zbuild-analysis --config build.analysis.enabled=true \
+    --config 'build.target-dir="target/audit-nightly"' --frozen "$@"

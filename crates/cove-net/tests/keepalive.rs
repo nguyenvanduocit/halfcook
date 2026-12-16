@@ -45,6 +45,7 @@ async fn silent_host(listener: UnixListener) {
         body: Response::Hello {
             revision: API_REVISION,
             min_supported: API_REVISION,
+            host: None,
         },
     };
     ws.send(Message::Text(encode(&reply).unwrap().into()))
@@ -144,6 +145,7 @@ async fn watching_host(listener: UnixListener, closed: tokio::sync::oneshot::Sen
         body: Response::Hello {
             revision: API_REVISION,
             min_supported: API_REVISION,
+            host: None,
         },
     };
     ws.send(Message::Text(encode(&reply).unwrap().into()))

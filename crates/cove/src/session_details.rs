@@ -46,7 +46,7 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
                     "Host",
                     text_bound(move || {
                         p.open
-                            .with(|o| o.as_ref().map(|(h, _)| present::host_label(h).to_owned()))
+                            .with(|o| o.as_ref().map(|(h, _)| crate::app::host_label(s, h)))
                             .unwrap_or_default()
                     }),
                 ))

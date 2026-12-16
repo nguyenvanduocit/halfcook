@@ -19,7 +19,7 @@ use cove_host::agents::{AgentError, Agents};
 use cove_host::daemon::{DaemonConfig, DaemonHandle};
 use cove_host::launcher::{LaunchError, Launcher};
 use cove_host::peers::Discovery;
-use cove_host::procscan::ProcScan;
+use cove_host::procscan::{Holder, ProcScan};
 use cove_net::{Dialer, Resilient};
 use cove_proto::{
     AgentAddr, AttachFrom, EventKind, PermissionMode, Request, Response, SessionEvent,
@@ -60,8 +60,12 @@ impl Launcher for SlowLauncher {
 struct NoScan;
 
 impl ProcScan for NoScan {
-    fn claude_holding(&self, _claude_session_id: &str) -> Option<u32> {
+    fn claude_holding(&self, _claude_session_id: &str) -> Option<Holder> {
         None
+    }
+
+    fn end(&self, _pid: u32) -> bool {
+        true
     }
 }
 

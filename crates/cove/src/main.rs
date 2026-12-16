@@ -5,21 +5,21 @@ mod account_pool;
 mod agent_pane;
 mod app;
 mod attach_images;
-mod chat_text;
+mod chat;
 mod chat_parts;
+mod chat_text;
 mod conversation;
 mod dialogs;
 mod diff;
-mod discover;
 mod hosts;
 mod items;
+mod model_settings;
 mod net;
 mod notify;
 mod notify_rules;
 mod panes;
 mod present;
 mod queue;
-mod renderers;
 mod session_details;
 mod settings;
 mod sidebar;
@@ -35,7 +35,7 @@ fn main() -> std::process::ExitCode {
         .init();
     // A host on this machine through its unix socket, instead of Tailscale (development and tests).
     let local = std::env::var_os("COVE_HOST_SOCKET").map(std::path::PathBuf::from);
-    // cove.app or cove Dev.app: each signs in its own Tailscale node.
+    // cove.app, cove Dev A.app or cove Dev B.app: each signs in its own Tailscale node.
     let channel = hosts::Channel::parse(std::env::var_os("COVE_CHANNEL").as_deref());
     // Closing the window hides it and cove runs on, so notifications keep coming; a click on the Dock icon
     // shows it again, ⌘Q quits.

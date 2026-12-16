@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Summarize one Cargo --timings report, record it in the build history and compare it with earlier builds.
+#
+#   scripts/build-report target/cargo-timings/cargo-timing-<time>.html
+#
+# Prints the build's time and rebuilt units next to the previous build of the same profile, the slowest units
+# next to the last time each was built, and warnings for rebuilt dependencies and units that got slower.
+# The history is one JSON line per build in .build-history.jsonl (kept out of target/ so `cargo clean` keeps it);
+# a report already recorded is not added twice.
+#
+# The report's summary table and UNIT_DATA block are Cargo's HTML, not a stable format: the toolchain pinned in
+# rust-toolchain.toml writes them; after a toolchain update, check this script still reads them.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+REPORT="${1:?usage: scripts/build-report <cargo-timing.html>}"
+HISTORY=".build-history.jsonl"
+TOP=8                # slowest units shown
+SLOWER_PCT=25        # a unit is flagged when it took this much longer than last time ...
+SLOWER_SECS=2        # ... and at least this many seconds longer
+
+command -v jq >/dev/null || { echo "build-report: jq is missing (brew install jq)" >&2; exit 1; }
+[[ -f $REPORT ]] || { echo "build-report: no report at $REPORT" >&2; exit 1; }
+
+# A value of the report's summary table, as `<td>Label:</td><td>value</td>`.
+field() { sed -n "s|.*<td>$1:</td><td>\([^<]*\).*|\1|p" "$REPORT" | head -1; }
+
+start="$(field 'Build start')"
+profile="$(field 'Profile')"
+fresh="$(field 'Fresh units')"
+dirty="$(field 'Dirty units')"
+total="$(field 'Total time' | sed 's/s.*//')"
+rustc="$(field 'rustc' | sed 's/ (.*//')"
+# UNIT_DATA is `[];` on one line when nothing was rebuilt, else a JSON array closed by `];` on its own line.
+units="$(sed -n '/^const UNIT_DATA = \[/,/^\];/{p;/\];$/q;}' "$REPORT" | sed '1s/^const UNIT_DATA = //; $s/;$//')"
+if [[ -z $start || -z $profile || -z $total || -z $units ]]; then
+  echo "build-report: could not read $REPORT; has Cargo's report format changed?" >&2
+  exit 1
+fi
+
+head_sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+changed="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+members="$(sed -n 's/^members = \[\(.*\)\]/\1/p' Cargo.toml | tr -d '" ' | tr ',' '\n' | sed 's|.*/||')"
+
+record="$(jq -cn \
+  --arg start "$start" --arg profile "$profile" --arg rustc "$rustc" --arg head "$head_sha" \
+  --arg report "$REPORT" --argjson changed "$changed" --argjson fresh "${fresh:-0}" --argjson dirty "${dirty:-0}" \
+  --argjson total "$total" --argjson units "$units" --arg members "$members" '
+  ($members | split("\n") | map(select(. != ""))) as $ws
+  | { start: $start, profile: $profile, total: $total, fresh: $fresh, dirty: $dirty, rustc: $rustc,
+      head: $head, changed_files: $changed, report: $report,
+      units: [ $units[] | { key: (.name
+                                   + ((.target | capture("\"(?<k>[^\"]+)\"").k | " (\(.))") // "")
+                                   + (if .mode == "todo" then "" else " [\(.mode)]" end)),
+                            name, duration, dep: ((.name | gsub("_"; "-")) as $n | ($ws | index($n)) == null) } ] }')"
+
+touch "$HISTORY"
+if ! jq -e --arg start "$start" 'select(.start == $start)' "$HISTORY" >/dev/null 2>&1; then
+  echo "$record" >> "$HISTORY"
+fi
+# A report shown again keeps the commit it was recorded with.
+record="$(jq -c --arg start "$start" 'select(.start == $start)' "$HISTORY" | head -1)"
+
+# Everything recorded before this build, oldest first.
+earlier="$(jq -c --arg start "$start" 'select(.start < $start)' "$HISTORY" | jq -s '.')"
+
+jq -rn --argjson now "$record" --argjson earlier "$earlier" \
+  --argjson top "$TOP" --argjson pct "$SLOWER_PCT" --argjson secs "$SLOWER_SECS" --arg history "$HISTORY" '
+  def s: (. * 100 | round / 100 | tostring) + "s";
+  def signed: if . >= 0 then "+" + (.|s) else "-" + ((-.)|s) end;
+  def pad($n): tostring | . + (" " * ([$n - length, 0] | max));
+  def lpad($n): tostring | (" " * ([$n - length, 0] | max)) + .;
+  # The duration of `key` the last time an earlier build compiled it.
+  def last_built($key): [ $earlier[] | .units[] | select(.key == $key) | .duration ] | last;
+
+  ([ $earlier[] | select(.profile == $now.profile) ] | last) as $prev
+  | [ $now.units | sort_by(-.duration)[] ] as $slow
+  | [ $slow[] | . as $u | (last_built($u.key)) as $was
+      | select($was != null and $u.duration - $was >= $secs and $u.duration >= $was * (1 + $pct / 100))
+      | "\($u.key) \($u.duration|s), was \($was|s)" ] as $slower
+  | [ $slow[] | select(.dep) | "\(.key) \(.duration|s)" ] as $deps
+  | "── build report · \($now.profile) · \($now.total|s) · \($now.dirty) of \($now.fresh + $now.dirty) units rebuilt",
+    (if $prev then "   previous \($now.profile): \($prev.total|s) (\(($now.total - $prev.total)|signed)), \($prev.dirty) rebuilt, at \($prev.head // "unknown commit")\(if ($prev.changed_files // 0) > 0 then " + \($prev.changed_files) changed files" else "" end)"
+     else "   no earlier \($now.profile) build recorded" end),
+    "   now at \($now.head // "unknown commit")\(if ($now.changed_files // 0) > 0 then " + \($now.changed_files) changed files" else "" end) · \($now.rustc)",
+    (if ($slow | length) > 0 then
+       "   \("slowest units" | pad(34)) \("now" | lpad(9))   last built",
+       ($slow[0:$top][] | . as $u | (last_built($u.key)) as $was
+         | "   \($u.key | pad(34)) \($u.duration|s|lpad(9))   \(if $was then "\($was|s) (\(($u.duration - $was)|signed))" else "-" end)")
+     else empty end),
+    (if ($deps | length) > 0 then "   ⚠ dependencies rebuilt (\($deps | length)): \($deps[0:6] | join(", "))\(if ($deps | length) > 6 then ", …" else "" end)" else empty end),
+    ($slower[] | "   ⚠ slower than last time: \(.)"),
+    "   history: \($history) (\(($earlier | length) + 1) builds) · report: \($now.report)"'

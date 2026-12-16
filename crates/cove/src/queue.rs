@@ -1,6 +1,5 @@
-//! A session's prompt queue: the host keeps it, the coding-agent block edits it. The block hands back the whole
+//! A session's prompt queue: the host keeps it, the chat's queue list edits it. The list hands back the whole
 //! list after an edit; [`queue_ops`] finds the requests that make the host's list match (pure).
-use chatcn::planning::QueuedMessage;
 use cove_proto::{QueuedPrompt, Request, SessionId};
 
 use crate::app::{App, Pane, send_open};
@@ -23,7 +22,7 @@ impl QueueOp {
     }
 }
 
-/// The requests that turn `old` into `new` (`(id, text)` pairs). Ids not in `old` are ignored: the block only
+/// The requests that turn `old` into `new` (`(id, text)` pairs). Ids not in `old` are ignored: the chat only
 /// edits what the host sent it.
 pub(crate) fn queue_ops(old: &[QueuedPrompt], new: &[(String, String)]) -> Vec<QueueOp> {
     let kept: Vec<&(String, String)> = new
@@ -55,13 +54,10 @@ pub(crate) fn queue_ops(old: &[QueuedPrompt], new: &[(String, String)]) -> Vec<Q
     ops
 }
 
-/// Sends what the block changed in `pane`'s queue to the host; the host's next live state shows the result.
-pub(crate) fn edit_queue(app: &App, pane: Pane, next: &[QueuedMessage]) {
-    let new: Vec<(String, String)> = next
-        .iter()
-        .map(|m| (m.id.clone(), m.text.clone()))
-        .collect();
-    let ops = pane.live.with_untracked(|l| queue_ops(&l.queue, &new));
+/// Sends what the chat changed in `pane`'s queue (`(id, text)` pairs) to the host; the host's next live state
+/// shows the result.
+pub(crate) fn edit_queue(app: &App, pane: Pane, next: &[(String, String)]) {
+    let ops = pane.live.with_untracked(|l| queue_ops(&l.queue, next));
     for op in ops {
         send_open(app, pane, |session| op.request(session));
     }

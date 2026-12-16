@@ -17,7 +17,7 @@ use claude_code_agent::{Initialize, Session, SessionOptions};
 use cove_host::daemon::{DaemonConfig, DaemonHandle};
 use cove_host::launcher::{LaunchError, Launcher};
 use cove_host::peers::Discovery;
-use cove_host::procscan::ProcScan;
+use cove_host::procscan::{Holder, ProcScan};
 use cove_net::{Dialer, Resilient};
 use cove_proto::{AttachFrom, EventKind, PermissionMode, Request, Response, SessionId};
 use serde_json::{Value, json};
@@ -37,8 +37,12 @@ impl Launcher for SimLauncher {
 struct NoScan;
 
 impl ProcScan for NoScan {
-    fn claude_holding(&self, _claude_session_id: &str) -> Option<u32> {
+    fn claude_holding(&self, _claude_session_id: &str) -> Option<Holder> {
         None
+    }
+
+    fn end(&self, _pid: u32) -> bool {
+        true
     }
 }
 

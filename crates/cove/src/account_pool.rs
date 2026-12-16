@@ -10,9 +10,7 @@ use sha2::{Digest, Sha256};
 use shadcn::{ButtonSize, ButtonVariant, button, input, theme};
 
 use crate::app::{AMBER, App, GREEN, column, dot, fail, row, send};
-use crate::hosts::THIS_MAC;
 use crate::net::Cmd;
-use crate::present::host_label;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Seat {
@@ -38,7 +36,7 @@ fn valid(id: &str) -> bool {
 }
 
 pub(crate) fn describe(
-    host: &str,
+    local: bool,
     production: bool,
     group: Option<&str>,
     mut ids: BTreeSet<String>,
@@ -54,14 +52,14 @@ pub(crate) fn describe(
         .group
         .as_ref()
         .filter(|name| Some(format!("{:x}", Sha256::digest(name)).as_str()) == group);
-    if host == THIS_MAC {
+    if local {
         ids.extend(roster.seats.keys().cloned());
     }
     let mut rows: Vec<_> = ids
         .into_iter()
         .filter(|id| valid(id))
         .map(|id| {
-            let label = if host == THIS_MAC || matching.is_some() {
+            let label = if local || matching.is_some() {
                 roster.seats.get(&id).cloned().unwrap_or_default()
             } else {
                 String::new()
@@ -127,12 +125,18 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
     let (s, isolated) = (app.s, app.local);
     let query = Signal::new(String::new());
     let selected = Signal::new(None::<(String, String)>);
+    let adding = Signal::new(false);
     let t = theme();
     column(12.0)
         .named("account-pool")
         .child(
             row(8.0)
                 .child(text("Account Pool").text_size(16.0).font_weight(600).flex_grow(1.0))
+                .child(
+                    button(ButtonVariant::Outline, ButtonSize::Xs)
+                        .child("Add account")
+                        .on_click(move |_| adding.set(true)),
+                )
                 .child(
                     button(ButtonVariant::Outline, ButtonSize::Xs)
                         .child("Sync accounts")
@@ -151,12 +155,12 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                 let pool = s.hosts.with(|hs| {
                     hs.iter()
                         .find(|h| h.name == host && h.up)
-                        .map(|h| (h.pool.clone(), h.accounts.clone(), h.platform.clone()))
+                        .map(|h| (h.pool.clone(), h.accounts.clone(), h.platform.clone(), h.label.clone(), h.local))
                 });
-                (host, pool, query.get(), selected.get())
+                (host, pool, query.get(), selected.get(), adding.get())
             },
-            move |(host, pool, q, active)| {
-                let Some((summary, seats, platform)) = pool else {
+            move |(host, pool, q, active, add)| {
+                let Some((summary, seats, platform, label, local)) = pool else {
                     return text("Host disconnected. Reconnect to see its accounts.").into_element();
                 };
                 let q = q.trim().to_lowercase();
@@ -170,6 +174,9 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                         .child(div().flex_grow(1.0))
                         .child(text(format!("{} of {}", filtered.len(), seats.len())).text_size(12.0)),
                 );
+                if *add {
+                    body = body.child(add_form(label, *local, seats, platform, isolated, adding));
+                }
                 if filtered.is_empty() {
                     let reason = if !seats.is_empty() {
                         "No matching accounts."
@@ -184,7 +191,7 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                     && target == host
                     && let Some(seat) = filtered.iter().find(|x| x.id == *id)
                 {
-                    body = body.child(setup(host, seat, platform, isolated, selected));
+                    body = body.child(setup(label, *local, seat, platform, isolated, selected));
                 }
                 let mut list = column(0.0)
                     .max_height(312.0)
@@ -235,7 +242,8 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
 }
 
 fn setup(
-    host: &str,
+    label: &str,
+    local: bool,
     seat: &Seat,
     platform: &str,
     isolated: bool,
@@ -272,7 +280,7 @@ fn setup(
             .child(text("Setup is disabled for a custom development socket."))
             .into_element();
     }
-    if host == THIS_MAC {
+    if local {
         let entry = Signal::new(String::new());
         let id = id.to_owned();
         let saved = Signal::new(false);
@@ -306,7 +314,7 @@ fn setup(
                                     fail("Enter one setup token, without spaces or JSON.");
                                     return;
                                 }
-                                match save_local(&id, value.trim()) {
+                                match save_local(&id, None, value.trim()) {
                                     Ok(()) => saved.set(true),
                                     Err(_) => fail("Could not save the token. Check the local cove-host installation."),
                                 }
@@ -342,7 +350,7 @@ fn setup(
         };
         let copied = Signal::new(false);
         box_view=box_view
-            .child(text(format!("On {}, run this command in {shell}. Paste the OAuth setup token at the hidden prompt. To create one, run claude setup-token first.",host_label(host))).text_size(13.0))
+            .child(text(format!("On {}, run this command in {shell}. Paste the OAuth setup token at the hidden prompt. To create one, run claude setup-token first.",label)).text_size(13.0))
             .child(crate::app::mono(command.clone()))
             .child(row(8.0).child(button(ButtonVariant::Outline,ButtonSize::Sm)
                 .child(gui::text_bound(move ||if copied.get(){"Copied".to_owned()}else{format!("Copy {shell} command")}))
@@ -354,13 +362,199 @@ fn setup(
     box_view.into_element()
 }
 
-/// Reuse the installed CLI's validation and private storage. Never place input in argv or logs.
-fn save_local(id: &str, value: &str) -> std::io::Result<()> {
+/// An email the add command can carry unquoted in a shell: letters, digits and `._%+-` around one `@`.
+fn valid_email(email: &str) -> bool {
+    let allowed = |part: &str, extra: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    email.len() <= 254
+        && email.split_once('@').is_some_and(|(user, domain)| {
+            allowed(user, "._%+-") && allowed(domain, ".-") && domain.contains('.')
+        })
+}
+
+/// The seat ID for `email`: the existing seat with that label, else the email in seat-ID characters, so the
+/// same account gets the same ID on every host.
+fn seat_id(seats: &[Seat], email: &str) -> String {
+    let email = email.to_lowercase();
+    seats
+        .iter()
+        .find(|seat| seat.label.to_lowercase() == email)
+        .map_or_else(
+            || {
+                email
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .take(64)
+                    .collect()
+            },
+            |seat| seat.id.clone(),
+        )
+}
+
+fn add_form(
+    label: &str,
+    local: bool,
+    seats: &[Seat],
+    platform: &str,
+    isolated: bool,
+    adding: Signal<bool>,
+) -> Element {
+    let box_view = column(10.0)
+        .named("pool-add")
+        .padding(14.0)
+        .border(1.0)
+        .border_color(theme().border)
+        .radius(10.0)
+        .child(
+            row(8.0)
+                .child(
+                    text("Add account")
+                        .text_size(13.0)
+                        .font_weight(600)
+                        .flex_grow(1.0),
+                )
+                .child(
+                    button(ButtonVariant::Ghost, ButtonSize::Xs)
+                        .child("Close")
+                        .on_click(move |_| adding.set(false)),
+                ),
+        );
+    if isolated {
+        return box_view
+            .child(text(
+                "Adding accounts is disabled for a custom development socket.",
+            ))
+            .into_element();
+    }
+    let email = Signal::new(String::new());
+    let email_input = input().model(email).placeholder("Account email");
+    if local {
+        let seats = seats.to_vec();
+        let token = Signal::new(String::new());
+        return box_view
+            .child(
+                text("Enter the Claude account's email and a setup token for it. Run claude setup-token in Terminal to create one.")
+                    .text_size(13.0),
+            )
+            .child(email_input)
+            .child(
+                row(8.0)
+                    .child(
+                        div().flex_grow(1.0).min_width(0.0).child(
+                            input()
+                                .input_type(gui::InputType::Password)
+                                .model(token)
+                                .placeholder("OAuth setup token"),
+                        ),
+                    )
+                    .child(
+                        button(ButtonVariant::Default, ButtonSize::Sm)
+                            .child("Add on this Mac")
+                            .disabled(move || {
+                                email.with(|v| v.trim().is_empty()) || token.with(|v| v.trim().is_empty())
+                            })
+                            .on_click(move |_| {
+                                let address = email.with(|v| v.trim().to_owned());
+                                if !valid_email(&address) {
+                                    fail("Enter a valid email address.");
+                                    return;
+                                }
+                                let mut value = String::new();
+                                token.update(|v| value = std::mem::take(v));
+                                let value = value.trim();
+                                if value.chars().any(char::is_whitespace) || value.starts_with(['{', '[']) {
+                                    fail("Enter one setup token, without spaces or JSON.");
+                                    return;
+                                }
+                                match save_local(&seat_id(&seats, &address), Some(&address), value) {
+                                    Ok(()) => adding.set(false),
+                                    Err(_) => fail("Could not add the account. Check the local cove-host installation."),
+                                }
+                            }),
+                    ),
+            )
+            .into_element();
+    }
+    let shell = match platform {
+        "windows" => "PowerShell",
+        "macos" => "Terminal",
+        _ => {
+            return box_view
+                .child(text(
+                    "Update cove-host on this machine to enable adding accounts.",
+                ))
+                .into_element();
+        }
+    };
+    let windows = platform == "windows";
+    let seats = seats.to_vec();
+    let command = move || {
+        let address = email.with(|v| v.trim().to_owned());
+        valid_email(&address).then(|| {
+            let id = seat_id(&seats, &address);
+            if windows {
+                format!(r#"& "$HOME\cove-bin\cove-host.exe" account add --email {address} -- {id}"#)
+            } else {
+                format!(r#""$HOME/cove-bin/cove-host" account add --email {address} -- {id}"#)
+            }
+        })
+    };
+    let copied = Signal::new(false);
+    let shown = command.clone();
+    box_view
+        .child(
+            text(format!(
+                "Enter the account's email, then run the command on {} in {shell} and paste a setup token at the hidden prompt. To create one, run claude setup-token there first.",
+                label
+            ))
+            .text_size(13.0),
+        )
+        .child(email_input)
+        .child(
+            div().font_family(FontFamily::GEIST_MONO).text_size(12.0).line_height(18.0).child(gui::text_bound(
+                move || shown().unwrap_or_else(|| "Enter a valid email to see the command.".to_owned()),
+            )),
+        )
+        .child(
+            row(8.0).child(
+                button(ButtonVariant::Outline, ButtonSize::Sm)
+                    .child(gui::text_bound(move || {
+                        if copied.get() { "Copied".to_owned() } else { format!("Copy {shell} command") }
+                    }))
+                    .on_click(move |_| match command() {
+                        None => fail("Enter a valid email address."),
+                        Some(c) => match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(c)) {
+                            Ok(()) => copied.set(true),
+                            Err(_) => fail("Could not copy the add command."),
+                        },
+                    }),
+            ),
+        )
+        .into_element()
+}
+
+/// Reuse the installed CLI's validation and private storage. Never place the token in argv or logs.
+fn save_local(id: &str, email: Option<&str>, value: &str) -> std::io::Result<()> {
     use std::io::{Error, Write};
     use std::process::{Command, Stdio};
     let home = std::env::var_os("HOME").ok_or_else(|| Error::other("no home"))?;
+    let mut args = vec!["account", "add"];
+    if let Some(email) = email {
+        args.extend(["--email", email]);
+    }
+    args.extend(["--", id]);
     let mut child = Command::new(std::path::PathBuf::from(home).join(".cargo/bin/cove-host"))
-        .args(["account", "add", "--", id])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -376,5 +570,59 @@ fn save_local(id: &str, value: &str) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(Error::other("save failed"))
+    }
+}
+
+#[cfg(test)]
+mod mock {
+    use super::*;
+
+    #[test]
+    #[ignore = "development aid: writes a picture"]
+    fn mock_add_account() {
+        let component = || {
+            gui::component::once::component(|| {
+                let mut th = shadcn::Theme::default();
+                th.scheme = shadcn::Scheme::Dark;
+                shadcn::install(th, shadcn::VEGA);
+                let adding = Signal::new(true);
+                div()
+                    .width(pct(100.0))
+                    .height(pct(100.0))
+                    .background(theme().background)
+                    .text_color(theme().foreground)
+                    .padding(32.0)
+                    .child(
+                        row(24.0)
+                            .align_items(Align::Start)
+                            .child(div().width(520.0).child(add_form(
+                                "This Mac",
+                                true,
+                                &[],
+                                "macos",
+                                false,
+                                adding,
+                            )))
+                            .child(div().width(520.0).child(add_form(
+                                "macmini",
+                                false,
+                                &[],
+                                "macos",
+                                false,
+                                adding,
+                            ))),
+                    )
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1140, 320, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        session.run("click 835,167").unwrap();
+        session.run("type alice@example.com").unwrap();
+        session.run("click 150,130").unwrap();
+        session.run("type alice@example.com").unwrap();
+        session
+            .run("screenshot target/mock-add-account.png")
+            .unwrap();
     }
 }

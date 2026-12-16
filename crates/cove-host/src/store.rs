@@ -7,6 +7,8 @@ use cove_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::models::ClaudeModel;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("{path}: {reason}")]
@@ -42,6 +44,15 @@ pub struct SessionRecord {
 struct State {
     projects: BTreeMap<ProjectId, ProjectRecord>,
     sessions: BTreeMap<SessionId, SessionRecord>,
+    /// What Claude Code listed when a session last started.
+    #[serde(default)]
+    claude_models: Vec<ClaudeModel>,
+    /// Model ids a user saved on this host.
+    #[serde(default)]
+    saved_models: Vec<String>,
+    /// When Claude Code last answered with its models (RFC 3339).
+    #[serde(default)]
+    models_checked_at: Option<String>,
 }
 
 pub struct Store {
@@ -75,6 +86,33 @@ impl Store {
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.state)?)?;
         std::fs::rename(&tmp, self.dir.join("state.json"))?;
         Ok(())
+    }
+
+    #[must_use]
+    pub fn claude_models(&self) -> &[ClaudeModel] {
+        &self.state.claude_models
+    }
+
+    #[must_use]
+    pub fn models_checked_at(&self) -> Option<&str> {
+        self.state.models_checked_at.as_deref()
+    }
+
+    /// Keeps what Claude Code listed, checked now.
+    pub fn set_claude_models(&mut self, models: Vec<ClaudeModel>) -> Result<(), StoreError> {
+        self.state.claude_models = models;
+        self.state.models_checked_at = Some(now_rfc3339());
+        self.save()
+    }
+
+    #[must_use]
+    pub fn saved_models(&self) -> &[String] {
+        &self.state.saved_models
+    }
+
+    pub fn set_saved_models(&mut self, ids: Vec<String>) -> Result<(), StoreError> {
+        self.state.saved_models = ids;
+        self.save()
     }
 
     pub fn create_project(
@@ -362,7 +400,13 @@ mod tests {
                 ("New session", TitleSource::Auto)
             );
             let named = s
-                .create_session(&p.id, Some("mine".into()), PermissionMode::Default, None, None)
+                .create_session(
+                    &p.id,
+                    Some("mine".into()),
+                    PermissionMode::Default,
+                    None,
+                    None,
+                )
                 .unwrap();
             assert_eq!(named.info.title_source, TitleSource::User);
             assert!(!s.set_auto_title(&named.info.id, "other").unwrap());

@@ -1,8 +1,10 @@
-//! Selectable text in transcript rows.
-use chatcn::content::{MarkdownProps, inline_code_span, markdown};
+//! Claude's markdown and selectable text in transcript rows: paragraphs, headings, lists and quotes as selectable
+//! text, code in shadcn code blocks, tables as a grid, images in a paragraph through the caller's [`Picture`];
+//! anything else shows as its source.
 use gui::prelude::*;
 use gui::{Color, Element, Signal, TextMark, TextRange, TextRef, div, span};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use shadcn::{Orientation, separator, theme};
 use unicode_segmentation::UnicodeSegmentation;
 
 const HIGHLIGHT: u32 = 0x464848;
@@ -16,23 +18,23 @@ pub(crate) fn plain(body: &str) -> gui::TextInput {
         .min_width(0.0)
 }
 
-// Keep chatcn's specialized widgets (links, tables, diagrams, etc.) intact.
-// Only take over paragraphs whose full visible content we can reproduce.
-pub(crate) fn reply(md: &str) -> Element {
-    let theme = chatcn::theme::use_chatcn();
+/// Draws an image a reply names: its source (path or URL) and alt text.
+pub(crate) type Picture<'a> = &'a dyn Fn(&str, &str) -> Element;
+
+/// Claude's reply `md`, block by block.
+pub(crate) fn reply(md: &str, picture: Picture<'_>) -> Element {
     let mut col = crate::app::column(12.0)
         .min_width(0.0)
         .text_size(15.0)
         .line_height(24.0)
-        .text_color(theme.get().fg);
+        .text_color(theme().foreground);
     let parser = Parser::new_ext(
         md,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
     )
     .into_offset_iter();
-    let mut depth = 0;
+    let mut depth = 0_usize;
     let mut start = 0;
-    let mut end = 0;
     let mut runs = Vec::new();
     for (event, range) in parser {
         match event {
@@ -41,35 +43,180 @@ pub(crate) fn reply(md: &str) -> Element {
                     start = range.start;
                     runs.clear();
                 }
-                depth += 1;
+                depth = depth.saturating_add(1);
                 runs.push(Event::Start(tag));
             }
             Event::End(tag) => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
+                runs.push(Event::End(tag));
                 if depth == 0 {
-                    if let Some(view) = prose(&runs) {
-                        if !md[end..start].trim().is_empty() {
-                            col = col.child(markdown(
-                                MarkdownProps::default().text(md[end..start].trim().to_owned()),
-                            ));
-                        }
-                        col = col.child(view);
-                        end = range.end;
-                    }
-                } else {
-                    runs.push(Event::End(tag));
+                    let source = md.get(start..range.end).unwrap_or_default();
+                    col = col.child(block(&runs, source, picture));
                 }
             }
+            Event::Rule if depth == 0 => {
+                col = col.child(separator(Orientation::Horizontal));
+            }
             other if depth > 0 => runs.push(other),
+            other => {
+                let source = md.get(range).unwrap_or_default().trim();
+                if !source.is_empty() && !matches!(other, Event::SoftBreak | Event::HardBreak) {
+                    col = col.child(plain(source));
+                }
+            }
+        }
+    }
+    col.into_element()
+}
+
+/// One top-level block: `events` from its start to its end, `source` its markdown.
+fn block(events: &[Event<'_>], source: &str, picture: Picture<'_>) -> Element {
+    match events.first() {
+        Some(Event::Start(Tag::CodeBlock(kind))) => {
+            let language = match kind {
+                CodeBlockKind::Fenced(lang) => lang.split_whitespace().next().unwrap_or(""),
+                CodeBlockKind::Indented => "",
+            };
+            let code: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Text(t) => Some(t.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            crate::items::code(code.trim_end_matches('\n').to_owned(), language).into_element()
+        }
+        Some(Event::Start(Tag::Table(_))) => {
+            table(events).unwrap_or_else(|| plain(source.trim()).into_element())
+        }
+        Some(Event::Start(Tag::Paragraph))
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::Start(Tag::Image { .. }))) =>
+        {
+            with_images(events, picture).unwrap_or_else(|| plain(source.trim()).into_element())
+        }
+        _ => events
+            .split_last()
+            .and_then(|(_, open)| prose(open))
+            .unwrap_or_else(|| plain(source.trim()).into_element()),
+    }
+}
+
+/// A paragraph holding images: its text runs as text, each image on its own line below the text before it.
+fn with_images(events: &[Event<'_>], picture: Picture<'_>) -> Option<Element> {
+    let [
+        Event::Start(Tag::Paragraph),
+        inner @ ..,
+        Event::End(TagEnd::Paragraph),
+    ] = events
+    else {
+        return None;
+    };
+    let mut col = crate::app::column(8.0).min_width(0.0);
+    let mut run = Vec::new();
+    // The image being read: its source and alt text.
+    let mut image: Option<(String, String)> = None;
+    for e in inner {
+        match (e, &mut image) {
+            (Event::Start(Tag::Image { dest_url, .. }), None) => {
+                image = Some((dest_url.to_string(), String::new()));
+            }
+            (Event::End(TagEnd::Image), Some(_)) => {
+                if let Some(text) = text_run(&std::mem::take(&mut run)) {
+                    col = col.child(text);
+                }
+                let (src, alt) = image.take()?;
+                col = col.child(picture(&src, &alt));
+            }
+            (Event::Text(t) | Event::Code(t), Some((_, alt))) => alt.push_str(t),
+            (_, Some(_)) => {}
+            (other, None) => run.push(other.clone()),
+        }
+    }
+    if let Some(text) = text_run(&run) {
+        col = col.child(text);
+    }
+    Some(col.into_element())
+}
+
+/// Inline `events` without the line breaks and blank text around them; `None` when nothing is left.
+fn text_run(events: &[Event<'_>]) -> Option<Element> {
+    let blank = |e: &Event<'_>| match e {
+        Event::SoftBreak | Event::HardBreak => true,
+        Event::Text(t) => t.trim().is_empty(),
+        _ => false,
+    };
+    let start = events.iter().position(|e| !blank(e))?;
+    let end = events.iter().rposition(|e| !blank(e))?;
+    let mut run = events.get(start..=end)?.to_vec();
+    // The space between an image and the text beside it is not part of the text.
+    if let Some(Event::Text(t)) = run.first_mut() {
+        *t = t.trim_start().to_owned().into();
+    }
+    if let Some(Event::Text(t)) = run.last_mut() {
+        *t = t.trim_end().to_owned().into();
+    }
+    inline(&run)
+}
+
+/// A table as a bordered grid, its head row bold; `None` when a cell holds more than inline text.
+fn table(events: &[Event<'_>]) -> Option<Element> {
+    let t = theme();
+    let mut rows: Vec<(bool, Vec<Element>)> = Vec::new();
+    let mut cell: Vec<Event<'_>> = Vec::new();
+    let (mut head, mut in_cell) = (false, false);
+    for e in events {
+        match e {
+            Event::Start(Tag::TableHead) => {
+                head = true;
+                rows.push((true, Vec::new()));
+            }
+            Event::End(TagEnd::TableHead) => head = false,
+            Event::Start(Tag::TableRow) if !head => rows.push((false, Vec::new())),
+            Event::Start(Tag::TableCell) => {
+                in_cell = true;
+                cell.clear();
+            }
+            Event::End(TagEnd::TableCell) => {
+                in_cell = false;
+                let view = if cell.is_empty() {
+                    Element::Empty
+                } else {
+                    inline(&cell)?
+                };
+                rows.last_mut()?.1.push(view);
+            }
+            other if in_cell => cell.push(other.clone()),
             _ => {}
         }
     }
-    if !md[end..].trim().is_empty() {
-        col = col.child(markdown(
-            MarkdownProps::default().text(md[end..].trim_end().to_owned()),
-        ));
+    let mut grid = crate::app::column(0.0)
+        .border(1.0)
+        .border_color(t.border)
+        .radius(8.0)
+        .overflow(Overflow::Hidden)
+        .text_size(14.0)
+        .line_height(20.0);
+    for (i, (is_head, cells)) in rows.into_iter().enumerate() {
+        let mut r = crate::app::row(0.0)
+            .align_items(Align::Stretch)
+            .when(i > 0, |r| r.border_top(1.0).border_color(t.border))
+            .when(is_head, |r| r.background(t.muted).font_weight(600));
+        for c in cells {
+            r = r.child(
+                div()
+                    .flex_grow(1.0)
+                    .flex_basis(0.0)
+                    .min_width(0.0)
+                    .padding_x(10.0)
+                    .padding_y(6.0)
+                    .child(c),
+            );
+        }
+        grid = grid.child(r);
     }
-    col.into_element()
+    Some(grid.into_element())
 }
 
 fn prose(events: &[Event<'_>]) -> Option<Element> {
@@ -112,13 +259,13 @@ fn prose(events: &[Event<'_>]) -> Option<Element> {
             let [inner @ .., Event::End(TagEnd::Paragraph)] = events else {
                 return None;
             };
-            let theme = chatcn::theme::use_chatcn().get();
+            let t = theme();
             return Some(
                 block
                     .border_left(2.0)
-                    .border_color(theme.border_hover)
+                    .border_color(t.border)
                     .padding_left(12.0)
-                    .text_color(theme.fg_muted)
+                    .text_color(t.muted_foreground)
                     .child(prose(inner)?)
                     .into_element(),
             );
@@ -150,6 +297,7 @@ fn inline(events: &[Event<'_>]) -> Option<Element> {
     let mut body = String::new();
     let mut spans = Vec::new();
     let (mut bold, mut italic, mut strike) = (false, false, false);
+    let mut link: Option<String> = None;
     let mut rich = false;
     for event in events {
         match event {
@@ -159,10 +307,19 @@ fn inline(events: &[Event<'_>]) -> Option<Element> {
             Event::End(TagEnd::Emphasis) => italic = false,
             Event::Start(Tag::Strikethrough) => strike = true,
             Event::End(TagEnd::Strikethrough) => strike = false,
+            Event::Start(Tag::Link { dest_url, .. }) => link = Some(dest_url.to_string()),
+            Event::End(TagEnd::Link) => link = None,
             Event::Code(s) => {
                 rich = true;
                 body.push_str(s);
-                spans.push(inline_code_span(chatcn::theme::use_chatcn(), s.to_string()));
+                spans.push(
+                    span(s.to_string())
+                        .font_family(FontFamily::GEIST_MONO)
+                        .text_size(13.5)
+                        .background(theme().muted)
+                        .radius(4.0)
+                        .padding_x(4.0),
+                );
             }
             Event::Text(_) | Event::SoftBreak | Event::HardBreak => {
                 let s = match event {
@@ -170,9 +327,18 @@ fn inline(events: &[Event<'_>]) -> Option<Element> {
                     _ => "\n",
                 };
                 body.push_str(s);
-                rich |= bold || italic || strike;
+                rich |= bold || italic || strike || link.is_some();
                 let run = span(s).italic(italic).line_through(strike);
-                spans.push(if bold { run.font_weight(600) } else { run });
+                let run = if bold { run.font_weight(600) } else { run };
+                spans.push(match &link {
+                    Some(url) => {
+                        let url = url.clone();
+                        run.underline(true)
+                            .text_color(theme().primary)
+                            .on_click(move |_| crate::app::open_url(&url))
+                    }
+                    None => run,
+                });
             }
             _ => return None,
         }
@@ -190,7 +356,7 @@ fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
     let layout = TextRef::new();
     let focus = gui::FocusHandle::new();
     let selection = Signal::new((0usize, 0usize));
-    let copier = chatcn::hooks::use_copy();
+    let copied = gui::port(|_: (gui::clipboard::Wrote, ())| {});
     let mut stops: Vec<_> = body.grapheme_indices(true).map(|(i, _)| i).collect();
     stops.push(body.len());
     div()
@@ -204,7 +370,9 @@ fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
             let mut hi = stops.len() - 1;
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                let Some(&[start, end]) = stops.get(mid..=mid + 1) else { return };
+                let Some(&[start, end]) = stops.get(mid..=mid + 1) else {
+                    return;
+                };
                 let range = TextRange::new(start..end);
                 let before = layout.rects(range).first().is_some_and(|rect| {
                     let b = rect.bounds;
@@ -239,8 +407,10 @@ fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
             }
             let (a, b) = selection.get_untracked();
             if a != b && key.eq_ignore_ascii_case("c") {
-                let Some(selected) = body.get(a.min(b)..a.max(b)) else { return false };
-                copier.copy(selected.to_owned());
+                let Some(selected) = body.get(a.min(b)..a.max(b)) else {
+                    return false;
+                };
+                gui::clipboard::write(selected.to_owned(), (), copied);
                 return true;
             }
             false

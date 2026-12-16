@@ -39,12 +39,21 @@ Board: `.kanban/board.md` (index) | Tasks: `.kanban/tasks/T-NNN-slug.md` | Archi
 **Rules:** Criteria are Gherkin scenarios before a card leaves Backlog. WIP limit = 2 in Doing. Tick only with a Proof. Blocked needs `- **blocked-by**: T-NNN … | human: … | external: …`; Verify needs `- **verify**: where/how`; Done needs `- **completed**: YYYY-MM-DD`. Reference `T-NNN` in commits. Slug is kebab-case from title, ≤40 chars.
 <!-- kanban:end -->
 
+## Work order
+
+Make it work, make it right, make it fast later.
+
+- Unfinished user-visible behavior (bugs, missing basics in Doing/Todo) comes before refactors and build or runtime speed work.
+- Optimize only when a measurement shows a real bottleneck or a task states a performance requirement. Record the baseline and the result in the task's Proof.
+- Refactor when a task needs to change that code, not on its own.
+
 ## Builds
 
 Run Cargo commands below through `scripts/cargo` (for example, `scripts/cargo check -p cove`). It selects Cargo and rustc together using the repository toolchain. See [development builds](docs/builds.md) for local shadcn-rs changes and measurements.
 
 - While iterating, build only what you changed: `cargo check -p <crate>` and `cargo test -p <crate> <filter>`. Run `cargo clippy --workspace --all-targets` and `cargo nextest run --workspace` once before committing. nextest runs every test binary in parallel and keeps going past a failure, so it finishes in the time of the slowest test.
-- Run `scripts/install-app.sh dev|release` once, when the change is ready to try in the app, not after every edit.
+- Run `scripts/install-app.sh dev` (or `release`) once, when the change is ready to try in the app, not after every edit. `dev` installs into whichever of cove Dev A and cove Dev B is not running, so the app you work in stays open; switch to the new one to try it.
+- To try a change yourself, drive the installed dev app with devtools. cove Dev A and cove Dev B start with `GUI_DEVTOOLS=1` and listen on `$TMPDIR/gui-devtools-<pid>.sock` (pid from `pgrep -xf "/Applications/cove Dev B.app/Contents/MacOS/cove"`). Send one command per line: `printf 'components\nclick #open-settings\nscreenshot /tmp/shot.png\n' | nc -U <socket>`, then Read the PNG. `help` lists every command. Prefer `#NAME` selectors: a text selector also matches text inside transcripts and inputs.
 - Start long builds with the Bash tool's `run_in_background`; you are notified when they finish. Do not write `until`/`sleep` loops that poll their output.
 - Run cargo with the environment as it is. Do not prefix it with `RUSTC_WRAPPER=` or a custom `CARGO_BUILD_BUILD_DIR`: either one changes the build setup and makes cargo rebuild from scratch.
 

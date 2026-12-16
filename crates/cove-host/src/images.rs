@@ -74,6 +74,48 @@ impl ImageStore {
     }
 }
 
+/// The image file at `path` (absolute, `~/`-relative or relative to `base`) and its media type, told by its first
+/// bytes; refused unless it is a PNG, JPEG, GIF or WebP of at most [`MAX_IMAGE_BYTES`].
+pub fn read_file(base: &Path, path: &str) -> Result<(String, Vec<u8>), StoreError> {
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    let full = match path.strip_prefix("~/") {
+        Some(rest) => crate::folders::home_dir().join(rest),
+        None => base.join(path),
+    };
+    let not_found = || StoreError::NotFound(format!("image {path}"));
+    let meta = match std::fs::metadata(&full) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(not_found()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(StoreError::InvalidImage(format!(
+            "image is {} bytes; the limit is {MAX_IMAGE_BYTES}",
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(&full)?;
+    let media = sniff(&bytes)
+        .ok_or_else(|| StoreError::InvalidImage(format!("{path} is not PNG, JPEG, GIF or WebP")))?;
+    Ok((media.to_owned(), bytes))
+}
+
+/// The media type `bytes` start like, among the ones a prompt takes.
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 const TYPES: &[(&str, &str)] = &[
     ("image/png", "png"),
     ("image/jpeg", "jpg"),

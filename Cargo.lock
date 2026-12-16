@@ -868,17 +868,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chatcn"
-version = "0.1.0"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
-dependencies = [
- "gui",
- "primitives",
- "serde_json",
- "shadcn",
-]
-
-[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -965,8 +954,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claude-code-agent"
-version = "0.14.0"
-source = "git+https://github.com/nguyenvanduocit/claude-code-agent?rev=ea6c64efed1e2e7ad28fda19850e3f6215b78490#ea6c64efed1e2e7ad28fda19850e3f6215b78490"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4b6e2d43d501ea214b679ce8cc346ba19e047c24c9990e4c46637f0922daf1c"
 dependencies = [
  "async-stream",
  "chrono",
@@ -1100,7 +1090,6 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
- "chatcn",
  "cove-layout",
  "cove-net",
  "cove-proto",
@@ -1118,6 +1107,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
+ "ureq",
 ]
 
 [[package]]
@@ -2132,7 +2122,7 @@ dependencies = [
 [[package]]
 name = "gui"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=162cd5c46ce6644411e90b00fb7306208353af56#162cd5c46ce6644411e90b00fb7306208353af56"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2174,7 +2164,7 @@ dependencies = [
 [[package]]
 name = "gui-display"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=162cd5c46ce6644411e90b00fb7306208353af56#162cd5c46ce6644411e90b00fb7306208353af56"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -2192,7 +2182,7 @@ dependencies = [
 [[package]]
 name = "gui-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=162cd5c46ce6644411e90b00fb7306208353af56#162cd5c46ce6644411e90b00fb7306208353af56"
 dependencies = [
  "gui",
  "miniz_oxide 0.9.1",
@@ -2203,7 +2193,7 @@ dependencies = [
 [[package]]
 name = "gui-tls"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=162cd5c46ce6644411e90b00fb7306208353af56#162cd5c46ce6644411e90b00fb7306208353af56"
 
 [[package]]
 name = "guillotiere"
@@ -4543,7 +4533,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 [[package]]
 name = "primitives"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=162cd5c46ce6644411e90b00fb7306208353af56#162cd5c46ce6644411e90b00fb7306208353af56"
 dependencies = [
  "fixed_decimal",
  "gui",
@@ -5264,7 +5254,7 @@ dependencies = [
 [[package]]
 name = "shadcn"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=ae3c0df861088278ad1379e6796b12e648cb3cd3#ae3c0df861088278ad1379e6796b12e648cb3cd3"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=162cd5c46ce6644411e90b00fb7306208353af56#162cd5c46ce6644411e90b00fb7306208353af56"
 dependencies = [
  "gui",
  "gui-telemetry",

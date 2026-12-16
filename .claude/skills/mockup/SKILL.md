@@ -43,7 +43,7 @@ Run it with `cargo test -p cove mock_<name> -- --ignored --nocapture`, then open
 | Proposal | Build | Example to copy |
 |---|---|---|
 | A standalone piece (dialog, picker, card) | Only shadcn components and literal data inside the closure | `mock_finder` in `crates/cove/src/dialogs.rs` |
-| A change inside the real window (transcript, pane, sidebar) | `start(Some(PathBuf::from("/nonexistent/cove-mock.sock")), Channel::Dev)`, fill the signals with made-up data, return `root(app)`; also `chatcn::theme::install(chatcn::Preset::Ink.into())` | `mock_transcript` in `crates/cove/src/app.rs` |
+| A change inside the real window (transcript, pane, sidebar) | `start(Some(PathBuf::from("/nonexistent/cove-mock.sock")), Channel::Dev)`, fill the signals with made-up data, return `root(app)` | `mock_transcript` in `crates/cove/src/app.rs` |
 
 For the second kind, the real window around the change shows how it sits next to everything else, which a standalone piece cannot show.
 

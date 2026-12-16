@@ -1,5 +1,7 @@
 //! A session's transcript, built from its events (pure).
-use cove_proto::{DraftBlock, ErrorKind, EventKind, ImageId, RequestId, SessionEvent, SessionStatus, TaskInfo};
+use cove_proto::{
+    DraftBlock, ErrorKind, EventKind, ImageId, RequestId, SessionEvent, SessionStatus, TaskInfo,
+};
 use serde_json::Value;
 
 pub use crate::diff::ToolBody;
@@ -37,6 +39,8 @@ pub enum Item {
     User {
         text: String,
         images: Vec<ImageId>,
+        /// When it was sent, in unix seconds; `None` when the event's time does not parse.
+        at: Option<i64>,
     },
     Assistant {
         markdown: String,
@@ -56,8 +60,10 @@ pub enum Item {
         request_id: RequestId,
         card: PendingCard,
     },
-    Cost {
-        usd: f64,
+    /// The end of a turn: its cost when Claude reported one, and when it ended in unix seconds.
+    Done {
+        usd: Option<f64>,
+        at: Option<i64>,
     },
     Error {
         kind: ErrorKind,
@@ -90,7 +96,12 @@ impl Transcript {
     /// Adds an event; one at or before the last applied seq is ignored. A `Draft` counts only right
     /// after the event it follows.
     pub fn apply(&mut self, ev: SessionEvent) {
-        if let EventKind::Draft { block, offset, text } = ev.kind {
+        if let EventKind::Draft {
+            block,
+            offset,
+            text,
+        } = ev.kind
+        {
             if ev.seq == self.last_seq {
                 self.apply_draft(block, offset, &text);
             }
@@ -99,7 +110,11 @@ impl Transcript {
         if ev.seq <= self.last_seq {
             return;
         }
-        let draft = if self.drafting { self.items.pop() } else { None };
+        let draft = if self.drafting {
+            self.items.pop()
+        } else {
+            None
+        };
         self.drafting = draft.is_some() && !ev.kind.ends_draft();
         self.last_seq = ev.seq;
         self.first_seq.get_or_insert(ev.seq);
@@ -136,7 +151,7 @@ impl Transcript {
                     }
                     _ => {}
                 }
-                apply_to(&mut self.items, kind);
+                apply_to(&mut self.items, kind, crate::present::unix_seconds(&ev.at));
                 if ev.truncated {
                     self.items.push(Item::Truncated);
                 }
@@ -150,7 +165,9 @@ impl Transcript {
     /// Writes `text` at byte `offset` of the draft. Offset 0 starts a new draft; a piece past the
     /// draft's end waits for the logged block.
     fn apply_draft(&mut self, block: DraftBlock, offset: u64, text: &str) {
-        let Ok(offset) = usize::try_from(offset) else { return };
+        let Ok(offset) = usize::try_from(offset) else {
+            return;
+        };
         let current = match (self.drafting, self.items.last_mut(), block) {
             (true, Some(Item::Assistant { markdown: t }), DraftBlock::Text)
             | (true, Some(Item::Thinking { text: t }), DraftBlock::Thinking) => Some(t),
@@ -167,8 +184,12 @@ impl Transcript {
                     self.items.pop();
                 }
                 self.items.push(match block {
-                    DraftBlock::Text => Item::Assistant { markdown: text.to_owned() },
-                    DraftBlock::Thinking => Item::Thinking { text: text.to_owned() },
+                    DraftBlock::Text => Item::Assistant {
+                        markdown: text.to_owned(),
+                    },
+                    DraftBlock::Thinking => Item::Thinking {
+                        text: text.to_owned(),
+                    },
                 });
                 self.drafting = true;
             }
@@ -231,10 +252,10 @@ impl Transcript {
     }
 }
 
-/// Adds one event's item to `items` (the top level, or a tool's children).
-fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
+/// Adds one event's item to `items` (the top level, or a tool's children); `at` is the event's time.
+fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
     match kind {
-        EventKind::UserPrompt { text, images } => items.push(Item::User { text, images }),
+        EventKind::UserPrompt { text, images } => items.push(Item::User { text, images, at }),
         EventKind::Text { text } => match items.last_mut() {
             Some(Item::Assistant { markdown }) => markdown.push_str(&text),
             _ => items.push(Item::Assistant { markdown: text }),
@@ -284,14 +305,10 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
             event,
         } => {
             if let Some(Item::Tool { children, .. }) = find_tool(items, &parent_tool_use_id) {
-                apply_to(children, *event);
+                apply_to(children, *event, at);
             }
         }
-        EventKind::Done { cost_usd } => {
-            if let Some(usd) = cost_usd {
-                items.push(Item::Cost { usd });
-            }
-        }
+        EventKind::Done { cost_usd } => items.push(Item::Done { usd: cost_usd, at }),
         EventKind::Error { kind, message } => items.push(Item::Error { kind, message }),
         EventKind::PermissionRequested {
             request_id,
@@ -437,7 +454,8 @@ mod tests {
             [
                 Item::User {
                     text: "hi".into(),
-                    images: vec![]
+                    images: vec![],
+                    at: None
                 },
                 Item::Assistant {
                     markdown: "Hello".into()
@@ -603,14 +621,16 @@ mod tests {
             [
                 Item::User {
                     text: "one".into(),
-                    images: vec![]
+                    images: vec![],
+                    at: None
                 },
                 Item::Assistant {
                     markdown: "A".into()
                 },
                 Item::User {
                     text: "two".into(),
-                    images: vec![]
+                    images: vec![],
+                    at: None
                 },
                 Item::Assistant {
                     markdown: "B".into()
@@ -624,6 +644,9 @@ mod tests {
                 cost_usd: Some(0.5),
             },
         ));
-        assert_eq!(t.items().last(), Some(&Item::Cost { usd: 0.5 }));
+        assert!(matches!(
+            t.items().last(),
+            Some(Item::Done { usd: Some(0.5), .. })
+        ));
     }
 }

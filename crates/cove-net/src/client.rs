@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cove_proto::{
-    API_REVISION, AttachFrom, ControlPush, Envelope, ErrorCode, MAX_MESSAGE, Request, Response,
+    API_REVISION, AttachFrom, ControlPush, Envelope, ErrorCode, HostInfo, MAX_MESSAGE, Request, Response,
     ServerMsg, SessionEvent, SessionId, decode, encode,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -50,6 +50,30 @@ impl Dialer {
     #[must_use]
     pub fn local(endpoint: PathBuf) -> Dialer {
         Dialer::Pipe(endpoint)
+    }
+
+    /// Order among one host's routes, best first: the same-machine endpoint, then the tailnet.
+    #[must_use]
+    pub fn rank(&self) -> u8 {
+        match self {
+            Dialer::Tailnet(..) => 1,
+            #[cfg(unix)]
+            Dialer::Unix(_) => 0,
+            #[cfg(windows)]
+            Dialer::Pipe(_) => 0,
+        }
+    }
+
+    /// The route this dialer takes: the socket or pipe path, or the host's tailnet name.
+    #[must_use]
+    pub fn route(&self) -> String {
+        match self {
+            Dialer::Tailnet(_, host) => host.clone(),
+            #[cfg(unix)]
+            Dialer::Unix(p) => p.display().to_string(),
+            #[cfg(windows)]
+            Dialer::Pipe(p) => p.display().to_string(),
+        }
     }
 
     async fn open(&self, path: &str, protocol: &str) -> Result<Ws, NetError> {
@@ -112,6 +136,8 @@ pub struct Control {
     calls: mpsc::Sender<(Request, Pending)>,
     pushes: broadcast::Sender<ControlPush>,
     closed: watch::Receiver<bool>,
+    dialer: Dialer,
+    host: Option<HostInfo>,
 }
 
 impl Control {
@@ -122,10 +148,12 @@ impl Control {
         let (pushes, _) = broadcast::channel(256);
         let (closed_tx, closed) = watch::channel(false);
         tokio::spawn(control_actor(ws, calls_rx, pushes.clone(), closed_tx));
-        let control = Control {
+        let mut control = Control {
             calls,
             pushes,
             closed,
+            dialer: dialer.clone(),
+            host: None,
         };
         match control
             .call(Request::Hello {
@@ -133,7 +161,10 @@ impl Control {
             })
             .await?
         {
-            Response::Hello { .. } => Ok(control),
+            Response::Hello { host, .. } => {
+                control.host = host;
+                Ok(control)
+            }
             other => Err(NetError::Protocol(format!(
                 "unexpected reply to Hello: {other:?}"
             ))),
@@ -156,6 +187,18 @@ impl Control {
     #[must_use]
     pub fn pushes(&self) -> broadcast::Receiver<ControlPush> {
         self.pushes.subscribe()
+    }
+
+    /// Who answered `Hello`; `None` from a host older than host IDs.
+    #[must_use]
+    pub fn host(&self) -> Option<&HostInfo> {
+        self.host.as_ref()
+    }
+
+    /// The route this connection took.
+    #[must_use]
+    pub fn dialer(&self) -> &Dialer {
+        &self.dialer
     }
 
     #[must_use]
@@ -312,26 +355,133 @@ pub fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(ms.min(10_000))
 }
 
-/// Keeps a control connection to one host alive and re-attaches open sessions after a drop.
+/// How often a connection on a worse route tries the better ones.
+pub const UPGRADE_EVERY: Duration = Duration::from_secs(5);
+/// How long one route may take to answer `Hello`. A tailnet dial to an offline peer never ends on its own.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a host answers, as a person should see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Up,
+    /// Not connected now, reconnecting; also before the first connection.
+    Retrying,
+    /// Every route failed twice in a row.
+    Down,
+}
+
+/// One host's routes, best first.
+#[derive(Default)]
+struct Routes {
+    list: std::sync::Mutex<Vec<Dialer>>,
+    added: tokio::sync::Notify,
+}
+
+impl Routes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Dialer>> {
+        self.list.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, dialer: Dialer) {
+        let mut list = self.lock();
+        let route = dialer.route();
+        if list.iter().any(|d| d.route() == route) {
+            return;
+        }
+        list.push(dialer);
+        list.sort_by_key(Dialer::rank);
+        drop(list);
+        self.added.notify_one();
+    }
+
+    fn remove(&self, route: &str) {
+        self.lock().retain(|d| d.route() != route);
+    }
+
+    fn snapshot(&self) -> Vec<Dialer> {
+        self.lock().clone()
+    }
+
+    fn better_than(&self, rank: u8) -> Vec<Dialer> {
+        self.lock().iter().filter(|d| d.rank() < rank).cloned().collect()
+    }
+}
+
+/// What the supervisor publishes.
+struct Outputs {
+    control: watch::Sender<Option<Arc<Control>>>,
+    pushes: broadcast::Sender<ControlPush>,
+    host: watch::Sender<Option<HostInfo>>,
+    link: watch::Sender<Link>,
+    detached: mpsc::UnboundedSender<Dialer>,
+}
+
+/// Keeps a control connection to one host alive over its best working route, and re-attaches open
+/// sessions after a drop. The first `Hello` fixes the host's ID: a route answering with another ID is
+/// dropped and reported on `detached`.
 #[derive(Clone)]
 pub struct Resilient {
-    dialer: Dialer,
+    routes: Arc<Routes>,
     control: watch::Receiver<Option<Arc<Control>>>,
     pushes: broadcast::Sender<ControlPush>,
+    host: watch::Receiver<Option<HostInfo>>,
+    link: watch::Receiver<Link>,
+    detached: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<Dialer>>>>,
 }
 
 impl Resilient {
-    /// Starts connecting in the background.
+    /// Starts connecting in the background over `dialer`; `add_route` gives it more.
     #[must_use]
     pub fn start(dialer: Dialer) -> Resilient {
+        let routes = Arc::new(Routes::default());
+        routes.add(dialer);
         let (control_tx, control) = watch::channel(None);
         let (pushes, _) = broadcast::channel(256);
-        tokio::spawn(supervise(dialer.clone(), control_tx, pushes.clone()));
+        let (host_tx, host) = watch::channel(None);
+        let (link_tx, link) = watch::channel(Link::Retrying);
+        let (detached_tx, detached) = mpsc::unbounded_channel();
+        let out = Outputs {
+            control: control_tx,
+            pushes: pushes.clone(),
+            host: host_tx,
+            link: link_tx,
+            detached: detached_tx,
+        };
+        tokio::spawn(supervise(routes.clone(), out));
         Resilient {
-            dialer,
+            routes,
             control,
             pushes,
+            host,
+            link,
+            detached: Arc::new(std::sync::Mutex::new(Some(detached))),
         }
+    }
+
+    /// Another route to the same host; one already held is ignored.
+    pub fn add_route(&self, dialer: Dialer) {
+        self.routes.add(dialer);
+    }
+
+    /// Who the host is, once a route has answered.
+    #[must_use]
+    pub fn host(&self) -> watch::Receiver<Option<HostInfo>> {
+        self.host.clone()
+    }
+
+    /// Whether the host answers, with the drops a person should not see smoothed out.
+    #[must_use]
+    pub fn link(&self) -> watch::Receiver<Link> {
+        self.link.clone()
+    }
+
+    /// Routes dropped because another host answered on them. The receiver is handed out once.
+    #[must_use]
+    pub fn detached(&self) -> Option<mpsc::UnboundedReceiver<Dialer>> {
+        self.detached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// The current control connection, waiting for one when disconnected.
@@ -371,7 +521,7 @@ impl Resilient {
             loop {
                 let start = last.map_or(from, |s| AttachFrom::Seq { seq: s + 1 });
                 let opened = match this.control().await {
-                    Ok(c) => Attachment::open(&c, &this.dialer, &session, start).await,
+                    Ok(c) => Attachment::open(&c, c.dialer(), &session, start).await,
                     Err(e) => Err(e),
                 };
                 match opened {
@@ -410,54 +560,114 @@ impl Resilient {
     }
 }
 
-async fn supervise(
-    dialer: Dialer,
-    control: watch::Sender<Option<Arc<Control>>>,
-    pushes: broadcast::Sender<ControlPush>,
-) {
+async fn supervise(routes: Arc<Routes>, out: Outputs) {
     // Ends as soon as the last `Resilient` handle is gone, also while connected or waiting to
-    // reconnect, so the connection and the dialer (which may hold a tailnet node) go with it.
+    // reconnect, so the connection and the dialers (which may hold a tailnet node) go with it.
     tokio::select! {
-        () = control.closed() => {}
-        () = keep_connected(&dialer, &control, &pushes) => {}
+        () = out.control.closed() => {}
+        () = keep_connected(&routes, &out) => {}
     }
 }
 
-async fn keep_connected(
+/// Connects over `dialer` and checks the host is the one this `Resilient` is for. A route that
+/// answers with another ID leaves `routes` and goes to `detached`.
+async fn connect_checked(
     dialer: &Dialer,
-    control: &watch::Sender<Option<Arc<Control>>>,
-    pushes: &broadcast::Sender<ControlPush>,
-) {
-    let mut attempt: u32 = 0;
-    loop {
-        let started = std::time::Instant::now();
-        tracing::debug!(attempt, "control connect: start");
-        let connected = Control::connect(dialer).await;
-        tracing::debug!(
-            attempt,
-            ms = started.elapsed().as_millis(),
-            ok = connected.is_ok(),
-            "control connect: end"
-        );
-        match connected {
-            Ok(c) => {
-                attempt = 0;
-                let c = Arc::new(c);
-                let mut rx = c.pushes();
-                let fwd = pushes.clone();
-                let forward = tokio::spawn(async move {
-                    while let Ok(p) = rx.recv().await {
-                        let _ = fwd.send(p);
-                    }
-                });
-                let _ = control.send(Some(c.clone()));
-                c.closed().await;
-                forward.abort();
-                let _ = control.send(None);
-            }
-            Err(e) => tracing::debug!(error = %e, "control connect failed"),
+    routes: &Routes,
+    out: &Outputs,
+) -> Result<Control, NetError> {
+    let c = tokio::time::timeout(CONNECT_TIMEOUT, Control::connect(dialer))
+        .await
+        .map_err(|_| NetError::Protocol(format!("{} did not answer", dialer.route())))??;
+    let expected = out.host.borrow().as_ref().map(|h| h.id.clone());
+    match (expected, c.host()) {
+        (Some(want), Some(got)) if got.id != want => {
+            let route = dialer.route();
+            tracing::warn!(%route, want, got = %got.id, "route now reaches another host; dropped");
+            routes.remove(&route);
+            let _ = out.detached.send(dialer.clone());
+            Err(NetError::Protocol(format!("{route} is host {}, not {want}", got.id)))
         }
-        tokio::time::sleep(backoff(attempt)).await;
-        attempt = attempt.saturating_add(1);
+        (None, Some(got)) => {
+            let _ = out.host.send(Some(got.clone()));
+            Ok(c)
+        }
+        _ => Ok(c),
+    }
+}
+
+async fn keep_connected(routes: &Routes, out: &Outputs) {
+    let mut failed_rounds: u32 = 0;
+    loop {
+        let mut connected = None;
+        for dialer in routes.snapshot() {
+            match connect_checked(&dialer, routes, out).await {
+                Ok(c) => {
+                    connected = Some(c);
+                    break;
+                }
+                Err(e) => tracing::debug!(route = %dialer.route(), error = %e, "control connect failed"),
+            }
+        }
+        let Some(c) = connected else {
+            failed_rounds = failed_rounds.saturating_add(1);
+            if failed_rounds >= 2 {
+                let _ = out.link.send(Link::Down);
+            }
+            tokio::select! {
+                () = tokio::time::sleep(backoff(failed_rounds.saturating_sub(1))) => {}
+                () = routes.added.notified() => {}
+            }
+            continue;
+        };
+        failed_rounds = 0;
+        serve(Arc::new(c), routes, out).await;
+        let _ = out.control.send(None);
+        let _ = out.link.send(Link::Retrying);
+        // A host that accepts and then drops at once must not be redialed in a tight loop.
+        tokio::time::sleep(backoff(0)).await;
+    }
+}
+
+/// Publishes `c` until it closes, moving to a better route whenever one answers for the same host.
+async fn serve(mut c: Arc<Control>, routes: &Routes, out: &Outputs) {
+    loop {
+        let mut rx = c.pushes();
+        let fwd = out.pushes.clone();
+        let forward = tokio::spawn(async move {
+            while let Ok(p) = rx.recv().await {
+                let _ = fwd.send(p);
+            }
+        });
+        let _ = out.control.send(Some(c.clone()));
+        let _ = out.link.send(Link::Up);
+        let better = loop {
+            let rank = c.dialer().rank();
+            tokio::select! {
+                () = c.closed() => break None,
+                // A route added now may be better than this one: look again.
+                () = routes.added.notified() => {}
+                () = tokio::time::sleep(UPGRADE_EVERY), if !routes.better_than(rank).is_empty() => {
+                    let mut found = None;
+                    for dialer in routes.better_than(rank) {
+                        if let Ok(n) = connect_checked(&dialer, routes, out).await {
+                            found = Some(n);
+                            break;
+                        }
+                    }
+                    if let Some(n) = found {
+                        break Some(n);
+                    }
+                }
+            }
+        };
+        forward.abort();
+        match better {
+            Some(n) => {
+                tracing::info!(route = %n.dialer().route(), "moved to a better route");
+                c = Arc::new(n);
+            }
+            None => return,
+        }
     }
 }

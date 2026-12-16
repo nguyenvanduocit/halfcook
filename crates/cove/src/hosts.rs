@@ -1,4 +1,4 @@
-//! Hosts the client knows and the session it had open, remembered across launches.
+//! What the client remembers across launches: the session it had open and the choices last made.
 use std::path::{Path, PathBuf};
 
 use cove_proto::{Effort, PermissionMode, SessionId};
@@ -6,9 +6,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Remembered {
-    /// Tailscale names of hosts, e.g. `cove-host-mac-mini`.
-    pub hosts: Vec<String>,
-    /// Host and session open when the app last quit.
+    /// Host (its ID) and session open when the app last quit.
     pub last_session: Option<(String, SessionId)>,
     /// The permission mode last picked; new sessions start in it.
     #[serde(default)]
@@ -45,33 +43,7 @@ impl Remembered {
         )?;
         std::fs::rename(tmp, path)
     }
-
-    /// Adds a host once; returns whether it was new.
-    pub fn add_host(&mut self, name: &str) -> bool {
-        let Ok(name) = self.check_name(name) else {
-            return false;
-        };
-        self.hosts.push(name);
-        true
-    }
-
-    /// `name` trimmed, when it can be added: not empty, not this Mac, not listed yet; else why not.
-    pub fn check_name(&self, name: &str) -> Result<String, &'static str> {
-        let name = name.trim();
-        if name.is_empty() {
-            Err("Enter the host's Tailscale name.")
-        } else if name == THIS_MAC {
-            Err("This Mac is always listed.")
-        } else if self.hosts.iter().any(|h| h == name) {
-            Err("This host is already listed.")
-        } else {
-            Ok(name.to_owned())
-        }
-    }
 }
-
-/// The host on this Mac, reached through its unix socket. Always listed, never stored.
-pub const THIS_MAC: &str = "This Mac";
 
 /// The client's state directory.
 #[must_use]
@@ -82,23 +54,24 @@ pub fn state_dir() -> PathBuf {
     home.join("Library/Application Support/cove/client")
 }
 
-/// Which installed app this is (`COVE_CHANNEL`, set by `scripts/install-app.sh`). Both apps share the hosts they
-/// know, and each runs its own Tailscale node: two processes signed in with one node key push each other off the
-/// tailnet, so cove.app and cove Dev.app could not run side by side.
+/// Which installed app this is (`COVE_CHANNEL`, set by `scripts/install-app.sh`). All apps share `hosts.json`,
+/// and each runs its own Tailscale node: two processes signed in with one node key push each other off the
+/// tailnet. The two dev apps take turns: you use one while the other is rebuilt and replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     Release,
-    Dev,
+    DevA,
+    DevB,
 }
 
 impl Channel {
-    /// `dev` is the Dev app; anything else, or nothing, is the release app.
+    /// `dev-a` and `dev-b` are the dev apps; anything else, or nothing, is the release app.
     #[must_use]
     pub fn parse(value: Option<&std::ffi::OsStr>) -> Self {
-        if value == Some(std::ffi::OsStr::new("dev")) {
-            Self::Dev
-        } else {
-            Self::Release
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some("dev-a") => Self::DevA,
+            Some("dev-b") => Self::DevB,
+            _ => Self::Release,
         }
     }
 
@@ -107,7 +80,8 @@ impl Channel {
     pub fn node_dir(self) -> PathBuf {
         match self {
             Self::Release => state_dir(),
-            Self::Dev => state_dir().join("dev"),
+            Self::DevA => state_dir().join("dev-a"),
+            Self::DevB => state_dir().join("dev-b"),
         }
     }
 
@@ -116,7 +90,8 @@ impl Channel {
     pub fn node_name(self, name: String) -> String {
         match self {
             Self::Release => name,
-            Self::Dev => format!("{name}-dev"),
+            Self::DevA => format!("{name}-dev-a"),
+            Self::DevB => format!("{name}-dev-b"),
         }
     }
 }
@@ -126,14 +101,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dev_app_has_a_node_of_its_own() {
-        assert_eq!(
-            Channel::parse(Some(std::ffi::OsStr::new("dev"))),
-            Channel::Dev
-        );
+    fn each_dev_app_has_a_node_of_its_own() {
+        let dev_a = Channel::parse(Some(std::ffi::OsStr::new("dev-a")));
+        let dev_b = Channel::parse(Some(std::ffi::OsStr::new("dev-b")));
+        assert_eq!((dev_a, dev_b), (Channel::DevA, Channel::DevB));
         assert_eq!(Channel::parse(None), Channel::Release);
-        assert_ne!(Channel::Dev.node_dir(), Channel::Release.node_dir());
-        assert_eq!(Channel::Dev.node_name("cove-mac".into()), "cove-mac-dev");
+        let [release, a, b] = [Channel::Release, dev_a, dev_b].map(Channel::node_dir);
+        assert!(release != a && release != b && a != b);
+        assert_eq!(dev_a.node_name("cove-mac".into()), "cove-mac-dev-a");
+        assert_eq!(dev_b.node_name("cove-mac".into()), "cove-mac-dev-b");
         assert_eq!(Channel::Release.node_name("cove-mac".into()), "cove-mac");
     }
 
@@ -142,11 +118,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hosts.json");
         assert_eq!(Remembered::load(&path), Remembered::default());
-        let mut r = Remembered::default();
-        assert!(r.add_host(" cove-host-a "));
-        assert!(!r.add_host("cove-host-a"));
-        assert!(r.check_name(" This Mac ").is_err() && r.check_name("").is_err());
-        r.last_session = Some(("cove-host-a".into(), SessionId("s1".into())));
+        let r = Remembered {
+            last_session: Some(("01HOST".into(), SessionId("s1".into()))),
+            ..Remembered::default()
+        };
         r.save(&path).unwrap();
         assert_eq!(Remembered::load(&path), r);
     }

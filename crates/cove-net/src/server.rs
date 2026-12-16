@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use cove_proto::{
-    API_REVISION, AttachFrom, ControlPush, Envelope, ErrorCode, MAX_MESSAGE,
+    API_REVISION, AttachFrom, ControlPush, Envelope, ErrorCode, HostInfo, MAX_MESSAGE,
     MIN_SUPPORTED_REVISION, Request, Response, ServerMsg, SessionEvent, SessionId, decode, encode,
     revision_supported,
 };
@@ -43,6 +43,10 @@ pub trait Handler: Send + Sync + 'static {
     ) -> Result<mpsc::Receiver<SessionEvent>, ErrorCode>;
     /// Pushes every control connection forwards.
     fn pushes(&self) -> broadcast::Receiver<ControlPush>;
+    /// Who this host is, sent in every `Hello` reply. `None`: a handler without an identity (tests).
+    fn host(&self) -> Option<HostInfo> {
+        None
+    }
 }
 
 struct Shared {
@@ -292,12 +296,23 @@ async fn control_session(socket: WebSocket, caller: Caller, shared: Arc<Shared>)
             Ok(e) => e,
             Err(e) => {
                 tracing::warn!(error = %e, caller = %caller.name(), "undecodable request");
-                break;
+                // A newer client may send a request this host does not know: refuse that one
+                // request and keep the connection, so the client's other calls still work.
+                let id = decode::<Envelope<serde_json::Value>>(text.as_str()).map(|env| env.id);
+                let (Some(_), Ok(id)) = (&pusher, id) else { break };
+                let body = Response::Error {
+                    code: ErrorCode::Unsupported,
+                    message: format!("this host does not understand the request: {e}"),
+                };
+                if out.send(ServerMsg::Reply { id, body }).await.is_err() {
+                    break;
+                }
+                continue;
             }
         };
         if pusher.is_none() {
             // The first request must be Hello; nothing else is answered before it.
-            let reply = hello(&env.body);
+            let reply = hello(&env.body, shared.handler.host());
             let ok = matches!(reply, Response::Hello { .. });
             if out
                 .send(ServerMsg::Reply {
@@ -342,11 +357,12 @@ async fn control_session(socket: WebSocket, caller: Caller, shared: Arc<Shared>)
     let _ = writer.await;
 }
 
-fn hello(req: &Request) -> Response {
+fn hello(req: &Request, host: Option<HostInfo>) -> Response {
     match req {
         Request::Hello { api_revision } if revision_supported(*api_revision) => Response::Hello {
             revision: API_REVISION,
             min_supported: MIN_SUPPORTED_REVISION,
+            host,
         },
         Request::Hello { api_revision } => Response::Error {
             code: ErrorCode::RevisionUnsupported,
@@ -363,7 +379,7 @@ fn hello(req: &Request) -> Response {
 
 async fn dispatch(shared: &Shared, caller: &Caller, req: Request) -> Response {
     match req {
-        Request::Hello { .. } => hello(&req),
+        Request::Hello { .. } => hello(&req, shared.handler.host()),
         Request::NodeStatus | Request::NodeLogin { .. } | Request::NodeLogout
             if *caller != Caller::Local =>
         {

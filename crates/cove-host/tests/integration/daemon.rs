@@ -15,7 +15,7 @@ use claude_code_agent::simulator::{Script, Simulator, Turn};
 use claude_code_agent::{Initialize, Session, SessionOptions};
 use cove_host::daemon::{DaemonConfig, DaemonHandle};
 use cove_host::launcher::{LaunchError, Launcher};
-use cove_host::procscan::ProcScan;
+use cove_host::procscan::{Holder, ProcScan};
 use cove_net::{Attachment, Control, Dialer, Resilient};
 use cove_proto::{
     AttachFrom, Envelope, ErrorCode, EventKind, PermissionMode, Request, Response, ServerMsg,
@@ -39,8 +39,12 @@ impl Launcher for SimLauncher {
 struct NoScan;
 
 impl ProcScan for NoScan {
-    fn claude_holding(&self, _claude_session_id: &str) -> Option<u32> {
+    fn claude_holding(&self, _claude_session_id: &str) -> Option<Holder> {
         None
+    }
+
+    fn end(&self, _pid: u32) -> bool {
+        true
     }
 }
 
@@ -395,4 +399,50 @@ async fn sessions_get_the_cove_mcp_server() {
     let (_, opts) = launched_with(None).await;
     assert!(!opts.extra_args.iter().any(|a| a == "--mcp-config"));
     assert!(!opts.allowed_tools.iter().any(|t| t == "mcp__cove"));
+}
+
+#[tokio::test]
+async fn read_image_serves_project_images_only() {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let sim = Simulator::new(Script::new());
+    let _daemon = start(state.path(), &sim).await;
+    let client = Resilient::start(Dialer::local(cove_net::host_socket(state.path())));
+    let session = new_session(&client.control().await.unwrap(), work.path()).await;
+    let png = b"\x89PNG\r\n\x1a\nrest";
+    std::fs::create_dir(work.path().join("shots")).unwrap();
+    std::fs::write(work.path().join("shots/a.png"), png).unwrap();
+    std::fs::write(work.path().join("notes.txt"), "secret").unwrap();
+    let read = |path: &str| {
+        client.call(Request::ReadImage {
+            session: session.clone(),
+            path: path.into(),
+        })
+    };
+
+    let Response::Image {
+        media_type,
+        data_base64,
+    } = read("shots/a.png").await.unwrap()
+    else {
+        panic!("no image")
+    };
+    assert_eq!(media_type, "image/png");
+    assert_eq!(
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64).unwrap(),
+        png
+    );
+    let absolute = work.path().join("shots/a.png");
+    assert!(matches!(
+        read(absolute.to_str().unwrap()).await,
+        Ok(Response::Image { .. })
+    ));
+    assert!(
+        read("notes.txt")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not PNG")
+    );
+    assert!(read("missing.png").await.is_err());
 }

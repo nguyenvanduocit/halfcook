@@ -292,13 +292,6 @@ pub fn folder_name(path: &str) -> String {
         .to_owned()
 }
 
-/// A host as shown: its Tailscale name without `cove-host-` (`mac-mini`); the full name stays its key.
-#[must_use]
-pub fn host_label(name: &str) -> &str {
-    name.strip_prefix(crate::discover::PREFIX)
-        .filter(|n| !n.is_empty())
-        .unwrap_or(name)
-}
 
 /// A session status in words, for the sidebar and the header.
 #[must_use]
@@ -573,13 +566,5 @@ mod tests {
         );
         assert_eq!(c.last().map(|(_, p)| p.as_str()), Some("/Users/me/code"));
         assert_eq!(crumbs("/").len(), 1);
-        assert_eq!(
-            (
-                host_label("cove-host-mac-mini"),
-                host_label("This Mac"),
-                host_label("cove-host-")
-            ),
-            ("mac-mini", "This Mac", "cove-host-")
-        );
     }
 }

@@ -42,7 +42,6 @@ incremental = true
 [profile.dev-app.package]
 cove = { opt-level = 0 }
 cove-net = { opt-level = 0 }
-chatcn = { opt-level = 0 }
 
 # tailscale-rs fork: Device::peers (every tailnet peer, for host discovery) on top of the Windows
 # WSAECONNRESET fix (UDP receive keeps running on connection resets). Remove once upstream has both.

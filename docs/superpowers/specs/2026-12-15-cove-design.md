@@ -138,19 +138,19 @@ Control pushes: `SessionsChanged{project}` (list, titles) and `StatusChanged{ses
 - Status in the header: background tasks still running (count, names), rate-limit reset time, and an action line for each error kind.
 - Text input: the composer must accept macOS input methods (preedit and commit), checked with Vietnamese Telex.
 - Conversation: collapsible tool-call cards, subagent groups nested under their Agent/Task call, markdown, cost per turn; Permission card (Allow / Always / Deny); Question card (options, multi-select, "Other"); Plan card (Approve + mode / Keep planning); composer with send, Stop and mode select.
-- Components: `shadcn` for chrome and `chatcn` for conversation, message parts, markdown and composer. `chatcn` exists only on shadcn-rs `main`, so cove pins a `main` commit; shadcn-rs needs Rust ≥ 1.99.
+- Components: `shadcn` for every part of the window: chrome, conversation (message, bubble, trace, code block, message scroller), markdown and composer. cove pins a shadcn-rs `main` commit; shadcn-rs needs Rust ≥ 1.99.
 - The client keeps no history; it remembers hosts and the last open session.
 
 ## Constraints and risks
 
 - tailscale-rs is experimental (pre-1.0): pin the exact version. Peers may be reached through DERP relays (one peer is relayed today).
-- chatcn builds are memory-heavy: build the client on the MacBook; on mac-mini build only `cove-host`.
+- The UI libraries are memory-heavy to build: build the client on the MacBook; on mac-mini build only `cove-host`.
 - `claude-code-agent` drives the CLI in stream-json mode: TUI-only slash commands are unavailable; prompts starting with `/` pass through as text and work for skills/custom commands.
 
 ## Verified capabilities this design relies on
 
 - claude-code-agent: image content blocks in the protocol (`protocol.rs`, `"image"`), `OnElicitation`, `AgentEvent::BackgroundTasks`, `rate_limit_event` and `authentication_failed` handling (`agent.rs`).
-- shadcn-rs gui: macOS input-method events (`Ime::Preedit` / `Ime::Commit` in `compositor/input_log.rs`); whether the `chatcn` composer uses them is checked in the plan.
+- shadcn-rs gui: macOS input-method events (`Ime::Preedit` / `Ime::Commit` in `compositor/input_log.rs`); the composer (`gui::text_input`) receives them.
 
 ## Left to the builder
 

@@ -1,16 +1,17 @@
 //! Background networking: the client's Tailscale node and one reconnecting connection per host, on a tokio
 //! runtime in its own thread. The UI sends [`Cmd`]s and hears [`Note`]s.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cove_net::{AuthState, Dialer, Node, Resilient};
+use cove_net::{AuthState, Control, Dialer, Link, Node, Resilient};
 
-use crate::hosts::{Channel, THIS_MAC};
+use crate::hosts::Channel;
 use cove_proto::{
-    AttachFrom, ControlPush, Effort, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request,
-    Response, SessionEvent, SessionId, SessionInfo, SessionLive,
+    AttachFrom, ControlPush, Effort, HostInfo, HostModels, ImageId, ImageInput, PermissionMode, Project,
+    ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo, SessionLive,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -18,14 +19,31 @@ use tokio::task::JoinHandle;
 /// Turns of history fetched on open and per "load earlier".
 const TURNS: u32 = 20;
 
+/// Every cove host's tailnet node name starts with this.
+const HOST_PREFIX: &str = "cove-host-";
+/// How often the tailnet's peers are listed and the routes not reached yet are tried again.
+const DISCOVER_EVERY: Duration = Duration::from_secs(10);
+/// How long reaching a route may take before it counts as not reached.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// What the host on this Mac is called.
+pub const THIS_MAC: &str = "This Mac";
+
 /// What the UI asks of the network.
 #[derive(Debug)]
 pub enum Cmd {
-    AddHost(String),
-    /// Stop reaching a host the user removed.
-    RemoveHost(String),
-    CreateProject { host: String, name: String, path: String, create_dir: bool },
-    CreateSession { host: String, project: ProjectId, mode: PermissionMode, model: Option<String>, effort: Option<Effort> },
+    CreateProject {
+        host: String,
+        name: String,
+        path: String,
+        create_dir: bool,
+    },
+    CreateSession {
+        host: String,
+        project: ProjectId,
+        mode: PermissionMode,
+        model: Option<String>,
+        effort: Option<Effort>,
+    },
     /// Stream this session's events (the last turns first), alongside the other open sessions' streams.
     Open {
         host: String,
@@ -52,6 +70,15 @@ pub enum Cmd {
         session: SessionId,
         image: ImageId,
     },
+    /// An image file on the host that a reply shows; answered with `Note::Image` under `key`.
+    ReadImage {
+        host: String,
+        session: SessionId,
+        path: String,
+        key: String,
+    },
+    /// An http(s) image a reply shows, downloaded by this app; answered with `Note::Image` under `key`.
+    FetchImage { url: String, key: String },
     /// A prompt; when it is not delivered the UI hears `Note::Undelivered` with all of it, to offer a retry.
     Prompt {
         host: String,
@@ -72,6 +99,15 @@ pub enum Cmd {
     Send {
         host: String,
         req: Request,
+    },
+    /// Replace the model ids saved on a host that lists models.
+    SaveModels {
+        host: String,
+        ids: Vec<String>,
+    },
+    /// Ask Claude Code on a host for its models again.
+    ScanModels {
+        host: String,
     },
     /// Copy account tokens between the connected hosts of each pool group now, and tell the outcome.
     SyncAccounts,
@@ -108,6 +144,18 @@ pub enum Note {
     Projects {
         host: String,
         projects: Vec<Project>,
+        /// `None` from a host older than model lists.
+        models: Option<HostModels>,
+    },
+    /// The models a host offers now.
+    Models {
+        host: String,
+        models: HostModels,
+    },
+    /// A scan the user asked for ended.
+    Scanned {
+        host: String,
+        result: Result<HostModels, String>,
     },
     Sessions {
         host: String,
@@ -133,19 +181,50 @@ pub enum Note {
         session: SessionInfo,
     },
     /// A session's permission mode changed on its host.
-    Mode { host: String, session: SessionId, mode: PermissionMode },
+    Mode {
+        host: String,
+        session: SessionId,
+        mode: PermissionMode,
+    },
     /// A session's model changed on its host.
-    Model { host: String, session: SessionId, model: Option<String> },
+    Model {
+        host: String,
+        session: SessionId,
+        model: Option<String>,
+    },
     /// A session's effort changed on its host.
-    Effort { host: String, session: SessionId, effort: Option<Effort> },
-    Event { host: String, ev: SessionEvent },
+    Effort {
+        host: String,
+        session: SessionId,
+        effort: Option<Effort>,
+    },
+    Event {
+        host: String,
+        ev: SessionEvent,
+    },
     /// The last turns of a session just opened, all at once; live events follow as `Event`s.
-    Opened { host: String, session: SessionId, events: Vec<SessionEvent> },
-    Older { host: String, session: SessionId, events: Vec<SessionEvent> },
+    Opened {
+        host: String,
+        session: SessionId,
+        events: Vec<SessionEvent>,
+    },
+    Older {
+        host: String,
+        session: SessionId,
+        events: Vec<SessionEvent>,
+    },
     /// The answer to `ListFolders` for `asked` (`None`: the home folder).
-    Folders { host: String, asked: Option<String>, listing: Result<Folders, String> },
-    Live { host: String, session: SessionId, live: SessionLive },
-    /// The answer to `GetImage`, decoded for display.
+    Folders {
+        host: String,
+        asked: Option<String>,
+        listing: Result<Folders, String>,
+    },
+    Live {
+        host: String,
+        session: SessionId,
+        live: SessionLive,
+    },
+    /// The answer to `GetImage`, `ReadImage` or `FetchImage`, decoded for display.
     Image {
         image: ImageId,
         shown: Result<gui::ImageSource, String>,
@@ -163,9 +242,16 @@ pub enum Note {
         host: String,
         project: ProjectId,
     },
-    /// The cove hosts the tailnet lists now (`crate::discover`); each is reached like an added host.
-    Discovered {
-        hosts: Vec<String>,
+    /// A host reached for the first time, keyed by its ID (a host older than host IDs: by its route).
+    /// `local`: reached on this Mac's socket.
+    Host {
+        host: String,
+        label: String,
+        local: bool,
+    },
+    /// The routes found but not reached yet, as (route, label).
+    Unreached {
+        routes: Vec<(String, String)>,
     },
     /// A request failed; the text says which and why.
     Failed(String),
@@ -183,13 +269,12 @@ pub struct Folders {
 
 type Notify = Arc<dyn Fn(Note) + Send + Sync>;
 
-/// Starts the network thread. The host on this Mac is always reached through its unix socket, as
-/// `THIS_MAC`; `hosts` are reached over Tailscale. `local` replaces the socket path and turns Tailscale off
-/// (development and tests). `channel` picks this app's own Tailscale node.
+/// Starts the network thread. Hosts are found on this Mac's socket and among the tailnet's peers
+/// named `cove-host-…`; routes that answer with the same host ID are one host. `local` replaces the
+/// socket path and turns Tailscale off (development and tests). `channel` picks this app's own node.
 pub fn start(
     local: Option<PathBuf>,
     channel: Channel,
-    hosts: Vec<String>,
     rx: mpsc::UnboundedReceiver<Cmd>,
     notify: impl Fn(Note) + Send + Sync + 'static,
 ) {
@@ -203,7 +288,7 @@ pub fn start(
                 .enable_all()
                 .build()
             {
-                Ok(rt) => rt.block_on(run(local, channel, hosts, rx, n)),
+                Ok(rt) => rt.block_on(run(local, channel, rx, n)),
                 Err(e) => n(Note::SignIn(SignIn::Failed(format!(
                     "network runtime: {e}"
                 )))),
@@ -228,7 +313,20 @@ struct Net {
     pools: Pools,
     listeners: HashMap<String, JoinHandle<()>>,
     notify: Notify,
+    /// Each host's connection, by host key.
     hosts: HashMap<String, Resilient>,
+    /// Whether each host is the one on this Mac; set again when its socket route joins later.
+    on_this_mac: HashMap<String, Arc<AtomicBool>>,
+    /// Every route held by a host, to that host's key.
+    routes: HashMap<String, String>,
+    /// Routes being reached for the first time.
+    probing: HashSet<String>,
+    /// Routes found but not reached, to their label.
+    unreached: BTreeMap<String, String>,
+    /// The tailnet names hosts reported, added as routes once this Mac's node is signed in.
+    later: Vec<(String, String)>,
+    /// Routes a host dropped because another host answered on them.
+    detached: mpsc::UnboundedSender<Dialer>,
     /// The event stream of each open session, by (host, session id).
     attached: HashMap<(String, String), JoinHandle<()>>,
     /// The account token sync in progress, if any.
@@ -238,111 +336,205 @@ struct Net {
 async fn run(
     local: Option<PathBuf>,
     channel: Channel,
-    hosts: Vec<String>,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     notify: Notify,
 ) {
     let production = local.is_none();
+    let (detached_tx, mut detached_rx) = mpsc::unbounded_channel::<Dialer>();
+    let (probed_tx, mut probed_rx) = mpsc::unbounded_channel::<(Dialer, Probed)>();
     let mut net = Net {
         production,
         pools: Pools::default(),
         listeners: HashMap::new(),
         notify: notify.clone(),
         hosts: HashMap::new(),
+        on_this_mac: HashMap::new(),
+        routes: HashMap::new(),
+        probing: HashSet::new(),
+        unreached: BTreeMap::new(),
+        later: Vec::new(),
+        detached: detached_tx,
         attached: HashMap::new(),
         account_sync: None,
     };
-    // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
-    let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
-    let (found_tx, mut found_rx) = mpsc::unbounded_channel::<Vec<String>>();
-    match local {
+    let socket = match local {
         Some(socket) => {
             notify(Note::SignIn(SignIn::Local));
-            net.connect(THIS_MAC, Dialer::Unix(socket));
-            waiting.clear();
+            socket
         }
         None => {
-            net.connect(
-                THIS_MAC,
-                Dialer::Unix(cove_net::host_socket(&cove_net::default_host_dir())),
-            );
             let n = notify.clone();
             tokio::spawn(async move {
                 if let Some(node) = sign_in(&n, channel).await {
                     let _ = node_tx.send(node);
                 }
             });
-            tokio::spawn(discover(found_tx));
+            cove_net::host_socket(&cove_net::default_host_dir())
         }
-    }
+    };
+    let this_mac = Dialer::local(socket);
     let mut node: Option<Arc<Node>> = None;
     let mut account_tick = tokio::time::interval(ACCOUNT_SYNC_EVERY);
+    let mut discover_tick = tokio::time::interval(DISCOVER_EVERY);
     loop {
         tokio::select! {
             _ = account_tick.tick() => net.sync_accounts(false),
-            Some(Cmd::SyncAccounts) = async { None }, if false => {}
+            _ = discover_tick.tick() => {
+                net.probe(this_mac.clone(), &probed_tx);
+                if let Some(n) = &node {
+                    for name in tailnet_hosts(n).await {
+                        net.probe(Dialer::Tailnet(n.clone(), name), &probed_tx);
+                    }
+                }
+            }
             cmd = rx.recv() => match cmd {
                 None => return,
-                Some(Cmd::AddHost(h)) => add(&mut net, &mut waiting, node.as_ref(), h),
-                Some(Cmd::RemoveHost(h)) => {
-                    net.hosts.remove(&h);
-                    if let Some(task) = net.listeners.remove(&h) { task.abort(); }
-                    net.attached.retain(|(host, _), stream| { let keep = *host != h; if !keep { stream.abort(); } keep });
-                    net.pools.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
-                    waiting.retain(|w| *w != h);
-                }
                 Some(cmd) => net.handle(cmd),
             },
-            Some(found) = found_rx.recv() => {
-                for h in &found {
-                    add(&mut net, &mut waiting, node.as_ref(), h.clone());
-                }
-                notify(Note::Discovered { hosts: found });
+            Some((dialer, probed)) = probed_rx.recv() => net.probed(dialer, probed, node.as_ref()),
+            Some(dialer) = detached_rx.recv() => {
+                net.routes.remove(&dialer.route());
+                net.probe(dialer, &probed_tx);
             }
             Some(n) = node_rx.recv() => {
-                for h in waiting.drain(..) {
-                    net.connect(&h, Dialer::Tailnet(n.clone(), h.clone()));
+                for (host, name) in net.later.drain(..) {
+                    if let Some(r) = net.hosts.get(&host) {
+                        r.add_route(Dialer::Tailnet(n.clone(), name));
+                    }
                 }
                 node = Some(n);
+                discover_tick.reset_immediately();
             }
         }
     }
 }
 
-/// Reaches host `h` once: now when this Mac's node is signed in, else once it is.
-fn add(net: &mut Net, waiting: &mut Vec<String>, node: Option<&Arc<Node>>, h: String) {
-    if net.hosts.contains_key(&h) || h == THIS_MAC || waiting.contains(&h) {
-        return;
-    }
-    match node {
-        Some(n) => net.connect(&h, Dialer::Tailnet(n.clone(), h.clone())),
-        None => waiting.push(h),
+/// What a route answered when first reached: the host's identity, `None` from an older host.
+type Probed = Result<Option<HostInfo>, String>;
+
+/// The tailnet peers named `cove-host-…`; none while the node has no peer list yet.
+async fn tailnet_hosts(node: &Node) -> Vec<String> {
+    match tokio::time::timeout(PROBE_TIMEOUT, node.peers()).await {
+        Ok(Ok(peers)) => peers
+            .into_iter()
+            .map(|p| p.hostname)
+            .filter(|n| n.starts_with(HOST_PREFIX) && n.len() > HOST_PREFIX.len())
+            .collect(),
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "cannot list tailnet peers");
+            vec![]
+        }
+        Err(_) => vec![],
     }
 }
 
-/// Every minute, the cove hosts the system Tailscale lists, sent when they differ from the last sent. Without a
-/// working Tailscale CLI it finds none and says so only in the debug log.
-async fn discover(found: mpsc::UnboundedSender<Vec<String>>) {
-    let mut last: Option<Vec<String>> = None;
-    loop {
-        let listed = tokio::task::spawn_blocking(|| {
-            crate::discover::status_json().and_then(|s| crate::discover::cove_hosts(&s))
-        })
-        .await;
-        match listed {
-            Ok(Ok(hosts)) if last.as_ref() != Some(&hosts) => {
-                tracing::debug!(?hosts, "cove hosts on the tailnet");
-                if found.send(hosts.clone()).is_err() {
-                    return;
+/// How a route is shown before its host answers.
+fn route_label(dialer: &Dialer) -> String {
+    match dialer {
+        Dialer::Tailnet(_, name) => name
+            .strip_prefix(HOST_PREFIX)
+            .unwrap_or(name)
+            .to_owned(),
+        _ => THIS_MAC.to_owned(),
+    }
+}
+
+impl Net {
+    /// Reaches `dialer` once to learn which host it leads to, unless a host holds it already.
+    fn probe(
+        &mut self,
+        dialer: Dialer,
+        probed: &mpsc::UnboundedSender<(Dialer, Probed)>,
+    ) {
+        let route = dialer.route();
+        if self.routes.contains_key(&route) || !self.probing.insert(route) {
+            return;
+        }
+        let tx = probed.clone();
+        tokio::spawn(async move {
+            let answer = match tokio::time::timeout(PROBE_TIMEOUT, Control::connect(&dialer)).await {
+                Ok(Ok(c)) => Ok(c.host().cloned()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("no answer".to_owned()),
+            };
+            let _ = tx.send((dialer, answer));
+        });
+    }
+
+    /// A probe ended: the route joins the host it reaches, starts a new one, or waits for the next round.
+    fn probed(&mut self, dialer: Dialer, probed: Probed, node: Option<&Arc<Node>>) {
+        let route = dialer.route();
+        self.probing.remove(&route);
+        let info = match probed {
+            Ok(info) => info,
+            Err(e) => {
+                tracing::debug!(%route, error = %e, "route not reached");
+                self.set_unreached(&route, Some(route_label(&dialer)));
+                return;
+            }
+        };
+        self.set_unreached(&route, None);
+        let key = info.as_ref().map_or_else(|| route.clone(), |h| h.id.clone());
+        let local = dialer.rank() == 0;
+        let label = match &info {
+            _ if local => THIS_MAC.to_owned(),
+            Some(h) => h.name.clone(),
+            None => route_label(&dialer),
+        };
+        match self.hosts.get(&key) {
+            Some(r) => {
+                r.add_route(dialer.clone());
+                // The socket answered after the tailnet route: the host is this Mac's after all.
+                if local {
+                    if let Some(flag) = self.on_this_mac.get(&key) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    (self.notify)(Note::Host {
+                        host: key.clone(),
+                        label,
+                        local,
+                    });
                 }
-                last = Some(hosts);
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::debug!(%e, "host discovery is off"),
-            Err(e) => tracing::debug!(%e, "host discovery stopped"),
+            None => {
+                self.connect(&key, dialer.clone());
+                (self.notify)(Note::Host {
+                    host: key.clone(),
+                    label,
+                    local,
+                });
+            }
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        self.routes.insert(route, key.clone());
+        // A host on this Mac also answers on its tailnet name: that route is the same host.
+        if let Some(name) = info.and_then(|h| h.tailnet)
+            && !self.routes.contains_key(&name)
+        {
+            self.set_unreached(&name, None);
+            self.routes.insert(name.clone(), key.clone());
+            match (node, self.hosts.get(&key)) {
+                (Some(n), Some(r)) => r.add_route(Dialer::Tailnet(n.clone(), name)),
+                _ => self.later.push((key, name)),
+            }
+        }
+    }
+
+    /// Shows `route` as found but not reached (`Some(label)`), or stops showing it (`None`).
+    fn set_unreached(&mut self, route: &str, label: Option<String>) {
+        let changed = match label {
+            Some(l) => self.unreached.insert(route.to_owned(), l.clone()) != Some(l),
+            None => self.unreached.remove(route).is_some(),
+        };
+        if changed {
+            (self.notify)(Note::Unreached {
+                routes: self
+                    .unreached
+                    .iter()
+                    .map(|(r, l)| (r.clone(), l.clone()))
+                    .collect(),
+            });
+        }
     }
 }
 
@@ -400,8 +592,34 @@ fn machine_name() -> String {
 
 impl Net {
     fn connect(&mut self, host: &str, dialer: Dialer) {
+        let local = Arc::new(AtomicBool::new(dialer.rank() == 0));
+        self.on_this_mac.insert(host.to_owned(), local.clone());
         let r = Resilient::start(dialer);
         self.hosts.insert(host.to_owned(), r.clone());
+        if let Some(mut dropped) = r.detached() {
+            let to = self.detached.clone();
+            tokio::spawn(async move {
+                while let Some(d) = dropped.recv().await {
+                    if to.send(d).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let (h, notify) = (host.to_owned(), self.notify.clone());
+        let mut link = r.link();
+        tokio::spawn(async move {
+            loop {
+                let up = *link.borrow_and_update() != Link::Down;
+                notify(Note::Connected {
+                    host: h.clone(),
+                    up,
+                });
+                if link.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         let (h, notify) = (host.to_owned(), self.notify.clone());
         let mut connected = r.connected();
         let lister = r.clone();
@@ -410,14 +628,10 @@ impl Net {
         let listener = tokio::spawn(async move {
             loop {
                 let up = connected.borrow_and_update().is_some();
-                notify(Note::Connected {
-                    host: h.clone(),
-                    up,
-                });
                 let supported = up && list_host(&lister, &h, &notify).await;
                 if supported {
                     tokio::select! {
-                        _ = share_pool(&lister, &h, &notify, &pools, production) => return,
+                        _ = share_pool(&lister, &h, &local, &notify, &pools, production) => return,
                         change = connected.changed() => if change.is_err() { return; },
                     }
                     pools.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
@@ -432,11 +646,34 @@ impl Net {
         tokio::spawn(async move {
             loop {
                 match pushes.recv().await {
-                    Ok(ControlPush::SessionsChanged { project }) => list_sessions(&r, &h, project, &notify).await,
-                    Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status { host: h.clone(), push }),
-                    Ok(ControlPush::ModeChanged { session, mode, .. }) => notify(Note::Mode { host: h.clone(), session, mode }),
-                    Ok(ControlPush::ModelChanged { session, model, .. }) => notify(Note::Model { host: h.clone(), session, model }),
-                    Ok(ControlPush::EffortChanged { session, effort, .. }) => notify(Note::Effort { host: h.clone(), session, effort }),
+                    Ok(ControlPush::SessionsChanged { project }) => {
+                        list_sessions(&r, &h, project, &notify).await
+                    }
+                    Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status {
+                        host: h.clone(),
+                        push,
+                    }),
+                    Ok(ControlPush::ModeChanged { session, mode, .. }) => notify(Note::Mode {
+                        host: h.clone(),
+                        session,
+                        mode,
+                    }),
+                    Ok(ControlPush::ModelChanged { session, model, .. }) => notify(Note::Model {
+                        host: h.clone(),
+                        session,
+                        model,
+                    }),
+                    Ok(ControlPush::EffortChanged {
+                        session, effort, ..
+                    }) => notify(Note::Effort {
+                        host: h.clone(),
+                        session,
+                        effort,
+                    }),
+                    Ok(ControlPush::ModelsChanged { models }) => notify(Note::Models {
+                        host: h.clone(),
+                        models,
+                    }),
                     Ok(ControlPush::Live { session, live, .. }) => notify(Note::Live {
                         host: h.clone(),
                         session,
@@ -450,6 +687,18 @@ impl Net {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        if let Cmd::FetchImage { url, key } = cmd {
+            let notify = self.notify.clone();
+            tokio::task::spawn_blocking(move || {
+                let shown = download(&url)
+                    .and_then(|bytes| crate::attach_images::decode(&bytes, crate::attach_images::REPLY));
+                notify(Note::Image {
+                    image: ImageId(key),
+                    shown,
+                });
+            });
+            return;
+        }
         if let Cmd::Close { host, session } = &cmd {
             if let Some(stream) = self.attached.remove(&(host.clone(), session.0.clone())) {
                 stream.abort();
@@ -457,7 +706,6 @@ impl Net {
             return;
         }
         let host = match &cmd {
-            Cmd::AddHost(h) | Cmd::RemoveHost(h) => h,
             Cmd::CreateProject { host, .. }
             | Cmd::CreateSession { host, .. }
             | Cmd::Open { host, .. }
@@ -465,11 +713,14 @@ impl Net {
             | Cmd::LoadBefore { host, .. }
             | Cmd::ListFolders { host, .. }
             | Cmd::GetImage { host, .. }
+            | Cmd::ReadImage { host, .. }
             | Cmd::Prompt { host, .. }
             | Cmd::DeleteProject { host, .. }
             | Cmd::Refresh { host }
-            | Cmd::Send { host, .. } => host,
-            Cmd::SyncAccounts => return,
+            | Cmd::Send { host, .. }
+            | Cmd::SaveModels { host, .. }
+            | Cmd::ScanModels { host } => host,
+            Cmd::SyncAccounts | Cmd::FetchImage { .. } => return,
         }
         .clone();
         let Some(r) = self.hosts.get(&host).cloned() else {
@@ -478,7 +729,9 @@ impl Net {
         };
         let notify = self.notify.clone();
         match cmd {
-            Cmd::AddHost(_) | Cmd::RemoveHost(_) | Cmd::Close { .. } | Cmd::SyncAccounts => {}
+            Cmd::Close { .. }
+            | Cmd::SyncAccounts
+            | Cmd::FetchImage { .. } => {}
             Cmd::CreateProject {
                 name,
                 path,
@@ -505,9 +758,24 @@ impl Net {
                     }
                 });
             }
-            Cmd::CreateSession { project, mode, model, effort, .. } => {
+            Cmd::CreateSession {
+                project,
+                mode,
+                model,
+                effort,
+                ..
+            } => {
                 tokio::spawn(async move {
-                    match r.call(Request::CreateSession { project: project.clone(), title: None, mode, model, effort }).await {
+                    match r
+                        .call(Request::CreateSession {
+                            project: project.clone(),
+                            title: None,
+                            mode,
+                            model,
+                            effort,
+                        })
+                        .await
+                    {
                         Ok(Response::Session { session }) => {
                             notify(Note::SessionCreated {
                                 host: host.clone(),
@@ -607,11 +875,24 @@ impl Net {
             Cmd::ListFolders { path, .. } => {
                 tokio::spawn(async move {
                     let listing = match r.call(Request::ListFolders { path: path.clone() }).await {
-                        Ok(Response::Folders { path, folders, recent, .. }) => Ok(Folders { path, folders, recent }),
+                        Ok(Response::Folders {
+                            path,
+                            folders,
+                            recent,
+                            ..
+                        }) => Ok(Folders {
+                            path,
+                            folders,
+                            recent,
+                        }),
                         Ok(other) => Err(format!("unexpected reply {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
-                    notify(Note::Folders { host, asked: path, listing });
+                    notify(Note::Folders {
+                        host,
+                        asked: path,
+                        listing,
+                    });
                 });
             }
             Cmd::GetImage { session, image, .. } => {
@@ -624,12 +905,29 @@ impl Net {
                         .await
                     {
                         Ok(Response::Image { data_base64, .. }) => {
-                            crate::attach_images::shown(&data_base64)
+                            crate::attach_images::shown(&data_base64, crate::attach_images::SENT)
                         }
                         Ok(other) => Err(format!("unexpected reply {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
                     notify(Note::Image { image, shown });
+                });
+            }
+            Cmd::ReadImage {
+                session, path, key, ..
+            } => {
+                tokio::spawn(async move {
+                    let shown = match r.call(Request::ReadImage { session, path }).await {
+                        Ok(Response::Image { data_base64, .. }) => {
+                            crate::attach_images::shown(&data_base64, crate::attach_images::REPLY)
+                        }
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    notify(Note::Image {
+                        image: ImageId(key),
+                        shown,
+                    });
                 });
             }
             Cmd::Prompt {
@@ -677,6 +975,27 @@ impl Net {
                     }
                 });
             }
+            Cmd::SaveModels { ids, .. } => {
+                tokio::spawn(async move {
+                    match r.call(Request::SetSavedModels { ids }).await {
+                        Ok(Response::Models { models }) => notify(Note::Models { host, models }),
+                        Ok(other) => {
+                            notify(Note::Failed(format!("{host}: unexpected reply {other:?}")))
+                        }
+                        Err(e) => notify(Note::Failed(format!("{host}: saving models: {e}"))),
+                    }
+                });
+            }
+            Cmd::ScanModels { .. } => {
+                tokio::spawn(async move {
+                    let result = match r.call(Request::ScanModels).await {
+                        Ok(Response::Models { models }) => Ok(models),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    notify(Note::Scanned { host, result });
+                });
+            }
             Cmd::Send { req, .. } => {
                 tokio::spawn(async move {
                     if let Err(e) = r.call(req).await {
@@ -686,6 +1005,21 @@ impl Net {
             }
         }
     }
+}
+
+/// The image at the http(s) `url`, at most [`crate::attach_images::MAX_BYTES`]; blocks, so call it off the runtime.
+fn download(url: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut reply = agent.get(url).call().map_err(|e| e.to_string())?;
+    reply
+        .body_mut()
+        .with_config()
+        .limit(crate::attach_images::MAX_BYTES as u64)
+        .read_to_vec()
+        .map_err(|e| e.to_string())
 }
 
 /// How often the hosts of a pool group exchange account tokens on their own.
@@ -786,7 +1120,7 @@ async fn refresh(r: &Resilient, host: &str, notify: &Notify) {
     list_host(r, host, notify).await;
 }
 
-async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, production: bool) {
+async fn share_pool(r: &Resilient, host: &str, on_this_mac: &AtomicBool, notify: &Notify, pools: &Pools, production: bool) {
     let mut keys = Counts::new();
     let mut group = None;
     loop {
@@ -833,7 +1167,7 @@ async fn share_pool(r: &Resilient, host: &str, notify: &Notify, pools: &Pools, p
                 group = current;
                 membership.extend(seats.iter().cloned());
                 accounts = crate::account_pool::describe(
-                    host,
+                    on_this_mac.load(Ordering::Relaxed),
                     production,
                     group.as_deref(),
                     membership,
@@ -880,11 +1214,13 @@ async fn list_host(r: &Resilient, host: &str, notify: &Notify) -> bool {
         Ok(Response::Projects {
             projects,
             pool_sync,
+            models,
         }) => {
             let ids: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
             notify(Note::Projects {
                 host: host.to_owned(),
                 projects,
+                models,
             });
             for id in ids {
                 list_sessions(r, host, id, notify).await;

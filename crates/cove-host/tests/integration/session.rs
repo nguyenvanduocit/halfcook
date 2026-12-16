@@ -17,7 +17,7 @@ use claude_code_agent::{Initialize, Session, SessionOptions};
 use cove_host::eventlog::{EventLog, LogSink};
 use cove_host::images::ImageStore;
 use cove_host::launcher::{LaunchError, Launcher};
-use cove_host::procscan::ProcScan;
+use cove_host::procscan::{Holder, ProcScan};
 use cove_host::session::{HostCtx, SessionHandle};
 use cove_host::store::Store;
 use cove_proto::{
@@ -62,8 +62,12 @@ impl Launcher for SimLauncher {
 struct Scan(Option<u32>);
 
 impl ProcScan for Scan {
-    fn claude_holding(&self, _claude_session_id: &str) -> Option<u32> {
-        self.0
+    fn claude_holding(&self, _claude_session_id: &str) -> Option<Holder> {
+        self.0.map(Holder::Foreign)
+    }
+
+    fn end(&self, _pid: u32) -> bool {
+        true
     }
 }
 

@@ -1,16 +1,15 @@
-//! Settings, in the main area: the hosts (found on the tailnet or added by name), how panes behave, and this
+//! Settings, in the main area: the hosts (on this Mac and found on the tailnet), how panes behave, and this
 //! Mac's Tailscale node.
 use gui::component::{dynamic_view, show};
 use gui::events::{Key, KeyEvent, NamedKey};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, input, select, switch, theme};
+use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, select, switch, theme};
 
 use crate::app::{
-    AMBER, App, GREEN, HostView, State, add_host, column, dot, open_url, remove_host, row,
+    AMBER, App, GREEN, HostView, State, column, dot, host_label, open_url, row, send,
 };
-use crate::hosts::THIS_MAC;
-use crate::net::SignIn;
+use crate::net::{Cmd, SignIn};
 use crate::panes::{FocusHighlight, PaneMotion, PanePrefs};
 use crate::present;
 
@@ -40,7 +39,6 @@ pub(crate) fn settings(app: App) -> Element {
                         if let Some(host) = current {
                             return host_page(&app, host, page);
                         }
-                        let list = app.clone();
                         column(28.0)
                             .child(row(10.0)
                                 .child(button(ButtonVariant::Ghost, ButtonSize::Sm)
@@ -51,12 +49,10 @@ pub(crate) fn settings(app: App) -> Element {
                             .child(section(
                                 "Hosts",
                                 "Choose a host to view its connection, projects and Account Pool.",
-                                column(12.0)
-                                    .child(dynamic_view(
-                                        move || (s.hosts.get(), s.discovered.get(), s.remembered.with(|r| r.hosts.clone())),
-                                        move |(hosts, found, kept)| host_rows(&list, hosts, found, kept, page),
-                                    ))
-                                    .child(add_by_name(&app)),
+                                column(12.0).child(dynamic_view(
+                                    move || (s.hosts.get(), s.unreached.get()),
+                                    move |(hosts, unreached)| host_rows(hosts, unreached, page),
+                                )),
                             ))
                             .child(section("Panes", "How panes move, open, close and take focus.", panes(&app)))
                             .child(section("Tailscale", "This Mac's own node on your tailnet, which reaches the other hosts.", tailscale(s)))
@@ -70,7 +66,7 @@ pub(crate) fn settings(app: App) -> Element {
 fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Element {
     let s = app.s;
     let name = host.to_owned();
-    let label = present::host_label(host).to_owned();
+    let label = host_label(s, host);
     column(20.0)
         .named("host-settings")
         .child(
@@ -112,8 +108,68 @@ fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Elemen
                     .text_color(theme().muted_foreground),
                 ),
         )
+        .child(models(app, host))
         .child(crate::account_pool::panel(app.clone(), host.to_owned()))
         .into_element()
+}
+
+/// How many models the host offers, when it last asked Claude Code, and a button to ask again.
+fn models(app: &App, host: &str) -> Element {
+    let (s, a, name) = (app.s, app.clone(), host.to_owned());
+    dynamic_view(
+        move || {
+            let models = s.hosts.with(|hs| {
+                hs.iter().find(|h| h.name == name && h.up).and_then(|h| {
+                    h.models
+                        .as_ref()
+                        .map(|m| (m.models.len(), m.checked_at.clone(), h.scanning))
+                })
+            });
+            (name.clone(), models, s.now.get())
+        },
+        move |(host, models, now)| {
+            let Some((count, checked_at, scanning)) = models.clone() else {
+                return div().into_element();
+            };
+            let checked = match checked_at.as_deref().map(|at| present::ago(at, *now)) {
+                _ if scanning => "Checking…".to_owned(),
+                Some(ago) if ago == "now" => "Checked just now".to_owned(),
+                Some(ago) if !ago.is_empty() => format!("Checked {ago} ago"),
+                _ => "Not checked".to_owned(),
+            };
+            let (a, host) = (a.clone(), host.clone());
+            row(8.0)
+                .named("host-models")
+                .child(
+                    text("Models")
+                        .text_size(16.0)
+                        .font_weight(600)
+                        .flex_grow(1.0),
+                )
+                .child(
+                    text(format!("{count} · {checked}"))
+                        .text_size(13.0)
+                        .text_color(theme().muted_foreground),
+                )
+                .child(
+                    button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                        .named("scan-models")
+                        .aria_label("Scan models")
+                        .child(icon(Icon::RefreshCw).size(14.0))
+                        .disabled(scanning)
+                        .on_click(move |_| {
+                            a.s.hosts.update(|hs| {
+                                if let Some(h) = hs.iter_mut().find(|h| h.name == host) {
+                                    h.scanning = true;
+                                }
+                            });
+                            send(&a, Cmd::ScanModels { host: host.clone() });
+                        }),
+                )
+                .into_element()
+        },
+    )
+    .into_element()
 }
 
 /// The pane settings, saved with the hosts.
@@ -244,10 +300,8 @@ fn section(title: &str, about: &str, body: Div) -> Div {
 }
 
 fn host_rows(
-    app: &App,
     hosts: &[HostView],
-    found: &std::collections::BTreeSet<String>,
-    kept: &[String],
+    unreached: &[(String, String)],
     page: gui::Signal<Option<String>>,
 ) -> Element {
     let t = theme();
@@ -256,17 +310,12 @@ fn host_rows(
         .border(1.0)
         .border_color(t.border)
         .overflow(Overflow::Hidden);
-    for (i, h) in hosts.iter().enumerate() {
-        let by_hand = kept.contains(&h.name);
-        let how = if h.name == THIS_MAC {
-            "on this Mac"
-        } else if found.contains(&h.name) {
-            "found automatically"
-        } else {
-            "added by hand"
-        };
-        let (a, name) = (app.clone(), h.name.clone());
-        let target = name.clone();
+    let reached = hosts.iter().map(|h| (Some(h.name.clone()), h.label.clone(), h.up, h.local));
+    let waiting = unreached
+        .iter()
+        .map(|(_, label)| (None, label.clone(), false, label == crate::net::THIS_MAC));
+    for (i, (key, label, up, local)) in reached.chain(waiting).enumerate() {
+        let how = if local { "on this Mac" } else { "found automatically" };
         list = list.child(
             row(12.0)
                 .named("settings-host")
@@ -274,7 +323,7 @@ fn host_rows(
                 .padding_y(12.0)
                 .when(i > 0, |r| r.border_top(1.0).border_color(t.border))
                 .child(dot(
-                    if h.up {
+                    if up {
                         Color::hex(GREEN)
                     } else {
                         t.muted_foreground.opacity(0.5)
@@ -285,79 +334,28 @@ fn host_rows(
                     column(2.0)
                         .flex_grow(1.0)
                         .min_width(0.0)
-                        .child(
-                            text(present::host_label(&h.name).to_owned())
-                                .font_weight(500)
-                                .truncate(true),
-                        )
+                        .child(text(label).font_weight(500).truncate(true))
                         .child(
                             text(format!(
                                 "{} · {how}",
-                                if h.up { "connected" } else { "not connected" }
+                                if up { "connected" } else { "not connected" }
                             ))
                             .text_size(12.0)
                             .text_color(t.muted_foreground)
                             .truncate(true),
                         ),
                 )
-                .child(
-                    button(ButtonVariant::Outline, ButtonSize::Sm)
-                        .named("manage-host")
-                        .child("Manage")
-                        .on_click(move |_| page.set(Some(target.clone()))),
-                )
-                .when(by_hand && !found.contains(&h.name), |r| {
+                .when_some(key, |r, target| {
                     r.child(
-                        button(ButtonVariant::Outline, ButtonSize::Xs)
-                            .child("Remove")
-                            .on_click(move |_| remove_host(&a, &name)),
+                        button(ButtonVariant::Outline, ButtonSize::Sm)
+                            .named("manage-host")
+                            .child("Manage")
+                            .on_click(move |_| page.set(Some(target.clone()))),
                     )
                 }),
         );
     }
     list.into_element()
-}
-
-/// The fallback for a host discovery does not find: its Tailscale name.
-fn add_by_name(app: &App) -> Div {
-    let s = app.s;
-    let local = app.local;
-    let a = app.clone();
-    let problem = move || s.remembered.with(|r| r.check_name(&s.new_host.get()).err());
-    column(6.0)
-        .child(text("Add host by name").text_size(13.0).font_weight(500))
-        .child(
-            row(8.0)
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .min_width(0.0)
-                        .child(input().model(s.new_host).placeholder("cove-host-<machine>")),
-                )
-                .child(
-                    button(ButtonVariant::Default, ButtonSize::Sm)
-                        .child("Add host")
-                        .disabled(move || local || problem().is_some())
-                        .on_click(move |_| {
-                            add_host(&a);
-                        }),
-                ),
-        )
-        .child(show(
-            move || !s.new_host.get().trim().is_empty() && problem().is_some(),
-            move || {
-                text_bound(move || problem().unwrap_or_default().to_owned())
-                    .text_size(12.0)
-                    .text_color(theme().destructive)
-            },
-        ))
-        .when(local, |c| {
-            c.child(
-                text("Tailscale is off: COVE_HOST_SOCKET points at a local host.")
-                    .text_size(12.0)
-                    .text_color(theme().muted_foreground),
-            )
-        })
 }
 
 fn tailscale(s: State) -> Div {

@@ -57,9 +57,7 @@ impl Roster {
         let mut seats = BTreeMap::new();
         for Seat { seat_id, email } in export.seats {
             if !crate::accounts::valid_id(&seat_id)
-                || email.len() > 254
-                || !email.contains('@')
-                || email.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !valid_email(&email)
                 || seats.insert(seat_id, email).is_some()
             {
                 return Err("invalid or duplicate seat".into());
@@ -69,4 +67,19 @@ impl Roster {
         self.seats.extend(seats);
         Ok(n)
     }
+
+    /// Adds `id` to the pool with `email` as its label, or relabels it.
+    pub fn enroll(&mut self, id: &str, email: &str) -> Result<(), String> {
+        if !crate::accounts::valid_id(id) || !valid_email(email) {
+            return Err("invalid seat ID or email".into());
+        }
+        self.seats.insert(id.to_owned(), email.to_owned());
+        Ok(())
+    }
+}
+
+fn valid_email(email: &str) -> bool {
+    email.len() <= 254
+        && email.contains('@')
+        && !email.chars().any(|c| c.is_control() || c.is_whitespace())
 }

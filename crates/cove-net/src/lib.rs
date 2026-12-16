@@ -9,7 +9,7 @@ mod pipe;
 pub mod server;
 pub mod tickets;
 
-pub use client::{Attachment, Control, Dialer, Resilient, backoff};
+pub use client::{Attachment, CONNECT_TIMEOUT, Control, Dialer, Link, Resilient, UPGRADE_EVERY, backoff};
 pub use node::{AuthState, Node, Peer};
 pub use server::{Handler, ServerHandle, serve};
 

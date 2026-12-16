@@ -72,6 +72,44 @@ pub enum Effort {
     Max,
 }
 
+/// A model a host offers for its sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// The `claude --model` value: an alias (`opus`), a full id, or `default` for Claude's default.
+    pub id: String,
+    /// The name a picker shows: `Opus 5.5`.
+    pub label: String,
+    /// The effort levels it takes; empty when it takes none.
+    pub efforts: Vec<Effort>,
+    pub source: ModelSource,
+    /// Claude's default model is this one: a session with no model runs it.
+    #[serde(default)]
+    pub default: bool,
+    /// A pinned earlier version: no alias of Claude's points to it now.
+    #[serde(default)]
+    pub older: bool,
+}
+
+/// The models a host offers, and when it last asked its Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostModels {
+    pub models: Vec<ModelInfo>,
+    /// RFC 3339; `None` until Claude Code has answered once.
+    pub checked_at: Option<String>,
+}
+
+/// Where a host found a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// The host's Claude Code lists it.
+    Claude,
+    /// The host's Claude `settings.json` names it.
+    Settings,
+    /// A user saved its id on the host.
+    Saved,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -217,6 +255,12 @@ pub enum Request {
         session: SessionId,
         image: ImageId,
     },
+    /// An image file on the host that a reply shows: `path` absolute, `~/`-relative or relative to the session's
+    /// project. Answered with `Image`, only for PNG, JPEG, GIF or WebP.
+    ReadImage {
+        session: SessionId,
+        path: String,
+    },
     Prompt {
         session: SessionId,
         text: String,
@@ -286,11 +330,25 @@ pub enum Request {
         session: SessionId,
         id: String,
     },
+    /// Send a prompt waiting in the session's queue now: during a turn Claude reads it at its next step, with
+    /// none running it starts the next one. Only for a host whose live state says `can_steer`.
+    SteerQueued {
+        session: SessionId,
+        id: String,
+    },
     /// Put the queue in this order; waiting prompts not named keep their order after the named ones.
     ReorderQueue {
         session: SessionId,
         ids: Vec<String>,
     },
+    /// Replaces the model ids saved on the host; answered with the models it offers now. Only for a host whose
+    /// `Projects` reply carries `models`: an older host drops the connection on a request it does not know.
+    SetSavedModels {
+        ids: Vec<String>,
+    },
+    /// Asks the host's Claude Code for its models now; answered with the models the host offers then. Only for a
+    /// host whose `Projects` reply carries `models`.
+    ScanModels,
     /// Sub-folders of `path` on the host (its home folder when `None`), for the project picker.
     ListFolders {
         path: Option<String>,
@@ -319,6 +377,8 @@ pub enum ErrorCode {
     InvalidPath,
     InvalidImage,
     Forbidden,
+    /// The host does not know this request; it comes from a newer client.
+    Unsupported,
     Internal,
 }
 
@@ -339,6 +399,18 @@ pub struct NodeState {
     pub key_expiry_hint: String,
 }
 
+/// Who a host is, whatever route reached it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    /// Created once in the host's state dir; the same on every route.
+    pub id: String,
+    /// The machine's name, for display.
+    pub name: String,
+    /// The host's tailnet node name, when it serves the tailnet.
+    #[serde(default)]
+    pub tailnet: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
@@ -346,6 +418,9 @@ pub enum Response {
     Hello {
         revision: u32,
         min_supported: u32,
+        /// Who answered; absent from a host older than host IDs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostInfo>,
     },
     Pool {
         #[serde(default)]
@@ -365,6 +440,9 @@ pub enum Response {
         #[serde(default)]
         pool_sync: bool,
         projects: Vec<Project>,
+        /// The models the host offers; `None` from a host older than model lists.
+        #[serde(default)]
+        models: Option<HostModels>,
     },
     Project {
         project: Project,
@@ -387,6 +465,9 @@ pub enum Response {
     },
     Node {
         node: NodeState,
+    },
+    Models {
+        models: HostModels,
     },
     Folders {
         /// The folder listed, absolute.
@@ -431,6 +512,10 @@ pub enum ControlPush {
         project: ProjectId,
         effort: Option<Effort>,
     },
+    /// The models the host offers changed: sent whole, to every client.
+    ModelsChanged {
+        models: HostModels,
+    },
     /// The session's live state changed: sent whole, to every client.
     Live {
         session: SessionId,
@@ -453,9 +538,9 @@ pub struct SessionLive {
     pub branch: Option<String>,
     #[serde(default)]
     pub context: Option<ContextUse>,
-    /// Uncommitted changes against `HEAD`; `None` when the folder is not a git repo.
+    /// The host takes `SteerQueued`; an older one drops the connection on it.
     #[serde(default)]
-    pub changes: Option<Vec<FileChange>>,
+    pub can_steer: bool,
 }
 
 /// A prompt waiting in a session's queue.
@@ -473,16 +558,6 @@ pub struct ContextUse {
     pub used: u64,
     #[serde(default)]
     pub window: Option<u64>,
-}
-
-/// One changed file and its unified diff.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FileChange {
-    pub path: String,
-    pub patch: String,
-    /// The patch was cut at the host's size cap.
-    #[serde(default)]
-    pub truncated: bool,
 }
 
 /// One message from server to client on the control connection.

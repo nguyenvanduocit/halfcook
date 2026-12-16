@@ -83,9 +83,12 @@ enum AccountCmd {
     Add {
         /// Short id: a-z, 0-9, '-' or '_'.
         id: String,
-        /// Display name (defaults to the id).
+        /// Display name (defaults to the email, else the id).
         #[arg(long, default_value = "")]
         name: String,
+        /// Email of the account: lists the seat in the pool roster with this label.
+        #[arg(long)]
+        email: Option<String>,
     },
     /// List the accounts (never their tokens).
     List,
@@ -394,7 +397,10 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
             roster.save(state).map_err(|e| e.to_string())?;
             println!("pool sharing: {}", roster.group.as_deref().unwrap_or("off"));
         }
-        AccountCmd::Add { id, name } => {
+        AccountCmd::Add { id, name, email } => {
+            if let Some(email) = &email {
+                roster.enroll(&id, email)?;
+            }
             let token = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 rpassword::prompt_password(format!("Claude setup token for {id} (hidden): "))
                     .map_err(|_| "could not read the setup token")?
@@ -405,10 +411,17 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
                     .map_err(|_| "could not read the setup token")?;
                 line
             };
+            let name = match (&email, name.is_empty()) {
+                (Some(email), true) => email.clone(),
+                _ => name,
+            };
             let added =
                 accounts::Account::new(&id, &name, token.trim()).map_err(|e| e.to_string())?;
             let replaced = current.iter().any(|a| a.id == id);
             accounts::save(&path, &accounts::upsert(current, added)).map_err(|e| e.to_string())?;
+            if email.is_some() {
+                roster.save(state).map_err(|e| e.to_string())?;
+            }
             println!(
                 "{} account `{id}`; new Claude processes use it",
                 if replaced {

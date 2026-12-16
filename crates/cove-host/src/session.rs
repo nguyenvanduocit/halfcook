@@ -10,20 +10,19 @@ use claude_code_agent::protocol::ImageSource;
 use claude_code_agent::{
     Agent, AgentEvent, AgentStream, CanUseTool, CanUseToolRequest, ContentBlock,
     ElicitationRequest, ElicitationResponse, OnElicitation, Session, SessionOptions,
-    ThinkingDisplay, ToolDecision, UserMessage,
+    ThinkingDisplay, ToolDecision, TurnResult, UserMessage,
 };
 use cove_proto::{
-    AttachFrom, ContextUse, DraftBlock, Effort, ControlPush, ElicitationAction, ErrorKind, EventKind, FileChange,
-    ImageId, ImageInput, PermissionDecision, PermissionMode, ProjectId, QueuedPrompt, RequestId,
-    SessionEvent, SessionId, SessionLive, SessionStatus, TaskInfo, TitleSource, auto_title,
+    AttachFrom, ContextUse, ControlPush, DraftBlock, Effort, ElicitationAction, ErrorKind,
+    EventKind, ImageId, ImageInput, PermissionDecision, PermissionMode, ProjectId, QueuedPrompt,
+    RequestId, SessionEvent, SessionId, SessionLive, SessionStatus, TaskInfo, TitleSource,
+    auto_title,
 };
 use futures_util::StreamExt as _;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
-/// Clock slack when comparing a result's own duration with the turn's.
-const STALE_SLACK: Duration = Duration::from_secs(2);
 /// How many times one prompt is resent on another account after Claude rejects the account it ran on.
 /// Each rejection disables that token, so this only bounds a token that keeps changing under the session.
 const ACCOUNT_RETRIES: u32 = 3;
@@ -33,7 +32,7 @@ use crate::eventlog::EventLog;
 use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
 use crate::launcher::Launcher;
 use crate::mapping::{map_event, map_stopped_turn_end};
-use crate::procscan::ProcScan;
+use crate::procscan::{DAEMON_PID_VAR, Holder, ProcScan};
 use crate::store::{SessionRecord, Store, StoreError};
 
 /// What every session of this host shares.
@@ -58,6 +57,41 @@ pub struct HostCtx {
 impl HostCtx {
     pub fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The models this host offers, with its Claude settings read now.
+    pub fn models(&self) -> cove_proto::HostModels {
+        let settings = crate::models::read_settings(&self.env, crate::folders::home_dir());
+        let store = self.store();
+        cove_proto::HostModels {
+            models: crate::models::offered(store.claude_models(), &settings, store.saved_models()),
+            checked_at: store.models_checked_at().map(str::to_owned),
+        }
+    }
+
+    /// Keeps the models Claude Code listed in its answer to `initialize`, and tells every client. Whether it
+    /// listed any.
+    pub fn keep_claude_models(&self, init: &serde_json::Value) -> bool {
+        let models = crate::models::from_initialize(init);
+        if models.is_empty() {
+            return false;
+        }
+        let mut store = self.store();
+        let merged = crate::models::merge(models, store.claude_models());
+        let kept = store.set_claude_models(merged);
+        drop(store);
+        if let Err(e) = kept {
+            tracing::warn!(error = %e, "could not keep the models Claude Code listed");
+        }
+        self.models_changed();
+        true
+    }
+
+    /// Tells every client the models the host offers now.
+    pub fn models_changed(&self) {
+        let _ = self.pushes.send(ControlPush::ModelsChanged {
+            models: self.models(),
+        });
     }
 }
 
@@ -117,6 +151,7 @@ enum Cmd {
         reply: Reply<()>,
     },
     RemoveQueued(String, Reply<()>),
+    SteerQueued(String, Reply<()>),
     ReorderQueue(Vec<String>, Reply<()>),
     /// Send the live state to clients now, changed or not: a client just attached.
     AnnounceLive(Reply<()>),
@@ -205,8 +240,7 @@ impl SessionHandle {
             events: None,
             asks_tx,
             queue: VecDeque::new(),
-            turn_running: false,
-            turn_started: None,
+            turn: None,
             interrupted: false,
             pending: BTreeMap::new(),
             tasks: Vec::new(),
@@ -223,7 +257,6 @@ impl SessionHandle {
             draft: None,
             branch: None,
             context: None,
-            changes: None,
             announced: None,
         };
         tokio::spawn(async move {
@@ -350,6 +383,12 @@ impl SessionHandle {
         self.call(|reply| Cmd::RemoveQueued(id, reply)).await
     }
 
+    /// Sends a prompt waiting in the queue now: into the running turn, where Claude reads it at its next step, or
+    /// as the next turn when none runs.
+    pub async fn steer_queued(&self, id: String) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::SteerQueued(id, reply)).await
+    }
+
     /// Puts the named prompts first, in that order; the rest keep their order after them.
     pub async fn reorder_queue(&self, ids: Vec<String>) -> Result<(), SessionError> {
         self.call(|reply| Cmd::ReorderQueue(ids, reply)).await
@@ -425,9 +464,8 @@ struct Actor {
     events: Option<AgentStream>,
     asks_tx: mpsc::UnboundedSender<Ask>,
     queue: VecDeque<Queued>,
-    turn_running: bool,
-    /// When the running turn's prompt was sent.
-    turn_started: Option<Instant>,
+    /// The turn Claude is in, as the CLI reports it; `None` between turns.
+    turn: Option<Turn>,
     /// The owner stopped the running turn.
     interrupted: bool,
     pending: BTreeMap<RequestId, Pending>,
@@ -452,7 +490,6 @@ struct Actor {
     disk_failure: Option<String>,
     branch: Option<String>,
     context: Option<ContextUse>,
-    changes: Option<Vec<FileChange>>,
     /// The live state clients last heard; `None` sends it on the next step.
     announced: Option<SessionLive>,
     /// The block Claude is writing, streamed live piece by piece; its whole block is logged.
@@ -519,7 +556,7 @@ impl Actor {
 
     fn update_idle(&mut self) {
         let idle = self.claude.is_some()
-            && !self.turn_running
+            && self.turn.is_none()
             && self.pending.is_empty()
             && self.tasks.is_empty()
             && self.queue.is_empty();
@@ -546,7 +583,7 @@ impl Actor {
             }
             Cmd::Interrupt(reply) => {
                 self.queue.clear();
-                let r = match (&self.claude, self.turn_running) {
+                let r = match (&self.claude, self.turn.is_some()) {
                     (Some(c), true) => {
                         self.interrupted = true;
                         c.interrupt()
@@ -644,6 +681,10 @@ impl Actor {
                 };
                 let _ = reply.send(r);
             }
+            Cmd::SteerQueued(id, reply) => {
+                let r = self.steer(&id).await;
+                let _ = reply.send(r);
+            }
             Cmd::ReorderQueue(ids, reply) => {
                 let r = match ids
                     .iter()
@@ -658,7 +699,7 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::AnnounceLive(reply) => {
-                self.refresh_git().await;
+                self.refresh_branch().await;
                 self.announced = None;
                 let _ = reply.send(Ok(()));
             }
@@ -743,7 +784,7 @@ impl Actor {
 
     /// Starts the next queued prompt when no turn runs.
     async fn pump(&mut self) {
-        while !self.turn_running && self.disk_failure.is_none() {
+        while self.turn.is_none() && self.disk_failure.is_none() {
             let Some(q) = self.queue.pop_front() else {
                 return;
             };
@@ -770,20 +811,8 @@ impl Actor {
             self.queue.clear();
             return;
         }
-        let message = if q.images.is_empty() {
-            UserMessage::text(q.text)
-        } else {
-            let mut blocks = vec![ContentBlock::Text { text: q.text }];
-            blocks.extend(q.images.into_iter().map(|i| ContentBlock::Image {
-                source: ImageSource::Base64 {
-                    media_type: i.media_type,
-                    data: i.data_base64,
-                },
-            }));
-            UserMessage::blocks(blocks)
-        };
-        self.turn_running = true;
-        self.turn_started = Some(Instant::now());
+        let message = user_message(q);
+        self.turn = Some(Turn::Prompted(vec![message.uuid.clone()]));
         self.interrupted = false;
         self.set_status(SessionStatus::Running, None);
         let sent = match &self.claude {
@@ -791,7 +820,7 @@ impl Actor {
             None => Err("Claude Code is not running".to_owned()),
         };
         if let Err(e) = sent {
-            self.turn_running = false;
+            self.turn = None;
             self.emit(EventKind::Error {
                 kind: ErrorKind::Generic,
                 message: format!("could not send the prompt: {e}"),
@@ -799,6 +828,37 @@ impl Actor {
             self.stop_claude().await;
             self.set_status(SessionStatus::Idle, Some(ErrorKind::Generic));
         }
+    }
+
+    /// Sends queued prompt `id` now. Into a running turn it goes straight to Claude, which reads it at its next
+    /// step; with none running it goes first in the queue and starts.
+    async fn steer(&mut self, id: &str) -> Result<(), SessionError> {
+        let Some(q) = self
+            .queue
+            .iter()
+            .position(|q| q.id == id)
+            .and_then(|at| self.queue.remove(at))
+        else {
+            return Err(SessionError::NoSuchQueued(id.to_owned()));
+        };
+        let Some(claude) = self.claude.as_ref().filter(|_| self.turn.is_some()) else {
+            self.queue.push_front(q);
+            self.pump().await;
+            return Ok(());
+        };
+        let (text, images) = (q.text.clone(), q.ids.clone());
+        let message = user_message(q);
+        claude
+            .send_prompt(&message)
+            .await
+            .map_err(|e| SessionError::Claude(e.to_string()))?;
+        // Claude answers it in this turn, or in one of its own right after: the turn runs until it does.
+        match &mut self.turn {
+            Some(Turn::Prompted(uuids)) => uuids.push(message.uuid),
+            _ => self.turn = Some(Turn::Prompted(vec![message.uuid])),
+        }
+        self.emit(EventKind::UserPrompt { text, images });
+        Ok(())
     }
 
     /// Starts `claude` for this session. On failure the error is logged and the session is `Stopped`.
@@ -826,7 +886,7 @@ impl Actor {
             );
         };
         if let Some(claude_id) = &resume
-            && let Some(pid) = self.ctx.procscan.claude_holding(claude_id)
+            && let Some(pid) = foreign_holder(Arc::clone(&self.ctx.procscan), claude_id).await
         {
             return self.fail_start(
                 ErrorKind::OpenElsewhere,
@@ -862,10 +922,11 @@ impl Actor {
                 );
             }
         };
-        let env = match &account {
+        let mut env = match &account {
             Some(lease) => lease.env(&self.ctx.env),
             None => self.ctx.env.clone(),
         };
+        env.push((DAEMON_PID_VAR.to_owned(), std::process::id().to_string()));
         let asks = self.asks_tx.clone();
         let can_use_tool = CanUseTool::new(move |req| {
             let asks = asks.clone();
@@ -928,6 +989,9 @@ impl Actor {
                     self.last_seat = Some(lease.id.clone());
                 }
                 self.account = account;
+                if let Some(init) = session.initialize_response() {
+                    self.ctx.keep_claude_models(init);
+                }
                 self.events = Some(Agent::new(session.clone()).watch());
                 self.claude = Some(session);
                 self.clear_tasks();
@@ -1128,8 +1192,13 @@ impl Actor {
     }
 
     async fn on_agent_event(&mut self, ev: AgentEvent) {
-        if self.is_stale_result(&ev) {
-            tracing::warn!(session = %self.id.0, "dropped a result that predates this turn");
+        if matches!(&ev, AgentEvent::System { subtype, .. } if subtype == "init") && self.turn.is_none() {
+            // Every turn opens with `init`; one this session did not prompt is the CLI's own.
+            self.turn = Some(Turn::Own);
+            self.set_status(SessionStatus::Running, None);
+        }
+        if self.turn.as_ref().is_some_and(|t| t.ignores(&ev)) {
+            tracing::warn!(session = %self.id.0, "dropped a result that answers none of this session's prompts");
             return;
         }
         match &ev {
@@ -1213,15 +1282,15 @@ impl Actor {
         if tasks_changed {
             self.settle_status();
         }
-        if matches!(ev, AgentEvent::Done(_) | AgentEvent::Error(_)) && self.turn_running {
-            self.turn_running = false;
+        if self.turn.as_mut().is_some_and(|t| t.ended_by(&ev)) {
+            self.turn = None;
             self.withdraw_pending("turn ended");
             // Subagents the turn launched keep working: the session stays `Running` until they end.
             if !self.subagents_running() {
                 self.set_status(SessionStatus::Idle, reason);
             }
             self.refresh_context().await;
-            self.refresh_git().await;
+            self.refresh_branch().await;
             if self.account.as_ref().is_some_and(Lease::unusable) {
                 // The next prompt resumes this conversation on another account.
                 self.stop_claude().await;
@@ -1236,21 +1305,6 @@ impl Actor {
             }
             self.pump().await;
         }
-    }
-
-    /// A result whose own duration is longer than the running turn: a resumed CLI repeating the
-    /// previous turn's result, which must not end this one.
-    fn is_stale_result(&self, ev: &AgentEvent) -> bool {
-        let result = match ev {
-            AgentEvent::Done(r) => Some(r),
-            AgentEvent::Error(e) => e.result.as_ref(),
-            _ => None,
-        };
-        let (Some(started), Some(ms)) = (self.turn_started, result.and_then(|r| r.duration_ms))
-        else {
-            return false;
-        };
-        self.turn_running && Duration::from_millis(ms) > started.elapsed() + STALE_SLACK
     }
 
     fn remember_claude_id(&mut self, id: Option<String>) {
@@ -1268,8 +1322,7 @@ impl Actor {
 
     async fn on_claude_exit(&mut self) {
         self.stop_claude().await;
-        if self.turn_running {
-            self.turn_running = false;
+        if self.turn.take().is_some() {
             self.emit(EventKind::Error {
                 kind: ErrorKind::Generic,
                 message: "Claude Code exited during the turn".into(),
@@ -1286,8 +1339,7 @@ impl Actor {
         }
         self.account = None;
         self.clear_tasks();
-        if self.turn_running || self.status == SessionStatus::Running {
-            self.turn_running = false;
+        if self.turn.take().is_some() || self.status == SessionStatus::Running {
             self.set_status(SessionStatus::Idle, None);
         }
         if !self.pending.is_empty() {
@@ -1432,7 +1484,7 @@ impl Actor {
 
     /// Between turns, the status follows the subagents: `Running` while one runs, else `Idle`.
     fn settle_status(&mut self) {
-        if self.turn_running || !self.pending.is_empty() || self.claude.is_none() {
+        if self.turn.is_some() || !self.pending.is_empty() || self.claude.is_none() {
             return;
         }
         let status = if self.subagents_running() {
@@ -1478,7 +1530,7 @@ impl Actor {
     fn refresh_status(&mut self) {
         let status = if !self.pending.is_empty() {
             SessionStatus::WaitingForUser
-        } else if self.turn_running {
+        } else if self.turn.is_some() {
             SessionStatus::Running
         } else {
             return;
@@ -1513,7 +1565,7 @@ impl Actor {
     /// Keeps `seat` for every later `claude` start, and moves the session onto it now, so the recorded
     /// account is the one the next prompt runs on: in place when the CLI can switch, else by a restart.
     async fn set_account(&mut self, seat: Option<String>) -> Result<(), SessionError> {
-        if self.turn_running {
+        if self.turn.is_some() {
             return Err(SessionError::Account(
                 "wait for the turn to finish, or stop it, before switching accounts".into(),
             ));
@@ -1671,7 +1723,7 @@ impl Actor {
             model: self.model.clone(),
             branch: self.branch.clone(),
             context: self.context,
-            changes: self.changes.clone(),
+            can_steer: true,
         }
     }
 
@@ -1699,14 +1751,13 @@ impl Actor {
         }
     }
 
-    async fn refresh_git(&mut self) {
+    /// Re-reads the project folder's branch.
+    async fn refresh_branch(&mut self) {
         let path = self.ctx.store().project(&self.project).map(|p| p.path);
-        let state = match path {
-            Some(path) => crate::gitstate::read(std::path::Path::new(&path)).await,
-            None => crate::gitstate::GitState::default(),
+        self.branch = match path {
+            Some(path) => crate::gitstate::branch(std::path::Path::new(&path)).await,
+            None => None,
         };
-        self.branch = state.branch;
-        self.changes = state.changes;
     }
 }
 
@@ -1720,6 +1771,71 @@ fn context_use(usage: &Value) -> Option<ContextUse> {
         used: number(&["totalTokens", "total_tokens", "used_tokens"])?,
         window: number(&["maxTokens", "max_tokens", "context_window"]),
     })
+}
+
+/// Claude's message for a prompt: its text, then its images.
+/// The turn Claude is in, from what the CLI reports: every turn opens with `init` and ends with one `result`,
+/// which names the prompts it answered or, for a turn the CLI started itself, carries `origin`.
+#[derive(Debug, Clone, PartialEq)]
+enum Turn {
+    /// Prompts this session sent (`UserMessage::uuid`) that no `result` has answered yet.
+    Prompted(Vec<String>),
+    /// A turn the CLI started itself: a background task finished, or another session sent a message.
+    Own,
+}
+
+impl Turn {
+    /// A result that answers none of the prompts in flight and is not the CLI's own turn: a resumed CLI repeating
+    /// an earlier turn's result.
+    fn ignores(&self, ev: &AgentEvent) -> bool {
+        match (self, turn_result(ev)) {
+            (Turn::Prompted(uuids), Some(r)) => {
+                r.origin.is_none() && !uuids.iter().any(|u| answers(r, u))
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes `ev` into the turn; whether it ends it. A prompted turn ends once every prompt in it is answered.
+    /// A failure without a result frame names no prompt, so it ends the turn.
+    fn ended_by(&mut self, ev: &AgentEvent) -> bool {
+        if !matches!(ev, AgentEvent::Done(_) | AgentEvent::Error(_)) {
+            return false;
+        }
+        match (self, turn_result(ev)) {
+            (Turn::Prompted(uuids), Some(r)) => {
+                uuids.retain(|u| !answers(r, u));
+                uuids.is_empty()
+            }
+            _ => true,
+        }
+    }
+}
+
+fn turn_result(ev: &AgentEvent) -> Option<&TurnResult> {
+    match ev {
+        AgentEvent::Done(r) => Some(r),
+        AgentEvent::Error(e) => e.result.as_ref(),
+        _ => None,
+    }
+}
+
+fn answers(r: &TurnResult, uuid: &str) -> bool {
+    r.user_message_uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid))
+}
+
+fn user_message(q: Queued) -> UserMessage {
+    if q.images.is_empty() {
+        return UserMessage::text(q.text);
+    }
+    let mut blocks = vec![ContentBlock::Text { text: q.text }];
+    blocks.extend(q.images.into_iter().map(|i| ContentBlock::Image {
+        source: ImageSource::Base64 {
+            media_type: i.media_type,
+            data: i.data_base64,
+        },
+    }));
+    UserMessage::blocks(blocks)
 }
 
 /// `queue` with the prompts named in `ids` first, in that order, then the rest in their order.
@@ -1765,4 +1881,19 @@ fn rfc3339(t: std::time::SystemTime) -> String {
     time::OffsetDateTime::from(t)
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+/// The pid of a `claude` someone else has `claude_id` open in. One left behind by a stopped
+/// daemon is ended first, so it does not block the session it was running.
+async fn foreign_holder(scan: Arc<dyn ProcScan>, claude_id: &str) -> Option<u32> {
+    let id = claude_id.to_owned();
+    tokio::task::spawn_blocking(move || match scan.claude_holding(&id)? {
+        Holder::Foreign(pid) => Some(pid),
+        Holder::Orphan(pid) => {
+            tracing::info!(pid, "ending claude left behind by a stopped daemon");
+            if scan.end(pid) { None } else { Some(pid) }
+        }
+    })
+    .await
+    .unwrap_or(None)
 }

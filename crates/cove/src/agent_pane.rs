@@ -21,15 +21,18 @@ impl Eq for Tool {}
 pub(crate) fn agent_pane(app: App, pane: Pane, tool_id: String) -> Element {
     let s = pane;
     let t = theme();
+    // Its calls with no result show as running: the pane shows the agent while it may still work.
     let cx = Cx {
         app: app.clone(),
         pane,
+        live: true,
     };
     let stop_app = app.clone();
     let (id_task, id_title, id_steps) = (tool_id.clone(), tool_id.clone(), tool_id);
     let back = tooltip(
         button(ButtonVariant::Ghost, ButtonSize::IconSm)
             .named("agent-back")
+            .aria_label("Back to details")
             .child(icon(Icon::ArrowLeft).size(14.0))
             .on_click(move |_| s.agent_open.set(None)),
         text("Back to details"),
@@ -125,6 +128,7 @@ fn state_and_stop(app: App, pane: Pane, task: Option<TaskInfo>) -> Element {
     let stop = tooltip(
         button(ButtonVariant::Outline, ButtonSize::IconSm)
             .named("agent-stop")
+            .aria_label("Stop this agent")
             .child(icon(Icon::Square).size(12.0))
             .on_click(move |_| {
                 let task_id = task.id.clone();

@@ -1,25 +1,39 @@
 #!/usr/bin/env bash
-# Build cove, bundle it as a macOS app and sign it. Two apps install side by side:
+# Build cove, bundle it as a macOS app and sign it. Three apps install side by side:
 #
-#   scripts/install-app.sh release   # /Applications/cove.app      the app you use every day
-#   scripts/install-app.sh dev       # /Applications/cove Dev.app  the build you are working on (profile dev-app:
-#                                    # lightly optimized, quick to rebuild)
+#   scripts/install-app.sh release   # /Applications/cove.app        the app you use every day
+#   scripts/install-app.sh dev       # /Applications/cove Dev A.app  or cove Dev B.app, whichever is not running
+#   scripts/install-app.sh dev-a     # /Applications/cove Dev A.app  (dev-b: cove Dev B.app)
 #
 #   SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" scripts/install-app.sh release
 #
+# The two dev apps take turns: an agent working in one installs the build into the other, so it never closes the
+# window it runs in. Both use profile dev-app (lightly optimized, quick to rebuild), and both start with
+# GUI_DEVTOOLS=1: the window listens on $TMPDIR/gui-devtools-<pid>.sock for devtools commands, so an agent can
+# inspect and drive the running app (`printf 'tree\n' | nc -U <socket>`).
+#
 # Each app has its own name, bundle identifier, icon and Tailscale node (COVE_CHANNEL in its Info.plist), so
-# both run side by side; they share the client's state directory, so they see the same hosts.
+# all of them run side by side; they share the client's state directory, so they see the same hosts.
 #
 # macOS notifications (UNUserNotificationCenter) serve only a bundled, signed app, and tie the
 # person's permission to the bundle identifier and signature: sign with a stable identity so the
 # permission survives reinstalls. Without SIGN_IDENTITY the app is signed ad hoc.
 set -euo pipefail
 
+running() { pgrep -xf "/Applications/$1.app/Contents/MacOS/cove" >/dev/null; }
+
 CHANNEL="${1:-}"
+if [ "$CHANNEL" = dev ]; then
+  if ! running "cove Dev A"; then CHANNEL=dev-a
+  elif ! running "cove Dev B"; then CHANNEL=dev-b
+  else echo "cove Dev A and cove Dev B are both running: quit the one to replace, or name it (dev-a|dev-b)" >&2; exit 1
+  fi
+fi
 case "$CHANNEL" in
-  release) NAME="cove";     BUNDLE_ID="dev.cove.app";     ICON_SVG="crates/cove/assets/icon.svg";     PROFILE="release" ;;
-  dev)     NAME="cove Dev"; BUNDLE_ID="dev.cove.app.dev"; ICON_SVG="crates/cove/assets/icon-dev.svg"; PROFILE="dev-app" ;;
-  *) echo "usage: $0 release|dev" >&2; exit 2 ;;
+  release) NAME="cove";       BUNDLE_ID="dev.cove.app";       ICON_SVG="crates/cove/assets/icon.svg";     PROFILE="release"; DEVTOOLS="" ;;
+  dev-a)   NAME="cove Dev A"; BUNDLE_ID="dev.cove.app.dev-a"; ICON_SVG="crates/cove/assets/icon-dev-a.svg"; PROFILE="dev-app"; DEVTOOLS="<key>GUI_DEVTOOLS</key><string>1</string>" ;;
+  dev-b)   NAME="cove Dev B"; BUNDLE_ID="dev.cove.app.dev-b"; ICON_SVG="crates/cove/assets/icon-dev-b.svg"; PROFILE="dev-app"; DEVTOOLS="<key>GUI_DEVTOOLS</key><string>1</string>" ;;
+  *) echo "usage: $0 release|dev|dev-a|dev-b" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "$0")/.."
@@ -29,10 +43,14 @@ IDENTITY="${SIGN_IDENTITY:--}"
 
 command -v rsvg-convert >/dev/null || { echo "rsvg-convert is missing: brew install librsvg" >&2; exit 1; }
 
-scripts/cargo build --profile "$PROFILE" -p cove
-
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+
+# --timings keeps one report per build in target/cargo-timings/cargo-timing-<time>.html; build-report summarizes
+# it against earlier builds and records it in .build-history.jsonl. A failed report never stops the install.
+scripts/cargo build --profile "$PROFILE" -p cove --timings 2>&1 | tee "$STAGE/build.log"
+REPORT="$(sed -n 's/.*Timing report saved to \(.*\.html\).*/\1/p' "$STAGE/build.log" | tail -1)"
+scripts/build-report "${REPORT#"$PWD/"}" || echo "build report skipped" >&2
 BUNDLE="$STAGE/$NAME.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 cp "target/$PROFILE/cove" "$BUNDLE/Contents/MacOS/cove"
@@ -62,7 +80,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>LSEnvironment</key><dict><key>COVE_CHANNEL</key><string>$CHANNEL</string></dict>
+  <key>LSEnvironment</key><dict><key>COVE_CHANNEL</key><string>$CHANNEL</string>$DEVTOOLS</dict>
 </dict>
 </plist>
 PLIST

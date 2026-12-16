@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use cove_net::{AuthState, Caller, Handler, NetError, Node, ServerHandle, serve};
 use cove_proto::{
-    AttachFrom, ControlPush, ErrorCode, NodeAuth, NodeState, Request, Response, SessionEvent,
+    AttachFrom, ControlPush, ErrorCode, HostInfo, NodeAuth, NodeState, Request, Response, SessionEvent,
     SessionId, SessionStatus, TitleSource,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -49,6 +49,8 @@ pub enum DaemonError {
     Net(#[from] NetError),
     #[error("agents' MCP endpoint: {0}")]
     Mcp(#[from] std::io::Error),
+    #[error("host-id: {0}")]
+    HostId(std::io::Error),
 }
 
 /// Path of the local control socket under `state_dir`.
@@ -78,6 +80,8 @@ pub struct Daemon {
     state_dir: PathBuf,
     node_name: Option<String>,
     host_name: String,
+    /// This host's ID (`host_id::load_or_create`).
+    host_id: String,
     peers: Peers,
     /// The name control assigned to the node, once known; cleared when the node stops.
     assigned_name: Mutex<Option<String>>,
@@ -122,6 +126,7 @@ impl DaemonHandle {
 /// the tailnet node up (the tailnet listener starts once the node is signed in).
 pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     let store = Store::open(&cfg.state_dir)?;
+    let host_id = crate::host_id::load_or_create(&cfg.state_dir).map_err(DaemonError::HostId)?;
     // The agents' endpoint is optional: a taken port leaves the host running without it.
     let mcp_listener = match cfg.mcp_addr {
         Some(addr) => match crate::mcp::bind(addr).await {
@@ -156,10 +161,18 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         state_dir: cfg.state_dir.clone(),
         node_name: cfg.node_name,
         host_name: cfg.host_name,
+        host_id,
         peers: Peers::new(cfg.discovery, cfg.reach_timeout),
         assigned_name: Mutex::new(None),
         sessions: Mutex::new(HashMap::new()),
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
+    });
+    // What the CLI offers is known before any session starts.
+    let probe = daemon.ctx.clone();
+    tokio::spawn(async move {
+        if let Some(init) = probe.launcher.initialize().await {
+            probe.keep_claude_models(&init);
+        }
     });
     let records = daemon.ctx.store().all_sessions();
     for record in records {
@@ -516,10 +529,40 @@ impl Daemon {
                 .accounts
                 .import(&group, &accounts)
                 .map_err(|e| error(ErrorCode::Forbidden, e))?,
-            Request::ListProjects => Response::Projects {
-                pool_sync: true,
-                projects: self.ctx.store().projects(),
-            },
+            Request::ListProjects => {
+                // One statement each: the store's lock is not reentrant, and `models` takes it too.
+                let projects = self.ctx.store().projects();
+                Response::Projects {
+                    pool_sync: true,
+                    projects,
+                    models: Some(self.ctx.models()),
+                }
+            }
+            Request::ScanModels => {
+                let answered = match self.ctx.launcher.initialize().await {
+                    Some(init) => self.ctx.keep_claude_models(&init),
+                    None => false,
+                };
+                if !answered {
+                    return Err(error(
+                        ErrorCode::Internal,
+                        "Claude Code did not list its models".to_owned(),
+                    ));
+                }
+                Response::Models {
+                    models: self.ctx.models(),
+                }
+            }
+            Request::SetSavedModels { ids } => {
+                self.ctx
+                    .store()
+                    .set_saved_models(crate::models::clean_ids(ids))
+                    .map_err(|e| error(ErrorCode::Internal, e.to_string()))?;
+                self.ctx.models_changed();
+                Response::Models {
+                    models: self.ctx.models(),
+                }
+            }
             Request::CreateProject {
                 name,
                 path,
@@ -635,6 +678,23 @@ impl Daemon {
                     data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
             }
+            Request::ReadImage { session, path } => {
+                let project = {
+                    let store = self.ctx.store();
+                    store
+                        .session(&session)
+                        .and_then(|r| store.project(&r.info.project_id))
+                        .ok_or_else(|| error(ErrorCode::NotFound, format!("session {session} not found")))?
+                        .path
+                };
+                let (media_type, bytes) =
+                    crate::images::read_file(std::path::Path::new(&project), &path)
+                        .map_err(|e| store_error(&e))?;
+                Response::Image {
+                    media_type,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                }
+            }
             Request::Prompt {
                 session,
                 text,
@@ -713,6 +773,9 @@ impl Daemon {
             Request::RemoveQueued { session, id } => {
                 done(self.handle(&session)?.remove_queued(id).await)
             }
+            Request::SteerQueued { session, id } => {
+                done(self.handle(&session)?.steer_queued(id).await)
+            }
             Request::ReorderQueue { session, ids } => {
                 done(self.handle(&session)?.reorder_queue(ids).await)
             }
@@ -751,5 +814,19 @@ impl Handler for Daemon {
 
     fn pushes(&self) -> broadcast::Receiver<ControlPush> {
         self.ctx.pushes.subscribe()
+    }
+
+    fn host(&self) -> Option<HostInfo> {
+        let assigned = self
+            .assigned_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Only the name control assigned: the requested one may belong to another machine (`-1`).
+        Some(HostInfo {
+            id: self.host_id.clone(),
+            name: self.host_name.clone(),
+            tailnet: assigned,
+        })
     }
 }
