@@ -11,7 +11,8 @@ use shadcn::{
 };
 
 use crate::app::{
-    AMBER, App, BLUE, GREEN, HostView, ProjectView, archive_session, column, current_project, dot,
+    AMBER, App, BLUE, GREEN, HostView, ProjectView, archive_session, column, copy_session_link,
+    current_project, dot,
     shown_session, new_project, new_session, open_session, row,
 };
 use crate::net::SignIn;
@@ -330,7 +331,7 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
         ))
 }
 
-/// A session's row; a right click on it offers "Archive".
+/// A session's row; a right click on it offers "Copy link" and "Archive".
 fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element {
     let t = theme();
     let st = app.s;
@@ -340,6 +341,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
     let selected2 = selected.clone();
     let hovered = Signal::new(false);
     let (archiver, archived) = (app.clone(), key.clone());
+    let copied = key.clone();
     let (now, at) = (app.s.now, r.item_untracked().created_at);
     let area = row(8.0)
         .named("session-row")
@@ -402,7 +404,14 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
     context_menu()
         .child(context_menu_trigger(area))
         .child(
-            context_menu_content().child(
+            context_menu_content()
+                .child(
+                    context_menu_item("Copy link", MenuItem::default())
+                        .on_select(move |_| copy_session_link(&copied.0, &copied.1))
+                        .child(icon(Icon::Copy).size(14.0))
+                        .child("Copy link"),
+                )
+                .child(
                 context_menu_item("Archive", MenuItem::default())
                     .on_select(move |_| {
                         archive_session(&archiver, archived.0.clone(), archived.1.clone())

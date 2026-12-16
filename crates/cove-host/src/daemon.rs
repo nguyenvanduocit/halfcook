@@ -307,6 +307,11 @@ impl Daemon {
         &self.ctx.env
     }
 
+    /// This host's ID, the one a `cove://` session link names it by.
+    pub(crate) fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
     pub(crate) async fn self_name(&self) -> String {
         if let Some(name) = self.lock_name().clone() {
             return name;

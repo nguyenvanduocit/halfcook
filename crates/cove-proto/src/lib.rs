@@ -5,7 +5,7 @@ pub mod addr;
 pub mod codec;
 pub mod msg;
 
-pub use addr::{AddrError, AgentAddr};
+pub use addr::{AddrError, AgentAddr, SessionLink};
 pub use codec::{CodecError, FILE_BUDGET, MAX_FIELD, MAX_FILES, MAX_MESSAGE, auto_title, cap_fields, decode, encode};
 pub use msg::*;
 

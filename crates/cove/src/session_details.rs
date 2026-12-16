@@ -3,8 +3,8 @@
 use cove_proto::{Request, SessionAccount, SessionStatus};
 use gui::component::{dynamic_view, show};
 use gui::prelude::*;
-use gui::{Color, Div, Element, div, text, text_bound};
-use shadcn::{SelectSize, select, theme};
+use gui::{Color, Div, Element, FontFamily, Icon, div, icon, text, text_bound};
+use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, select, theme};
 
 use crate::account_pool::Choice;
 use crate::app::{AMBER, App, Pane, State, column, dot, row, send_open, status_color};
@@ -31,6 +31,7 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
                     .unwrap_or_default()
             }),
         ))
+        .child(field("Link", link(p)))
         .child(field(
             "Folder",
             text_bound(move || {
@@ -80,6 +81,34 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
             },
         ))
         .into_element()
+}
+
+/// The session's `cove://` link with a button that copies it, for pointing another agent at it.
+fn link(p: Pane) -> Div {
+    let open = move || p.open.get();
+    row(4.0)
+        .child(
+            text_bound(move || {
+                open()
+                    .map(|(h, id)| crate::app::session_link(&h, &id))
+                    .unwrap_or_default()
+            })
+            .font_family(FontFamily::GEIST_MONO)
+            .truncate(true)
+            .min_width(0.0),
+        )
+        .child(
+            button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                .named("copy-link")
+                .aria_label("Copy link")
+                .flex_shrink(0.0)
+                .child(icon(Icon::Copy).size(14.0))
+                .on_click(move |_| {
+                    if let Some((h, id)) = p.open.get_untracked() {
+                        crate::app::copy_session_link(&h, &id);
+                    }
+                }),
+        )
 }
 
 /// A small muted label over its value.

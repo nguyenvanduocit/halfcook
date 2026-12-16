@@ -1095,6 +1095,22 @@ pub(crate) fn host_label(s: State, host: &str) -> String {
         .unwrap_or_else(|| host.strip_prefix("cove-host-").unwrap_or(host).to_owned())
 }
 
+/// Session `session` of host `host` (its key) as a `cove://` link, which cove's agent tools (`send`, `status`,
+/// `transcript`) take, so another agent knows which session is meant.
+pub(crate) fn session_link(host: &str, session: &SessionId) -> String {
+    cove_proto::SessionLink {
+        host_id: host.to_owned(),
+        session: session.clone(),
+    }
+    .to_string()
+}
+
+/// Puts the session's link on the clipboard and says so.
+pub(crate) fn copy_session_link(host: &str, session: &SessionId) {
+    let link = session_link(host, session);
+    gui::clipboard::write(link.clone(), (), gui::port(|_: (gui::clipboard::Wrote, ())| {}));
+    toast(Toast::new(ToastKind::Success, "Link copied").description(link));
+}
 
 /// Seconds since the Unix epoch, now.
 pub(crate) fn now_unix() -> i64 {

@@ -9,7 +9,7 @@ use cove_net::{Caller, Control, Handler as _, NetError};
 use cove_proto::{
     FileInput,
     AgentAddr, ControlPush, ErrorCode, PermissionMode, Project, ProjectId, Request, Response,
-    SessionId, SessionInfo, SessionStatus,
+    SessionId, SessionInfo, SessionLink, SessionStatus,
 };
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
@@ -277,6 +277,36 @@ impl Agents {
             project: info.as_ref().map(|i| i.project_id.clone()),
             title: info.map(|i| i.title),
         })
+    }
+
+    /// The address of the session `link` names: its host ID becomes the name that host answers to. A host
+    /// older than host IDs is linked by that name already.
+    pub async fn locate(&self, link: &SessionLink) -> Result<AgentAddr, AgentError> {
+        let d = self.daemon()?;
+        let me = d.self_name().await;
+        let at = |host: String| AgentAddr {
+            host,
+            session: Some(link.session.clone()),
+        };
+        if link.host_id == d.host_id() || link.host_id == me {
+            return Ok(at(me));
+        }
+        let node = d.node().await;
+        let others = d.peers().hosts(node.as_deref(), &me).await;
+        let probes = others.into_iter().map(|name| {
+            let (d, node) = (d.clone(), node.clone());
+            async move {
+                let id = d.peers().control(node, &name).await.ok()?.host()?.id.clone();
+                (id == link.host_id || name == link.host_id).then_some(name)
+            }
+        });
+        join_all(probes)
+            .await
+            .into_iter()
+            .flatten()
+            .next()
+            .map(at)
+            .ok_or_else(|| AgentError::Unreachable(link.host_id.clone()))
     }
 
     /// This host and every discovered cove host, with whether each answered just now.

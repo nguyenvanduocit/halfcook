@@ -48,6 +48,51 @@ impl FromStr for AgentAddr {
     }
 }
 
+/// A link to a session that names its host by ID, so it survives a rename of the host's tailnet node:
+/// `cove://hosts/<host-id>/sessions/<session>`. A host older than host IDs goes by its tailnet name instead.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionLink {
+    pub host_id: String,
+    pub session: SessionId,
+}
+
+impl SessionLink {
+    const PREFIX: &'static str = "cove://hosts/";
+    const SESSIONS: &'static str = "/sessions/";
+
+    /// Whether `s` is meant as a link rather than an address.
+    #[must_use]
+    pub fn is_link(s: &str) -> bool {
+        s.starts_with(Self::PREFIX)
+    }
+}
+
+impl fmt::Display for SessionLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}{}{}", Self::PREFIX, self.host_id, Self::SESSIONS, self.session)
+    }
+}
+
+impl FromStr for SessionLink {
+    type Err = AddrError;
+
+    fn from_str(s: &str) -> Result<Self, AddrError> {
+        let bad = || AddrError(s.to_owned());
+        let (host_id, session) = s
+            .strip_prefix(Self::PREFIX)
+            .and_then(|rest| rest.split_once(Self::SESSIONS))
+            .ok_or_else(bad)?;
+        let plain = |part: &str| !part.is_empty() && !part.contains('/');
+        if !plain(host_id) || !plain(session) {
+            return Err(bad());
+        }
+        Ok(SessionLink {
+            host_id: host_id.to_owned(),
+            session: SessionId(session.to_owned()),
+        })
+    }
+}
+
 impl Serialize for AgentAddr {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
@@ -74,6 +119,14 @@ mod tests {
         assert_eq!(a.host, "cove-host-mini");
         assert_eq!(a.session, Some(SessionId("01JF".into())));
         assert_eq!(a.to_string(), "cove-host-mini/01JF");
+
+        let l: SessionLink = "cove://hosts/h-01/sessions/01JF".parse().unwrap();
+        assert_eq!(l.host_id, "h-01");
+        assert_eq!(l.session, SessionId("01JF".into()));
+        assert_eq!(l.to_string(), "cove://hosts/h-01/sessions/01JF");
+        for bad in ["cove://hosts//sessions/x", "cove://hosts/h/sessions/", "cove://hosts/h/x/sessions/y", "h/x"] {
+            assert!(bad.parse::<SessionLink>().is_err(), "{bad}");
+        }
 
         let h: AgentAddr = "cove-host-mini".parse().unwrap();
         assert_eq!(h.session, None);

@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use claude_code_agent::{SdkMcpServer, SdkTool, ToolDef, ToolResult};
-use cove_proto::{AgentAddr, PermissionMode, ProjectId, SessionId, SessionStatus};
+use cove_proto::{AgentAddr, PermissionMode, ProjectId, SessionId, SessionLink, SessionStatus};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -40,9 +40,14 @@ fn opt<T: DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>, AgentE
     }
 }
 
-fn addr(args: &Value, key: &str) -> Result<AgentAddr, AgentError> {
+/// The session `key` names: a `<host>/<session>` address, or a `cove://` link resolved to one.
+async fn addr(a: &Agents, args: &Value, key: &str) -> Result<AgentAddr, AgentError> {
     let s: String = arg(args, key)?;
-    AgentAddr::from_str(&s).map_err(|e| AgentError::BadInput(e.to_string()))
+    let bad = |e: cove_proto::AddrError| AgentError::BadInput(e.to_string());
+    if SessionLink::is_link(&s) {
+        return a.locate(&SessionLink::from_str(&s).map_err(bad)?).await;
+    }
+    AgentAddr::from_str(&s).map_err(bad)
 }
 
 /// `archived`: `false` (default) hides archived sessions, `true` keeps only them, `"any"` keeps all.
@@ -107,7 +112,7 @@ where
 #[must_use]
 pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
     let host = json!({ "type": "string", "description": "A cove host name, as `hosts` lists it" });
-    let target = json!({ "type": "string", "description": "A session address: <host>/<session>" });
+    let target = json!({ "type": "string", "description": "A session: its address <host>/<session>, or a link cove://hosts/<host-id>/sessions/<session>" });
     let hosts = json!({ "type": "array", "items": { "type": "string" }, "description": "Only these hosts; every host when omitted" });
     let status =
         json!({ "type": "string", "enum": ["idle", "running", "waiting_for_user", "stopped"] });
@@ -242,26 +247,26 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             def("rename_session", "Sets a session's title.", json!({ "target": target, "title": { "type": "string" } }), &["target", "title"]),
             |a, _, args| async move {
                 let title: String = arg(&args, "title")?;
-                a.rename_session(&addr(&args, "target")?, &title).await.map(|()| json!({ "renamed": true }))
+                a.rename_session(&addr(&a, &args, "target").await?, &title).await.map(|()| json!({ "renamed": true }))
             },
         ))
         .tool(tool(
             agents,
             me,
             def("archive_session", "Archives a session: `query_sessions` hides it unless asked. It can still be messaged and read.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.archive_session(&addr(&args, "target")?, true).await.map(|()| json!({ "archived": true })) },
+            |a, _, args| async move { a.archive_session(&addr(&a, &args, "target").await?, true).await.map(|()| json!({ "archived": true })) },
         ))
         .tool(tool(
             agents,
             me,
             def("unarchive_session", "Restores an archived session.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.archive_session(&addr(&args, "target")?, false).await.map(|()| json!({ "archived": false })) },
+            |a, _, args| async move { a.archive_session(&addr(&a, &args, "target").await?, false).await.map(|()| json!({ "archived": false })) },
         ))
         .tool(tool(
             agents,
             me,
             def("delete_session", "Stops a session and deletes it with its history.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.delete_session(&addr(&args, "target")?).await.map(|()| json!({ "deleted": true })) },
+            |a, _, args| async move { a.delete_session(&addr(&a, &args, "target").await?).await.map(|()| json!({ "deleted": true })) },
         ))
         .tool(tool(
             agents,
@@ -276,7 +281,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                 &["to", "text"],
             ),
             |a, me, args| async move {
-                let to = addr(&args, "to")?;
+                let to = addr(&a, &args, "to").await?;
                 let text: String = arg(&args, "text")?;
                 let watch = opt(&args, "watch")?.unwrap_or(false);
                 let files = read_attachments(&opt::<Vec<String>>(&args, "files")?.unwrap_or_default())?;
@@ -313,19 +318,19 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                 json!({ "target": target }),
                 &["target"],
             ),
-            |a, me, args| async move { a.watch(&me, &addr(&args, "target")?).await },
+            |a, me, args| async move { a.watch(&me, &addr(&a, &args, "target").await?).await },
         ))
         .tool(tool(
             agents,
             me,
             def("unwatch", "Stops watching a session. `stopped` is false when you were not watching it.", json!({ "target": target }), &["target"]),
-            |a, me, args| async move { a.unwatch(&me, &addr(&args, "target")?).map(|stopped| json!({ "stopped": stopped })) },
+            |a, me, args| async move { a.unwatch(&me, &addr(&a, &args, "target").await?).map(|stopped| json!({ "stopped": stopped })) },
         ))
         .tool(tool(
             agents,
             me,
             def("status", "A session's status (idle, running, waiting_for_user, stopped), title and project.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.status(&addr(&args, "target")?).await },
+            |a, _, args| async move { a.status(&addr(&a, &args, "target").await?).await },
         ))
         .tool(tool(
             agents,
@@ -341,7 +346,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                 &["target"],
             ),
             |a, _, args| async move {
-                let target = addr(&args, "target")?;
+                let target = addr(&a, &args, "target").await?;
                 let until = opt::<Vec<SessionStatus>>(&args, "until")?.unwrap_or_default();
                 let secs = opt::<u64>(&args, "timeout_s")?.unwrap_or(WAIT_DEFAULT_S).clamp(1, WAIT_MAX_S);
                 a.wait(&target, until, Duration::from_secs(secs)).await
@@ -351,7 +356,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             agents,
             me,
             def("result", "The assistant text of a session's last turn.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.result(&addr(&args, "target")?).await },
+            |a, _, args| async move { a.result(&addr(&a, &args, "target").await?).await },
         ))
         .tool(tool(
             agents,
@@ -364,14 +369,14 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             ),
             |a, _, args| async move {
                 let turns = opt::<u32>(&args, "turns")?.unwrap_or(1).max(1);
-                a.transcript(&addr(&args, "target")?, turns, opt(&args, "before_seq")?).await
+                a.transcript(&addr(&a, &args, "target").await?, turns, opt(&args, "before_seq")?).await
             },
         ))
         .tool(tool(
             agents,
             me,
             def("interrupt", "Stops a session's running turn. Its queued prompts, including messages others sent it, are dropped.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.interrupt(&addr(&args, "target")?).await.map(|()| json!({ "interrupted": true })) },
+            |a, _, args| async move { a.interrupt(&addr(&a, &args, "target").await?).await.map(|()| json!({ "interrupted": true })) },
         ))
 }
 
