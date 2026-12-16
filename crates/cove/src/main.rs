@@ -20,6 +20,7 @@ mod net;
 mod notify;
 mod notify_rules;
 mod present;
+mod processes_tab;
 mod queue;
 mod self_improve;
 mod session_details;

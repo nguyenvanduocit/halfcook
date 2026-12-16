@@ -17,6 +17,7 @@ pub(crate) enum SideTab {
     Details,
     Context,
     Tasks,
+    Processes,
     /// The background agent launched by this `Agent`/`Task` tool call.
     Agent(String),
 }
@@ -174,6 +175,9 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
                             scrolled(crate::context_tab::context_tab(app.clone(), pane))
                         }
                         Some(SideTab::Tasks) => scrolled(crate::tasks_tab::tasks_tab(pane)),
+                        Some(SideTab::Processes) => {
+                            scrolled(crate::processes_tab::processes_tab(app.clone(), pane))
+                        }
                         None => Element::Empty,
                     },
                 )),
@@ -200,6 +204,7 @@ fn tab_pill(pane: Pane, tab: SideTab, on: bool) -> Element {
         SideTab::Details => (Icon::Info, "tab-details"),
         SideTab::Context => (Icon::PieChart, "tab-context"),
         SideTab::Tasks => (Icon::Layers, "tab-tasks"),
+        SideTab::Processes => (Icon::Activity, "tab-processes"),
         SideTab::Agent(_) => (Icon::Bot, "tab-agent"),
     };
     let label = {
@@ -208,6 +213,7 @@ fn tab_pill(pane: Pane, tab: SideTab, on: bool) -> Element {
             SideTab::Details => "Details".to_owned(),
             SideTab::Context => "Context".to_owned(),
             SideTab::Tasks => "Background tasks".to_owned(),
+            SideTab::Processes => "Processes".to_owned(),
             SideTab::Agent(id) => agent_pane::title(pane, id),
         })
     };
@@ -269,7 +275,8 @@ fn add_menu(pane: Pane) -> Element {
                 .width(220.0)
                 .child(item("Details", Icon::Info, SideTab::Details))
                 .child(item("Context", Icon::PieChart, SideTab::Context))
-                .child(item("Background tasks", Icon::Layers, SideTab::Tasks)),
+                .child(item("Background tasks", Icon::Layers, SideTab::Tasks))
+                .child(item("Processes", Icon::Activity, SideTab::Processes)),
         )
         .into_element()
 }
