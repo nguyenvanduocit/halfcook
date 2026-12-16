@@ -96,11 +96,11 @@ pub fn decode(bytes: &[u8], (width, height): (u32, u32)) -> Result<ImageSource, 
         .ok_or_else(|| "Could not show the image.".to_owned())
 }
 
-/// Images the user picks in macOS's file chooser (`osascript`'s `choose file`), read whole; none when they
-/// cancel. Blocks until the chooser closes: call it off the UI thread.
-pub fn pick_files() -> Result<Vec<Vec<u8>>, String> {
+/// Files the user picks in macOS's file chooser (`osascript`'s `choose file`), each with its name, read whole;
+/// none when they cancel. Blocks until the chooser closes: call it off the UI thread.
+pub fn pick_files() -> Result<Vec<(String, Vec<u8>)>, String> {
     let script = [
-        "set picked to choose file of type {\"public.image\"} with prompt \"Attach images\" with multiple selections allowed",
+        "set picked to choose file with prompt \"Attach files\" with multiple selections allowed",
         "set out to \"\"",
         "repeat with f in picked",
         "set out to out & POSIX path of f & linefeed",
@@ -126,7 +126,14 @@ pub fn pick_files() -> Result<Vec<Vec<u8>>, String> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|p| std::fs::read(p).map_err(|e| format!("Could not read {p}: {e}")))
+        .map(|p| {
+            let name = std::path::Path::new(p)
+                .file_name()
+                .map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned());
+            std::fs::read(p)
+                .map(|bytes| (name, bytes))
+                .map_err(|e| format!("Could not read {p}: {e}"))
+        })
         .collect()
 }
 

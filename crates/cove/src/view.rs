@@ -39,6 +39,7 @@ pub enum Item {
     User {
         text: String,
         images: Vec<ImageId>,
+        files: Vec<cove_proto::FileRef>,
         /// When it was sent, in unix seconds; `None` when the event's time does not parse.
         at: Option<i64>,
     },
@@ -164,6 +165,7 @@ impl Transcript {
                     children.push(Item::User {
                         text,
                         images: Vec::new(),
+                        files: Vec::new(),
                         at,
                     });
                 }
@@ -297,7 +299,16 @@ impl Transcript {
 /// Adds one event's item to `items` (the top level, or a tool's children); `at` is the event's time.
 fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
     match kind {
-        EventKind::UserPrompt { text, images, .. } => items.push(Item::User { text, images, at }),
+        EventKind::UserPrompt {
+            text,
+            images,
+            files,
+        } => items.push(Item::User {
+            text,
+            images,
+            files,
+            at,
+        }),
         EventKind::Text { text } => match items.last_mut() {
             Some(Item::Assistant { markdown }) => markdown.push_str(&text),
             _ => items.push(Item::Assistant { markdown: text }),
@@ -530,6 +541,7 @@ mod tests {
                 Item::User {
                     text: "hi".into(),
                     images: vec![],
+                    files: vec![],
                     at: None
                 },
                 Item::Assistant {
@@ -699,6 +711,7 @@ mod tests {
                 Item::User {
                     text: "one".into(),
                     images: vec![],
+                    files: vec![],
                     at: None
                 },
                 Item::Assistant {
@@ -707,6 +720,7 @@ mod tests {
                 Item::User {
                     text: "two".into(),
                     images: vec![],
+                    files: vec![],
                     at: None
                 },
                 Item::Assistant {

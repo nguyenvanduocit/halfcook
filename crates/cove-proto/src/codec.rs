@@ -9,6 +9,8 @@ use crate::msg::{EventKind, SessionEvent};
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// Most raw bytes of files one message carries: [`MAX_MESSAGE`] less base64's growth and room for the rest.
 pub const FILE_BUDGET: usize = 12 * 1024 * 1024;
+/// Most files one message carries.
+pub const MAX_FILES: usize = 20;
 /// Largest string or JSON field kept in an event; longer ones are cut.
 pub const MAX_FIELD: usize = 1024 * 1024;
 

@@ -30,7 +30,7 @@ const ACCOUNT_RETRIES: u32 = 3;
 
 use crate::accounts::{AccountPool, Checkout, Lease};
 use crate::eventlog::EventLog;
-use crate::files::MAX_FILES_PER_PROMPT;
+use cove_proto::MAX_FILES;
 use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
 use crate::launcher::Launcher;
 use crate::mapping::{map_event, map_stopped_turn_end};
@@ -767,9 +767,9 @@ impl Actor {
         images: Vec<ImageInput>,
         files: &[FileInput],
     ) -> Result<(), SessionError> {
-        if files.len() > MAX_FILES_PER_PROMPT {
+        if files.len() > MAX_FILES {
             return Err(SessionError::InvalidFile(format!(
-                "{} files; at most {MAX_FILES_PER_PROMPT} per prompt",
+                "{} files; at most {MAX_FILES} per prompt",
                 files.len()
             )));
         }

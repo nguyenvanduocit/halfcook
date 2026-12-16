@@ -136,12 +136,16 @@ pub(crate) struct State {
 }
 
 /// A prompt the host did not get, all of it, and why.
+/// A file the user picked or pasted: its name and bytes.
+pub(crate) type Picked = (String, Vec<u8>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Undelivered {
     pub(crate) host: String,
     pub(crate) session: SessionId,
     pub(crate) text: String,
     pub(crate) images: Vec<ImageInput>,
+    pub(crate) files: Vec<cove_proto::FileInput>,
     pub(crate) error: String,
 }
 
@@ -163,6 +167,8 @@ pub(crate) struct Pane {
     pub(crate) composer: Signal<String>,
     /// Images waiting in the composer.
     pub(crate) attached: Signal<Vec<Attached>>,
+    /// Other files waiting in the composer.
+    pub(crate) attached_files: Signal<Vec<crate::attach_files::AttachedFile>>,
     /// Another session opened here: the transcript's next layout scrolls to its end.
     pub(crate) jump: Signal<bool>,
     /// A session was just created here: the composer takes the keyboard focus as it shows, then clears this.
@@ -185,6 +191,7 @@ impl Pane {
             loading_older: Signal::new(false),
             composer: Signal::new(String::new()),
             attached: Signal::new(Vec::new()),
+            attached_files: Signal::new(Vec::new()),
             jump: Signal::new(false),
             focus_composer: Signal::new(false),
             live: Signal::new(SessionLive::default()),
@@ -205,7 +212,8 @@ pub(crate) struct App {
     /// Talking to a host on this machine through `COVE_HOST_SOCKET` (no Tailscale).
     pub(crate) local: bool,
     /// Where images to attach go: the files the picker read on its own thread, or a pasted image.
-    pub(crate) picked: Sender<Result<Vec<Vec<u8>>, String>>,
+    /// Files the user picked or pasted, each with its name.
+    pub(crate) picked: Sender<Result<Vec<Picked>, String>>,
     /// The transcripts of sessions opened before, by (host, session id): shown at once when one is opened again,
     /// while its history is fetched anew.
     seen: Rc<std::cell::RefCell<BTreeMap<(String, String), Transcript>>>,
@@ -229,7 +237,7 @@ pub fn setup(
 /// Dark, in Claude Code web's greys: a #191919 page, a #1F1F1F sidebar, a #303030 composer, text at #EFEFEF and
 /// secondary text at #9C9C9C. Neutral greys with no pure black or white, and surfaces told apart by small steps of
 /// lightness rather than by borders.
-fn cove_theme() -> shadcn::Theme {
+pub(crate) fn cove_theme() -> shadcn::Theme {
     let grey = |rgb: u32| Color::hex(rgb).to_oklch();
     let mut theme = shadcn::Theme::default().scheme(shadcn::Scheme::Dark);
     let (text, secondary) = (grey(0xEFEFEF), grey(0x9C9C9C));
@@ -299,10 +307,14 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
     let next_image = Rc::new(Cell::new(0));
     let picked = {
         let next_image = Rc::clone(&next_image);
-        gui::mailbox(move |files: Result<Vec<Vec<u8>>, String>| match files {
+        gui::mailbox(move |files: Result<Vec<Picked>, String>| match files {
             Ok(files) => {
-                for bytes in files {
-                    conversation::add_image(s.pane, &next_image, &bytes);
+                for (name, bytes) in files {
+                    if crate::attach_images::media_type(&bytes).is_some() {
+                        conversation::add_image(s.pane, &next_image, &bytes);
+                    } else {
+                        conversation::add_file(s.pane, &next_image, name, bytes);
+                    }
                 }
             }
             Err(e) => fail(e),
@@ -427,6 +439,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             session,
             text,
             images,
+            files,
             error,
         } => {
             s.undelivered.set(Some(Undelivered {
@@ -434,6 +447,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 session,
                 text,
                 images,
+                files,
                 error,
             }));
         }
@@ -587,6 +601,12 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 });
             }
         }
+        Note::Saved { to, result } => match result {
+            Ok(()) => {
+                toast(Toast::new(ToastKind::Success, "File saved").description(to.display().to_string()));
+            }
+            Err(e) => fail(format!("Could not save {}: {e}", to.display())),
+        },
         Note::Image { image, shown } => s.images.update(|m| {
             m.insert(image.0, shown.map_or_else(Shot::Failed, Shot::Ready));
         }),
@@ -825,6 +845,7 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
         pane.older_done.set(false);
         pane.loading_older.set(false);
         pane.attached.set(Vec::new());
+        pane.attached_files.set(Vec::new());
         pane.live.set(SessionLive::default());
         pane.open.set(Some((host.clone(), session.clone())));
     });
@@ -1206,7 +1227,10 @@ mod tests {
         use cove_proto::{EventKind, SessionEvent};
         let session = SessionId("mock".into());
         let events = vec![
-            EventKind::UserPrompt { text: "spacing hơi lớn đó".into(), images: vec![cove_proto::ImageId("wide".into())], files: vec![] },
+            EventKind::UserPrompt { text: "spacing hơi lớn đó".into(), images: vec![cove_proto::ImageId("wide".into())], files: vec![
+                cove_proto::FileRef { id: cove_proto::FileId("a1".into()), name: "cove-host.log".into(), size: 482_311 },
+                cove_proto::FileRef { id: cove_proto::FileId("b2".into()), name: "metrics.json".into(), size: 2_140 },
+            ] },
             EventKind::Thinking { text: "Looking at the rows.".into() },
             EventKind::Text { text: "Mình sẽ mở Todo, **chuẩn hóa tiêu chí nghiệm thu** và bổ sung ví dụ.".into() },
             EventKind::ToolUse { id: "t1".into(), name: "Bash".into(), input: serde_json::json!({"command": "cargo check"}), server: false },
@@ -1280,6 +1304,19 @@ mod tests {
                 pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
                 pane.transcript.update(|old| *old = t);
                 pane.loaded.set(true);
+                pane.attached.set(vec![crate::attach_images::attach(&png, 0, 0).unwrap()]);
+                pane.attached_files.set(vec![
+                    crate::attach_files::AttachedFile {
+                        id: 1,
+                        name: "Cargo.toml".into(),
+                        bytes: vec![0; 1_204],
+                    },
+                    crate::attach_files::AttachedFile {
+                        id: 2,
+                        name: "a-very-long-file-name-from-the-build-output.txt".into(),
+                        bytes: vec![0; 3_400_000],
+                    },
+                ]);
                 root(app)
             })
             .into_element()

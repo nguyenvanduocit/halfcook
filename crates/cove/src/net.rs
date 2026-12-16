@@ -85,6 +85,14 @@ pub enum Cmd {
         session: SessionId,
         text: String,
         images: Vec<ImageInput>,
+        files: Vec<cove_proto::FileInput>,
+    },
+    /// Saves a file a sent prompt carried to `to` on this Mac; failures show as a toast.
+    SaveFile {
+        host: String,
+        session: SessionId,
+        file: cove_proto::FileId,
+        to: std::path::PathBuf,
     },
     /// List the host's projects and their sessions again (a project the UI does not know appeared).
     Refresh {
@@ -229,12 +237,18 @@ pub enum Note {
         image: ImageId,
         shown: Result<gui::ImageSource, String>,
     },
+    /// A sent file was saved to `to`, or why not.
+    Saved {
+        to: std::path::PathBuf,
+        result: Result<(), String>,
+    },
     /// A prompt that did not reach the host, and why.
     Undelivered {
         host: String,
         session: SessionId,
         text: String,
         images: Vec<ImageInput>,
+        files: Vec<cove_proto::FileInput>,
         error: String,
     },
     /// The host deleted the project.
@@ -715,6 +729,7 @@ impl Net {
             | Cmd::GetImage { host, .. }
             | Cmd::ReadImage { host, .. }
             | Cmd::Prompt { host, .. }
+            | Cmd::SaveFile { host, .. }
             | Cmd::DeleteProject { host, .. }
             | Cmd::Refresh { host }
             | Cmd::Send { host, .. }
@@ -934,6 +949,7 @@ impl Net {
                 session,
                 text,
                 images,
+                files,
                 ..
             } => {
                 tokio::spawn(async move {
@@ -941,7 +957,7 @@ impl Net {
                         session: session.clone(),
                         text: text.clone(),
                         images: images.clone(),
-                        files: vec![],
+                        files: files.clone(),
                     };
                     if let Err(e) = r.call(req).await {
                         notify(Note::Undelivered {
@@ -949,9 +965,26 @@ impl Net {
                             session,
                             text,
                             images,
+                            files,
                             error: e.to_string(),
                         });
                     }
+                });
+            }
+            Cmd::SaveFile {
+                session, file, to, ..
+            } => {
+                tokio::spawn(async move {
+                    let saved = match r.call(Request::GetFile { session, file }).await {
+                        Ok(Response::File { data_base64, .. }) => {
+                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64)
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| std::fs::write(&to, bytes).map_err(|e| e.to_string()))
+                        }
+                        Ok(other) => Err(format!("unexpected answer: {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    notify(Note::Saved { to, result: saved });
                 });
             }
             Cmd::Refresh { .. } => {

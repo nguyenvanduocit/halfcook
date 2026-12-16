@@ -284,12 +284,13 @@ pub(crate) fn turn_text(turn: &Turn) -> String {
         .join("\n\n")
 }
 
-/// Whether a prompt carries images: it cannot be sent again as it was, a transcript image id is no upload.
-pub(crate) fn has_images(turn: &Turn) -> bool {
+/// Whether a prompt carries images or files: it cannot be sent again as it was, a transcript id is no upload.
+pub(crate) fn has_attachments(turn: &Turn) -> bool {
     turn.parts.iter().any(|p| match p {
-        Part::One { item, .. } => {
-            matches!(item.as_ref(), Item::User { images, .. } if !images.is_empty())
-        }
+        Part::One { item, .. } => matches!(
+            item.as_ref(),
+            Item::User { images, files, .. } if !images.is_empty() || !files.is_empty()
+        ),
         Part::Run { .. } => false,
     })
 }
@@ -470,6 +471,7 @@ mod tests {
             Item::User {
                 text: "go".into(),
                 images: vec![],
+                files: vec![],
                 at: Some(100),
             },
             thought(),

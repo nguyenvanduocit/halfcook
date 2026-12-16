@@ -14,6 +14,7 @@ use crate::app::{
     new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
     title_row_height,
 };
+use crate::attach_files;
 use crate::attach_images::{self, Attached};
 use crate::chat::{self, ChatActions, ChatProps, Side, Slot};
 use crate::chat_parts::{self, Role, Turn};
@@ -292,10 +293,23 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
             .into_iter()
             .map(|a| a.input)
             .collect();
+        let files: Vec<_> = pane
+            .attached_files
+            .get_untracked()
+            .into_iter()
+            .map(attach_files::AttachedFile::into_input)
+            .collect();
         let Some((host, session)) = pane.open.get_untracked() else {
             return false;
         };
-        if text.is_empty() && images.is_empty() {
+        if text.is_empty() && images.is_empty() && files.is_empty() {
+            return false;
+        }
+        if !files.is_empty() && !pane.live.with_untracked(|l| l.can_attach_files) {
+            toast(
+                Toast::new(ToastKind::Warning, "Files not sent")
+                    .description("This host is too old for file attachments. Update cove-host."),
+            );
             return false;
         }
         send_prompt(
@@ -305,13 +319,16 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
                 session,
                 text,
                 images,
+                files,
                 error: String::new(),
             },
         );
         pane.attached.set(Vec::new());
+        pane.attached_files.set(Vec::new());
         true
     };
-    // Retry sends a text prompt again; a transcript image id is no upload, so a prompt with images is not retried.
+    // Retry sends a text prompt again; a transcript image or file id is no upload, so a prompt with either is not
+    // retried.
     let retry = move |answer: String| {
         let Some((host, session)) = pane.open.get_untracked() else {
             return;
@@ -323,7 +340,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
                 [prompt, reply] if reply.key == answer && prompt.role == Role::User => Some(prompt),
                 _ => None,
             })
-            .filter(|p| !chat_parts::has_images(p));
+            .filter(|p| !chat_parts::has_attachments(p));
         if let Some(prompt) = prompt {
             send_prompt(
                 &retry_app,
@@ -332,6 +349,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
                     session,
                     text: chat_parts::turn_text(prompt),
                     images: Vec::new(),
+                    files: Vec::new(),
                     error: String::new(),
                 },
             );
@@ -452,7 +470,9 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         banner,
         settings,
         attachments,
-        has_attachments: Rc::new(move || !pane.attached.with(Vec::is_empty)),
+        has_attachments: Rc::new(move || {
+            !pane.attached.with(Vec::is_empty) || !pane.attached_files.with(Vec::is_empty)
+        }),
         focus_request: pane.focus_composer,
         side_panel: side,
         // An agent the user opened shows even in a narrow page; the details wait for room beside the thread.
@@ -502,6 +522,31 @@ pub(crate) fn add_image(s: Pane, next: &Cell<u64>, bytes: &[u8]) {
     }
 }
 
+/// Adds file `bytes`, named `name`, to the composer, or says why not.
+pub(crate) fn add_file(s: Pane, next: &Cell<u64>, name: String, bytes: Vec<u8>) {
+    let (count, total) = s
+        .attached_files
+        .with_untracked(|v| (v.len(), v.iter().map(|f| f.bytes.len()).sum::<usize>()));
+    let refused = if count >= cove_proto::MAX_FILES {
+        Some(format!("At most {} files per prompt.", cove_proto::MAX_FILES))
+    } else if total.saturating_add(bytes.len()) > cove_proto::FILE_BUDGET {
+        Some(format!(
+            "Files of one prompt are at most {} together.",
+            attach_files::human_size(cove_proto::FILE_BUDGET as u64)
+        ))
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        toast(Toast::new(ToastKind::Warning, "File not attached").description(why));
+        return;
+    }
+    let id = next.get();
+    next.set(id.wrapping_add(1));
+    s.attached_files
+        .update(|v| v.push(attach_files::AttachedFile { id, name, bytes }));
+}
+
 /// Opens the file chooser on its own thread; what it reads comes back through `app.picked`.
 fn pick_images(app: &App) {
     let picked = app.picked.clone();
@@ -521,7 +566,7 @@ fn paste_image(app: &App) -> bool {
     match attach_images::clipboard_png() {
         Ok(Some(png)) => {
             // The window closed: nothing to attach to.
-            let _ = app.picked.send(Ok(vec![png]));
+            let _ = app.picked.send(Ok(vec![("pasted.png".to_owned(), png)]));
             true
         }
         Ok(None) => false,
@@ -532,8 +577,45 @@ fn paste_image(app: &App) -> bool {
     }
 }
 
-/// The composer's images, each with a remove button.
+/// The composer's files, then its images, each with a remove button.
 fn attachment_tray(s: Pane) -> Element {
+    column(8.0)
+        .child(show(
+            move || !s.attached_files.with(Vec::is_empty),
+            move || file_chips(s),
+        ))
+        .child(show(move || !s.attached.with(Vec::is_empty), move || image_thumbs(s)))
+        .into_element()
+}
+
+/// The composer's files as chips in one row, wrapping onto more lines when they do not fit.
+fn file_chips(s: Pane) -> Element {
+    dynamic_view(
+        move || s.attached_files.get(),
+        move |files: &Vec<attach_files::AttachedFile>| {
+            let mut r = row(6.0).flex_wrap(true).width(pct(100.0));
+            for f in files {
+                let id = f.id;
+                r = r.child(attach_files::chip(
+                    &f.name,
+                    f.size(),
+                    button(ButtonVariant::Ghost, ButtonSize::IconXs)
+                        .aria_label("Remove file")
+                        .child(icon(Icon::X).size(12.0))
+                        .on_click(move |_| {
+                            s.attached_files.update(|v| v.retain(|x| x.id != id));
+                        })
+                        .into_element(),
+                ));
+            }
+            r.into_element()
+        },
+    )
+    .into_element()
+}
+
+/// The composer's images as thumbnails.
+fn image_thumbs(s: Pane) -> Element {
     row(8.0)
         .flex_wrap(true)
         .child(each(
@@ -578,6 +660,7 @@ pub(crate) fn send_prompt(app: &App, p: Undelivered) {
                 session: p.session,
                 text: p.text,
                 images: p.images,
+                files: p.files,
             },
         );
     } else {

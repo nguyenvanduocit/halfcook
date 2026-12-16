@@ -83,6 +83,7 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
                 let asked = Item::User {
                     text: input["prompt"].as_str().unwrap_or_default().to_owned(),
                     images: Vec::new(),
+                    files: vec![],
                     at: *at,
                 };
                 let items: Vec<Item> = std::iter::once(asked).chain(children.iter().cloned()).collect();
@@ -110,6 +111,7 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
                 session,
                 text: forward_prompt(&agent, &words),
                 images: Vec::new(),
+                files: Vec::new(),
                 error: String::new(),
             },
         );

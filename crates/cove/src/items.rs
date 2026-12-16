@@ -89,7 +89,10 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
     let t = theme();
     match item {
         Item::User {
-            text: body, images, ..
+            text: body,
+            images,
+            files,
+            ..
         } => {
             let end = BubbleProps::default()
                 .variant(BubbleVariant::Secondary)
@@ -101,10 +104,15 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
                     } else {
                         c.child(bubble(end, text(body.clone()).line_height(21.0)))
                     };
-                    if images.is_empty() {
+                    let c = if images.is_empty() {
                         c
                     } else {
                         c.child(sent_images(cx.app.s, images))
+                    };
+                    if files.is_empty() {
+                        c
+                    } else {
+                        c.child(sent_files(cx, files))
                     }
                 })
             })
@@ -224,6 +232,56 @@ fn sent_images(s: State, ids: &[ImageId]) -> Div {
         ));
     }
     r
+}
+
+/// The files a sent prompt carried, as chips; clicking one asks where to save it on this Mac.
+fn sent_files(cx: &Cx, files: &[cove_proto::FileRef]) -> Div {
+    let mut r = row(6.0)
+        .flex_wrap(true)
+        .width(pct(100.0))
+        .justify_content(Justify::End);
+    for f in files {
+        let (app, f) = (cx.app.clone(), f.clone());
+        let chip = crate::attach_files::chip(&f.name, f.size, Element::Empty);
+        r = r.child(
+            div()
+                .aria_label(format!("Save {}", f.name))
+                .cursor(Cursor::Pointer)
+                .child(chip)
+                .on_click(move |_| save_file(&app, &f)),
+        );
+    }
+    r
+}
+
+/// Asks where to save `f` (macOS's `choose file name`, off the UI thread), then has the host send it there.
+fn save_file(app: &App, f: &cove_proto::FileRef) {
+    let Some((host, session)) = app.s.pane.open.get_untracked() else {
+        return;
+    };
+    let (file, name, app) = (f.id.clone(), f.name.clone(), app.clone());
+    let chosen = gui::mailbox(move |to: Result<Option<std::path::PathBuf>, String>| match to {
+        Ok(Some(to)) => send(
+            &app,
+            Cmd::SaveFile {
+                host: host.clone(),
+                session: session.clone(),
+                file: file.clone(),
+                to,
+            },
+        ),
+        Ok(None) => {}
+        Err(e) => crate::app::fail(e),
+    });
+    let spawned = std::thread::Builder::new()
+        .name("file-saver".to_owned())
+        .spawn(move || {
+            // The window closed: nothing to save for.
+            let _ = chosen.send(crate::attach_files::choose_save_path(&name));
+        });
+    if let Err(e) = spawned {
+        crate::app::fail(format!("Could not open the save dialog: {e}"));
+    }
 }
 
 /// An image a reply names: an http(s) URL this app downloads, or a file on the session's host (absolute,

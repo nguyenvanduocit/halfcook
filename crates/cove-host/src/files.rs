@@ -3,14 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use cove_proto::{FILE_BUDGET, FileId, FileInput, FileRef, SessionId};
+use cove_proto::{FILE_BUDGET, FileId, FileInput, FileRef, MAX_FILES, SessionId};
 use sha2::{Digest as _, Sha256};
 
 use crate::agents::AgentError;
 use crate::store::StoreError;
 
-/// Most files in one prompt.
-pub const MAX_FILES_PER_PROMPT: usize = 20;
 /// Longest file name kept, in characters.
 const MAX_NAME: usize = 120;
 /// Hex digits of the content hash that name a file's folder.
@@ -133,9 +131,9 @@ pub fn attached_block(attached: &[(PathBuf, u64)]) -> String {
 pub fn read_attachments(paths: &[String]) -> Result<Vec<FileInput>, AgentError> {
     let mut total: usize = 0;
     let mut out = Vec::with_capacity(paths.len());
-    if paths.len() > MAX_FILES_PER_PROMPT {
+    if paths.len() > MAX_FILES {
         return Err(AgentError::BadInput(format!(
-            "{} files; at most {MAX_FILES_PER_PROMPT} per message",
+            "{} files; at most {MAX_FILES} per message",
             paths.len()
         )));
     }
