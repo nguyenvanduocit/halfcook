@@ -1270,8 +1270,8 @@ mod tests {
             EventKind::ToolResult { tool_use_id: "t1".into(), content: serde_json::json!("ok"), is_error: false, structured: None },
             EventKind::Thinking { text: "It compiles.".into() },
             EventKind::Text { text: "A peer session is blocked on my in-progress wiring so it compiles, then message them, which wraps onto a second line.".into() },
-            EventKind::ToolUse { id: "t2".into(), name: "Read".into(), input: serde_json::json!({"file_path": "a.rs"}), server: false },
-            EventKind::ToolResult { tool_use_id: "t2".into(), content: serde_json::json!("ok"), is_error: false, structured: None },
+            EventKind::ToolUse { id: "t2".into(), name: "Read".into(), input: serde_json::json!({"file_path": "/tmp/shot.png"}), server: false },
+            EventKind::ToolResult { tool_use_id: "t2".into(), content: serde_json::json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "mock"}}]), is_error: false, structured: None },
             EventKind::Text { text: "The whole client compiles now:\n\n![the build](shots/wide.png)\n\nand ![a missing one](https://example.invalid/x.png) after.".into() },
             EventKind::Done { cost_usd: Some(10.8576) },
             EventKind::UserPrompt { text: "dọn build rồi chạy lại".into(), images: vec![], files: vec![] },
@@ -1320,6 +1320,7 @@ mod tests {
                 );
                 app.s.images.update(|m| {
                     m.insert("wide".into(), Shot::Ready(sent));
+                    m.insert("tool/t2/image/0".into(), Shot::Ready(replied.clone()));
                     m.insert(format!("{}\n{}\nshots/wide.png", crate::net::THIS_MAC, session.0), Shot::Ready(replied));
                 });
                 let mut t = Transcript::default();

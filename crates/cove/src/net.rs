@@ -90,6 +90,8 @@ pub enum Cmd {
     },
     /// An http(s) image a reply shows, downloaded by this app; answered with `Note::Image` under `key`.
     FetchImage { url: String, key: String },
+    /// An image a tool result carries (base64), decoded off the UI thread; answered with `Note::Image` under `key`.
+    DecodeImage { data_base64: String, key: String },
     /// A prompt; when it is not delivered the UI hears `Note::Undelivered` with all of it, to offer a retry.
     Prompt {
         host: String,
@@ -255,7 +257,7 @@ pub enum Note {
         session: SessionId,
         processes: Result<SessionProcesses, String>,
     },
-    /// The answer to `GetImage`, `ReadImage` or `FetchImage`, decoded for display.
+    /// The answer to `GetImage`, `ReadImage`, `FetchImage` or `DecodeImage`, decoded for display.
     Image {
         image: ImageId,
         shown: Result<gui::ImageSource, String>,
@@ -736,6 +738,17 @@ impl Net {
             });
             return;
         }
+        if let Cmd::DecodeImage { data_base64, key } = cmd {
+            let notify = self.notify.clone();
+            tokio::task::spawn_blocking(move || {
+                let shown = crate::attach_images::shown(&data_base64, crate::attach_images::REPLY);
+                notify(Note::Image {
+                    image: ImageId(key),
+                    shown,
+                });
+            });
+            return;
+        }
         if let Cmd::Close { host, session } = &cmd {
             if let Some(stream) = self.attached.remove(&(host.clone(), session.0.clone())) {
                 stream.abort();
@@ -760,7 +773,7 @@ impl Net {
             | Cmd::Send { host, .. }
             | Cmd::SaveModels { host, .. }
             | Cmd::ScanModels { host } => host,
-            Cmd::SyncAccounts | Cmd::FetchImage { .. } => return,
+            Cmd::SyncAccounts | Cmd::FetchImage { .. } | Cmd::DecodeImage { .. } => return,
         }
         .clone();
         let Some(r) = self.hosts.get(&host).cloned() else {
@@ -771,7 +784,8 @@ impl Net {
         match cmd {
             Cmd::Close { .. }
             | Cmd::SyncAccounts
-            | Cmd::FetchImage { .. } => {}
+            | Cmd::FetchImage { .. }
+            | Cmd::DecodeImage { .. } => {}
             Cmd::CreateProject {
                 name,
                 path,

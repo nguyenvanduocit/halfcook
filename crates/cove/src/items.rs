@@ -331,7 +331,40 @@ fn reply_picture(cx: &Cx, src: &str, alt: &str) -> Element {
             );
         }
     });
-    let s = cx.app.s;
+    shot_view(cx.app.s, key, label)
+}
+
+/// The images a tool result carries, decoded once they show; `key` names the tool call.
+fn result_pictures(cx: &Cx, key: &str, images: &[&str]) -> Div {
+    let mut col = column(8.0);
+    for (i, data) in images.iter().enumerate() {
+        let key = format!("{key}/image/{i}");
+        let (app, wanted, data) = (cx.app.clone(), key.clone(), (*data).to_owned());
+        gui::on_mounted(move || {
+            let mut missing = false;
+            app.s.images.update(|m| {
+                if !m.contains_key(&wanted) {
+                    m.insert(wanted.clone(), Shot::Loading);
+                    missing = true;
+                }
+            });
+            if missing {
+                send(
+                    &app,
+                    Cmd::DecodeImage {
+                        data_base64: data,
+                        key: wanted,
+                    },
+                );
+            }
+        });
+        col = col.child(shot_view(cx.app.s, key, "image".to_owned()));
+    }
+    col
+}
+
+/// The image under `key` in the image cache, at most 320 pixels high; `label` names it when it cannot show.
+fn shot_view(s: State, key: String, label: String) -> Element {
     dynamic_view(
         move || s.images.with(|m| m.get(&key).cloned()),
         move |shot: &Option<Shot>| {
@@ -727,11 +760,18 @@ fn tool_body(
     let mut col = column(0.0).child(section(input));
     if let Some(r) = result {
         let shown = present::cut(&present::result_text(&r.content), MAX_TOOL_TEXT);
-        let out = tool_text(&shown).text_color(if r.is_error {
-            t.destructive
-        } else {
-            t.muted_foreground
-        });
+        let images = present::result_images(&r.content);
+        let mut out = column(8.0);
+        if !shown.trim().is_empty() || images.is_empty() {
+            out = out.child(tool_text(&shown).text_color(if r.is_error {
+                t.destructive
+            } else {
+                t.muted_foreground
+            }));
+        }
+        if !images.is_empty() {
+            out = out.child(result_pictures(cx, key, &images));
+        }
         col = col.child(section(out).border_top(1.0).border_color(t.border));
     }
     if !children.is_empty() {

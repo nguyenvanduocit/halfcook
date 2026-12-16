@@ -143,13 +143,15 @@ pub fn tool_input_text(name: &str, input: &Value) -> String {
     }
 }
 
-/// A tool result's text: a string, or the text blocks of a content array, else the JSON.
+/// A tool result's text: a string, or the text blocks of a content array (other blocks as JSON, images left
+/// to [`result_images`]), else the JSON.
 #[must_use]
 pub fn result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
+            .filter(|b| image_data(b).is_none())
             .map(|b| {
                 b.get("text")
                     .and_then(Value::as_str)
@@ -160,6 +162,30 @@ pub fn result_text(content: &Value) -> String {
         Value::Null => String::new(),
         other => serde_json::to_string_pretty(other).unwrap_or_default(),
     }
+}
+
+/// The base64 data of each image block in a tool result's content array, in order.
+#[must_use]
+pub fn result_images(content: &Value) -> Vec<&str> {
+    content
+        .as_array()
+        .map(|blocks| blocks.iter().filter_map(image_data).collect())
+        .unwrap_or_default()
+}
+
+/// A content block's image data: `{"type": "image", "source": {"type": "base64", "data": ...}}`.
+fn image_data(block: &Value) -> Option<&str> {
+    let source = block
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|t| *t == "image")
+        .and_then(|_| block.get("source"))?;
+    source
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|t| *t == "base64")
+        .and_then(|_| source.get("data"))
+        .and_then(Value::as_str)
 }
 
 /// What the user can do about an error, by kind.
@@ -584,6 +610,14 @@ mod tests {
         assert_eq!(
             result_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
             "a\nb"
+        );
+        let read_png = json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}},
+            {"type": "text", "text": "a screenshot"}
+        ]);
+        assert_eq!(
+            (result_text(&read_png), result_images(&read_png)),
+            ("a screenshot".to_owned(), vec!["iVBO"])
         );
         assert_eq!(mode_of("acceptEdits"), Some(PermissionMode::AcceptEdits));
         assert_eq!(
