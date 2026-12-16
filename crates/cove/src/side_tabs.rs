@@ -33,14 +33,14 @@ const FIXED: [(SideTab, Icon, &str, &str); 4] = [
 /// A session, as the pane names it: its host and id.
 type SessionKey = (String, cove_proto::SessionId);
 
-/// The view the panel shows and each session's agents in the bar. The panel keeps its view across sessions;
-/// only an agent stays with its session: in another session the panel shows the fixed view used before it.
+/// Each session's view in the panel and agents in the bar. A session the user has not set a view in yet shows
+/// the fixed view chosen last in any session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SideTabs {
-    /// `None` while the panel is closed.
-    shown: Option<SideTab>,
-    /// The fixed view the panel showed last, for a session without the shown agent.
-    last_fixed: SideTab,
+    /// A session's view; `None`: its panel is closed.
+    views: BTreeMap<SessionKey, Option<SideTab>>,
+    /// The view of a session without one of its own: the last fixed view chosen, `None` after the panel closed.
+    fallback: Option<SideTab>,
     agents: BTreeMap<SessionKey, Vec<String>>,
 }
 
@@ -48,8 +48,8 @@ impl Default for SideTabs {
     /// Open, on the session's details.
     fn default() -> Self {
         SideTabs {
-            shown: Some(SideTab::Details),
-            last_fixed: SideTab::Details,
+            views: BTreeMap::new(),
+            fallback: Some(SideTab::Details),
             agents: BTreeMap::new(),
         }
     }
@@ -58,10 +58,10 @@ impl Default for SideTabs {
 impl SideTabs {
     /// The view the panel shows in `session`; `None` while it is closed.
     pub(crate) fn shown(&self, session: Option<&SessionKey>) -> Option<&SideTab> {
-        match &self.shown {
-            Some(SideTab::Agent(id)) if !self.agents(session).contains(id) => Some(&self.last_fixed),
-            shown => shown.as_ref(),
-        }
+        session
+            .and_then(|k| self.views.get(k))
+            .unwrap_or(&self.fallback)
+            .as_ref()
     }
 
     /// The tool calls of `session`'s agents in the bar, in the order they were opened.
@@ -71,28 +71,34 @@ impl SideTabs {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Opens the panel on `tab`. An agent shows only in a session it was added to.
-    pub(crate) fn open(&mut self, tab: SideTab) {
-        if !matches!(tab, SideTab::Agent(_)) {
-            self.last_fixed = tab.clone();
+    /// Shows `view` (`None`: closes the panel) in `session`; a fixed view or a closed panel also becomes what a
+    /// session without a view of its own shows.
+    fn set(&mut self, session: Option<&SessionKey>, view: Option<SideTab>) {
+        if !matches!(view, Some(SideTab::Agent(_))) {
+            self.fallback = view.clone();
         }
-        self.shown = Some(tab);
+        if let Some(k) = session {
+            self.views.insert(k.clone(), view);
+        }
     }
 
-    /// Adds the agent of tool call `id` to `session`'s bar unless it is there already.
-    pub(crate) fn add_agent(&mut self, session: SessionKey, id: String) {
-        let agents = self.agents.entry(session).or_default();
-        if !agents.contains(&id) {
-            agents.push(id);
+    /// Opens the panel on `tab` in `session`, adding an agent to the session's bar unless it is there already.
+    pub(crate) fn open(&mut self, session: Option<&SessionKey>, tab: SideTab) {
+        if let (Some(k), SideTab::Agent(id)) = (session, &tab) {
+            let agents = self.agents.entry(k.clone()).or_default();
+            if !agents.contains(id) {
+                agents.push(id.clone());
+            }
         }
+        self.set(session, Some(tab));
     }
 
     /// A click on `tab`'s icon in `session`: opens the panel on it, or closes the panel when it shows it already.
     pub(crate) fn toggle(&mut self, session: Option<&SessionKey>, tab: SideTab) {
         if self.shown(session) == Some(&tab) {
-            self.shown = None;
+            self.set(session, None);
         } else {
-            self.open(tab);
+            self.open(session, tab);
         }
     }
 
@@ -101,8 +107,8 @@ impl SideTabs {
         if let Some(agents) = session.and_then(|k| self.agents.get_mut(k)) {
             agents.retain(|a| a != id);
         }
-        if matches!(&self.shown, Some(SideTab::Agent(a)) if a == id) {
-            self.shown = None;
+        if matches!(self.shown(session), Some(SideTab::Agent(a)) if a == id) {
+            self.set(session, None);
         }
     }
 }
@@ -110,12 +116,8 @@ impl SideTabs {
 /// Opens the agent of tool call `tool_id` in the panel, adding it to the open session's bar.
 pub(crate) fn open_agent(pane: Pane, tool_id: String) {
     let session = pane.open.get_untracked();
-    pane.side.update(|s| {
-        if let Some(session) = session {
-            s.add_agent(session, tool_id.clone());
-        }
-        s.open(SideTab::Agent(tool_id));
-    });
+    pane.side
+        .update(|s| s.open(session.as_ref(), SideTab::Agent(tool_id)));
 }
 
 /// The view `pane`'s panel shows for its open session; `None` while it is closed. Tracks both.
@@ -328,29 +330,29 @@ mod tests {
     use super::{SideTab, SideTabs};
 
     #[test]
-    fn the_view_stays_across_sessions_and_agents_stay_with_theirs() {
+    fn each_session_keeps_its_view_and_agents() {
         let a = ("mac".to_owned(), SessionId("a".into()));
         let b = ("mac".to_owned(), SessionId("b".into()));
+        let c = ("mac".to_owned(), SessionId("c".into()));
         let mut s = SideTabs::default();
         assert_eq!(s.shown(Some(&a)), Some(&SideTab::Details));
 
-        s.toggle(Some(&a), SideTab::Details);
-        assert_eq!(s.shown(Some(&a)), None, "a click on the shown view's icon closes the panel");
         s.toggle(Some(&a), SideTab::Context);
-        assert_eq!(s.shown(Some(&b)), Some(&SideTab::Context), "the view stays in another session");
+        s.toggle(Some(&b), SideTab::Tasks);
+        assert_eq!(s.shown(Some(&a)), Some(&SideTab::Context), "a keeps its view");
+        assert_eq!(s.shown(Some(&b)), Some(&SideTab::Tasks));
+        assert_eq!(s.shown(Some(&c)), Some(&SideTab::Tasks), "a new session: the view chosen last");
+
+        s.toggle(Some(&b), SideTab::Tasks);
+        assert_eq!(s.shown(Some(&b)), None, "a click on the shown view's icon closes the panel");
+        assert_eq!(s.shown(Some(&a)), Some(&SideTab::Context), "only in that session");
 
         let agent = SideTab::Agent("t1".into());
-        s.add_agent(a.clone(), "t1".into());
-        s.add_agent(a.clone(), "t1".into());
-        s.open(agent.clone());
+        s.open(Some(&a), agent.clone());
+        s.open(Some(&a), agent.clone());
         assert_eq!(s.agents(Some(&a)), ["t1"], "an agent joins its session's bar once");
         assert!(s.agents(Some(&b)).is_empty());
-        assert_eq!(
-            s.shown(Some(&b)),
-            Some(&SideTab::Context),
-            "another session shows the fixed view used before the agent"
-        );
-        assert_eq!(s.shown(Some(&a)), Some(&agent), "back in its session, the agent again");
+        assert_eq!(s.shown(Some(&c)), None, "an agent never becomes another session's view");
 
         s.remove_agent(Some(&a), "t1");
         assert!(s.agents(Some(&a)).is_empty());

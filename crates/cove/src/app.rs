@@ -1459,9 +1459,10 @@ mod tests {
                 pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
                 pane.transcript.update(|old| *old = t);
                 pane.loaded.set(true);
+                let at = pane.open.get_untracked();
                 pane.side.update(|s| {
-                    s.open(crate::side_tabs::SideTab::Context);
-                    s.open(crate::side_tabs::SideTab::Tasks);
+                    s.open(at.as_ref(), crate::side_tabs::SideTab::Context);
+                    s.open(at.as_ref(), crate::side_tabs::SideTab::Tasks);
                 });
                 crate::side_tabs::open_agent(pane, "agent1".into());
                 pane.context_detail.set(Some(Ok(mock_context())));
