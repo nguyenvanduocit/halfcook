@@ -124,6 +124,25 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
     cut(text.lines().next().unwrap_or_default(), 100)
 }
 
+/// A tool call's input as it reads in its card: a shell command as written, else one `key: value` line per field.
+#[must_use]
+pub fn tool_input_text(name: &str, input: &Value) -> String {
+    if let ("Bash", Some(command)) = (name, input.get("command").and_then(Value::as_str)) {
+        return command.to_owned();
+    }
+    match input.as_object() {
+        Some(fields) => fields
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("{k}: {s}"),
+                other => format!("{k}: {other}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => serde_json::to_string_pretty(input).unwrap_or_default(),
+    }
+}
+
 /// A tool result's text: a string, or the text blocks of a content array, else the JSON.
 #[must_use]
 pub fn result_text(content: &Value) -> String {
@@ -190,7 +209,12 @@ pub fn mode_of(value: &str) -> Option<PermissionMode> {
 
 /// Models as the model select lists them: select value, label. The values are `claude --model` aliases, which
 /// follow each family's newest model; `default` leaves the choice to Claude.
-pub const MODELS: [(&str, &str); 4] = [("default", "Default model"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+pub const MODELS: [(&str, &str); 4] = [
+    ("default", "Default model"),
+    ("opus", "Opus"),
+    ("sonnet", "Sonnet"),
+    ("haiku", "Haiku"),
+];
 
 /// The select value naming `model`.
 #[must_use]
@@ -207,23 +231,29 @@ pub fn model_of(value: &str) -> Option<String> {
 /// Effort levels as the effort select lists them: select value, label.
 pub const EFFORTS: [(Option<Effort>, &str, &str); 6] = [
     (None, "default", "Default effort"),
-    (Some(Effort::Low), "low", "Low effort"),
-    (Some(Effort::Medium), "medium", "Medium effort"),
-    (Some(Effort::High), "high", "High effort"),
-    (Some(Effort::Xhigh), "xhigh", "Extra high effort"),
-    (Some(Effort::Max), "max", "Max effort"),
+    (Some(Effort::Low), "low", "Low"),
+    (Some(Effort::Medium), "medium", "Medium"),
+    (Some(Effort::High), "high", "High"),
+    (Some(Effort::Xhigh), "xhigh", "Extra high"),
+    (Some(Effort::Max), "max", "Max"),
 ];
 
 /// The select value naming `effort`.
 #[must_use]
 pub fn effort_value(effort: Option<Effort>) -> &'static str {
-    EFFORTS.iter().find(|(e, _, _)| *e == effort).map_or("default", |(_, v, _)| v)
+    EFFORTS
+        .iter()
+        .find(|(e, _, _)| *e == effort)
+        .map_or("default", |(_, v, _)| v)
 }
 
 /// The effort a select value names: `Some(None)` is Claude's default, `None` an unknown value.
 #[must_use]
 pub fn effort_of(value: &str) -> Option<Option<Effort>> {
-    EFFORTS.iter().find(|(_, v, _)| *v == value).map(|(e, _, _)| *e)
+    EFFORTS
+        .iter()
+        .find(|(_, v, _)| *v == value)
+        .map(|(e, _, _)| *e)
 }
 
 /// The client's Tailscale node name for a machine name: `cove-<machine>`, lowercased, other characters as `-`.
@@ -358,13 +388,21 @@ pub fn crumbs(path: &str) -> Vec<(String, String)> {
 pub fn clean_path(path: &str) -> &str {
     let path = path.trim();
     let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() && path.starts_with('/') { "/" } else { trimmed }
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
 }
 
 /// Whether `path` is `root` or inside it.
 #[must_use]
 pub fn within(path: &str, root: &str) -> bool {
-    path == root || root == "/" && path.starts_with('/') || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+    path == root
+        || root == "/" && path.starts_with('/')
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The folders the picker's columns list, left to right: `root`, then each folder down to `selected`, which lists
@@ -377,7 +415,11 @@ pub fn column_paths(root: &str, selected: &str) -> Vec<String> {
     }
     let base = if within(selected, root) { root } else { "/" };
     let mut out = vec![base.to_owned()];
-    let rest = if base == "/" { selected } else { &selected[base.len()..] };
+    let rest = if base == "/" {
+        selected
+    } else {
+        &selected[base.len()..]
+    };
     let mut at = base.to_owned();
     for part in rest.split('/').filter(|p| !p.is_empty()) {
         at = child_path(&at, part);
@@ -399,12 +441,18 @@ pub enum Step {
 /// [`column_paths`]), given the sub-folders `listed` knows of a folder: Up and Down move among the folder's
 /// siblings, Right into its first sub-folder, Left to its parent. `None`: nowhere to go.
 #[must_use]
-pub fn step<'a>(chain: &[String], listed: impl Fn(&str) -> Option<&'a [String]>, step: Step) -> Option<String> {
+pub fn step<'a>(
+    chain: &[String],
+    listed: impl Fn(&str) -> Option<&'a [String]>,
+    step: Step,
+) -> Option<String> {
     let picked = chain.last()?;
     let first_child = || listed(picked)?.first().map(|f| child_path(picked, f));
     let Some(parent) = chain.len().checked_sub(2).and_then(|i| chain.get(i)) else {
         // The first column's folder itself: only into it.
-        return matches!(step, Step::Down | Step::Right).then(first_child).flatten();
+        return matches!(step, Step::Down | Step::Right)
+            .then(first_child)
+            .flatten();
     };
     let siblings = || listed(parent);
     let at = || siblings()?.iter().position(|f| *f == folder_name(picked));
@@ -486,8 +534,14 @@ mod tests {
             "a\nb"
         );
         assert_eq!(mode_of("acceptEdits"), Some(PermissionMode::AcceptEdits));
-        assert_eq!((model_of("default"), model_of("opus"), model_value(None)), (None, Some("opus".to_owned()), "default".to_owned()));
-        assert_eq!((effort_of("xhigh"), effort_of("default"), effort_of("huge")), (Some(Some(Effort::Xhigh)), Some(None), None));
+        assert_eq!(
+            (model_of("default"), model_of("opus"), model_value(None)),
+            (None, Some("opus".to_owned()), "default".to_owned())
+        );
+        assert_eq!(
+            (effort_of("xhigh"), effort_of("default"), effort_of("huge")),
+            (Some(Some(Effort::Xhigh)), Some(None), None)
+        );
     }
 
     #[test]
