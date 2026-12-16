@@ -244,6 +244,10 @@ pub fn setup(
     }
 }
 
+/// The page's grey (#191919), also what the window shows where no frame has drawn yet, such as the strip a resize
+/// uncovers before the frame at the new size arrives (`main.rs`).
+pub(crate) const PAGE_GREY: u32 = 0x191919;
+
 /// Dark, in Claude Code web's greys: a #191919 page, a #1F1F1F sidebar, a #303030 composer, text at #EFEFEF and
 /// secondary text at #9C9C9C. Neutral greys with no pure black or white, and surfaces told apart by small steps of
 /// lightness rather than by borders.
@@ -254,7 +258,7 @@ pub(crate) fn cove_theme() -> shadcn::Theme {
     theme.colors.dark = theme
         .colors
         .dark
-        .background(grey(0x191919))
+        .background(grey(PAGE_GREY))
         .foreground(text)
         .card(grey(0x303030))
         .card_foreground(text)

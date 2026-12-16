@@ -57,7 +57,13 @@ fn main() -> std::process::ExitCode {
         shadcn::telemetry::Telemetry::start(shadcn::telemetry::Config::for_app(gui::field::app!()));
     // The app's own way into its window's devtools: `/self-improve` attaches what they show.
     let devtools = gui::devtools::Local::new();
-    let options = telemetry.attach(gui::RunOptions::default().devtools(devtools.clone()));
+    // The page's grey where no frame has drawn yet (the framework clears to white otherwise), so a resize that
+    // outruns the frames uncovers grey, not a white flash.
+    let options = telemetry.attach(
+        gui::RunOptions::default()
+            .devtools(devtools.clone())
+            .background(Some(gui::Color::hex(app::PAGE_GREY))),
+    );
     let result = gui::run_until_closed_with(
         "cove",
         move || app::setup(local, channel, devtools),
