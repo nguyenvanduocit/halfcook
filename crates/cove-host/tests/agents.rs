@@ -28,6 +28,9 @@ use cove_proto::{
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
+/// The hosts here talk over local sockets, so a peer that has not answered in a second is gone.
+const REACH: Duration = Duration::from_secs(1);
+
 struct SimLauncher(Simulator);
 
 #[async_trait]
@@ -112,6 +115,7 @@ async fn host_with(
             peer.0.to_owned(),
             Dialer::local(cove_net::host_socket(peer.1)),
         )]),
+        reach_timeout: REACH,
         mcp_addr: None,
     })
     .await
@@ -150,6 +154,8 @@ impl Host {
                 project: project.id,
                 title: None,
                 mode: PermissionMode::Default,
+                model: None,
+                effort: None,
             })
             .await
             .unwrap()
@@ -291,7 +297,7 @@ async fn unreachable_host_fails_fast() {
     let started = Instant::now();
     let r = a.agents().send(&s1, &to, "hi").await;
     assert!(matches!(r, Err(AgentError::Unreachable(_))), "{r:?}");
-    assert!(started.elapsed() < Duration::from_secs(12));
+    assert!(started.elapsed() < REACH * 2);
 }
 
 #[tokio::test]
@@ -349,7 +355,7 @@ async fn send_to_a_slow_starting_session_is_not_reported_unreachable() {
     let a = host_in(sa, "A", ("B", &pb), Script::new()).await;
     let slow = SlowLauncher(
         Simulator::new(Script::new().turn(Turn::reply("late"))),
-        Duration::from_secs(12),
+        REACH * 2,
     );
     let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
     let s1 = a.new_session().await;

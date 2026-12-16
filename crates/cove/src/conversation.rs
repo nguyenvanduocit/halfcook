@@ -13,10 +13,10 @@ use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, button, se
 
 use crate::app::{
     App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older, new_project,
-    new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
+    new_session, now_unix, open_info, row, send, send_open, set_open_effort, set_open_mode, set_open_model,
 };
 use crate::attach_images::{self, Attached};
-use crate::items::{Cx, Row, Shown, item_view, picture, rows, steps_view};
+use crate::items::{Cx, Row, item_view, picture, rows, steps_view};
 use crate::message_actions;
 use crate::net::Cmd;
 use crate::present;
@@ -218,8 +218,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
                         move || {
                             s.transcript.with(|t| {
                                 let items = t.items();
-                                let shown = items.iter().cloned().zip(message_actions::plan(items)).map(|(i, a)| Shown(i, a)).collect();
-                                rows(shown, t.header().status == Some(SessionStatus::Running)).into_iter().enumerate().collect()
+                                rows(message_actions::plan(items), t.header().status == Some(SessionStatus::Running)).into_iter().enumerate().collect()
                             })
                         },
                         |(i, _): &(usize, Row)| *i,
@@ -227,8 +226,8 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
                             let cx = items_cx.clone();
                             let key = r.key();
                             dynamic_view(move || r.item().1, move |row: &Row| match row {
-                                Row::One(shown) => message_actions::with_actions(&cx.app, cx.pane, item_view(&cx, &format!("{key}"), &shown.0), shown.1.as_ref()),
-                                Row::Steps { items, live } => steps_view(&cx, &format!("{key}"), items, *live),
+                                Row::One(shown) => message_actions::with_actions(&cx.app, cx.pane, item_view(&cx, &format!("{key}"), &shown.0, false), shown.1.as_ref()),
+                                Row::Steps { items, live, latest_thought } => steps_view(&cx, &format!("{key}"), items, *live, *latest_thought),
                             })
                         },
                     )),
@@ -379,7 +378,7 @@ fn composer(app: App, pane: Pane) -> Element {
             .attachments(move || !s.attached.with(Vec::is_empty), move || attachment_tray(s))
             .tools(move || {
                 let a = attach.clone();
-                let mode_app = attach.clone();
+                let (mode_app, model_app, effort_app) = (attach.clone(), attach.clone(), attach.clone());
                 // The composer sets a text cursor that its children inherit; its controls point.
                 row(2.0)
                     .cursor(Cursor::Pointer)
@@ -390,28 +389,32 @@ fn composer(app: App, pane: Pane) -> Element {
                             .on_click(move |_| pick_images(&a)),
                         text("Attach images (or paste one with ⌘V)"),
                     ))
-                    .child(
-                        select(
-                            gui::Bind::value(move || Some(present::mode_value(open_mode(st, pane)).to_owned())).on_change(
-                                move |v: Option<String>| {
-                                    if let Some(mode) = v.as_deref().and_then(present::mode_of) {
-                                        set_open_mode(&mode_app, pane, mode);
-                                    }
-                                },
-                            ),
-                            |cx| {
-                                vec![
-                                    cx.value("Permission mode"),
-                                    cx.content(|c| present::MODES.iter().map(|(_, v, label)| c.item(*v, *label).finish()).collect())
-                                        .min_width(200.0)
-                                        .finish(),
-                                ]
-                            },
-                        )
-                        .size(SelectSize::Sm)
-                        .border(0.0)
-                        .background(None::<gui::Color>),
-                    )
+                    .child(setting_select(
+                        "Permission mode",
+                        present::MODES.iter().map(|(_, v, label)| (*v, *label)).collect(),
+                        move || present::mode_value(open_info(st, pane).map(|x| x.mode).unwrap_or_default()).to_owned(),
+                        move |v| {
+                            if let Some(mode) = present::mode_of(v) {
+                                set_open_mode(&mode_app, pane, mode);
+                            }
+                        },
+                    ))
+                    .child(setting_select(
+                        "Model",
+                        present::MODELS.to_vec(),
+                        move || present::model_value(open_info(st, pane).and_then(|x| x.model).as_deref()),
+                        move |v| set_open_model(&model_app, pane, present::model_of(v)),
+                    ))
+                    .child(setting_select(
+                        "Effort",
+                        present::EFFORTS.iter().map(|(_, v, label)| (*v, *label)).collect(),
+                        move || present::effort_value(open_info(st, pane).and_then(|x| x.effort)).to_owned(),
+                        move |v| {
+                            if let Some(effort) = present::effort_of(v) {
+                                set_open_effort(&effort_app, pane, effort);
+                            }
+                        },
+                    ))
             })
             .actions(move || {
                 let a = stop_button.clone();
@@ -435,6 +438,33 @@ fn composer(app: App, pane: Pane) -> Element {
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste, pane))),
         )
         .into_element()
+}
+
+/// A borderless composer select over `items` (value, label): shows `value()`, calls `on_change` with the pick.
+fn setting_select(
+    placeholder: &'static str,
+    items: Vec<(&'static str, &'static str)>,
+    value: impl Fn() -> String + 'static,
+    on_change: impl Fn(&str) + 'static,
+) -> Element {
+    select(
+        gui::Bind::value(move || Some(value())).on_change(move |v: Option<String>| {
+            if let Some(v) = v {
+                on_change(&v);
+            }
+        }),
+        move |cx| {
+            let items = items.clone();
+            vec![
+                cx.value(placeholder),
+                cx.content(move |c| items.iter().map(|(v, label)| c.item(*v, *label).finish()).collect()).min_width(200.0).finish(),
+            ]
+        },
+    )
+    .size(SelectSize::Sm)
+    .border(0.0)
+    .background(None::<gui::Color>)
+    .into_element()
 }
 
 /// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with

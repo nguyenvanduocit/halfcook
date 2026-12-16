@@ -13,8 +13,8 @@ use claude_code_agent::{
     ThinkingDisplay, ToolDecision, UserMessage,
 };
 use cove_proto::{
-    AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, ImageId, ImageInput,
-    PermissionDecision, PermissionMode, ProjectId, RequestId, SessionEvent, SessionId,
+    AttachFrom, ControlPush, DraftBlock, ElicitationAction, ErrorKind, EventKind, ImageId, ImageInput,
+    Effort, PermissionDecision, PermissionMode, ProjectId, RequestId, SessionEvent, SessionId,
     SessionStatus, TaskInfo, TitleSource, auto_title,
 };
 use futures_util::StreamExt as _;
@@ -107,6 +107,7 @@ enum Cmd {
     },
     SetPermissionMode(PermissionMode, Reply<()>),
     SetModel(Option<String>, Reply<()>),
+    SetEffort(Option<Effort>, Reply<()>),
     SetAccount(Option<String>, Reply<()>),
     Subscribe(AttachFrom, Reply<mpsc::Receiver<SessionEvent>>),
     LoadBefore {
@@ -200,11 +201,14 @@ impl SessionHandle {
             task_tools: BTreeMap::new(),
             idle_since: None,
             mode: record.info.mode,
-            model: None,
+            model: record.info.model.clone(),
+            effort: record.info.effort,
             seat: None,
+            last_seat: None,
             inflight: None,
             account_retries: 0,
             disk_failure: None,
+            draft: None,
         };
         tokio::spawn(async move {
             if actor.status != status {
@@ -316,6 +320,10 @@ impl SessionHandle {
         self.call(|reply| Cmd::SetModel(model, reply)).await
     }
 
+    pub async fn set_effort(&self, effort: Option<Effort>) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::SetEffort(effort, reply)).await
+    }
+
     /// Logged events from `from`, then live ones, without a gap. The stream ends when the reader
     /// falls too far behind; it re-attaches from its last seq.
     pub async fn subscribe(
@@ -394,14 +402,25 @@ struct Actor {
     idle_since: Option<Instant>,
     mode: PermissionMode,
     model: Option<String>,
+    effort: Option<Effort>,
     /// The seat the owner picked; `None` lets the pool choose. Used when it is usable.
     seat: Option<String>,
+    /// The seat `claude` last ran on. A restart goes back to it while it is usable, so the
+    /// conversation keeps its prompt cache; `None` until a start or the log names one.
+    last_seat: Option<String>,
     /// The running turn's prompt, kept to resend it on another account after a rejection.
     inflight: Option<Queued>,
     /// How many times `inflight` was resent.
     account_retries: u32,
     /// Set when appending to the log failed; handled after the current step.
     disk_failure: Option<String>,
+    /// The block Claude is writing, streamed live piece by piece; its whole block is logged.
+    draft: Option<Draft>,
+}
+
+struct Draft {
+    block: DraftBlock,
+    text: String,
 }
 
 enum Next {
@@ -530,7 +549,6 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::SetModel(model, reply) => {
-                self.model.clone_from(&model);
                 let r = match &self.claude {
                     Some(c) => c
                         .set_model(model.as_deref())
@@ -538,6 +556,22 @@ impl Actor {
                         .map_err(|e| SessionError::Claude(e.to_string())),
                     None => Ok(()),
                 };
+                if r.is_ok() {
+                    self.set_model(model);
+                }
+                let _ = reply.send(r);
+            }
+            Cmd::SetEffort(effort, reply) => {
+                let r = match &self.claude {
+                    Some(c) => c
+                        .set_effort(effort.map(to_sdk_effort))
+                        .await
+                        .map_err(|e| SessionError::Claude(e.to_string())),
+                    None => Ok(()),
+                };
+                if r.is_ok() {
+                    self.set_effort(effort);
+                }
                 let _ = reply.send(r);
             }
             Cmd::SetAccount(seat, reply) => {
@@ -717,7 +751,11 @@ impl Actor {
                 ),
             );
         }
-        let account = match self.ctx.accounts.checkout(self.seat.as_deref()) {
+        if self.last_seat.is_none() {
+            self.last_seat = last_seat(&self.log);
+        }
+        let prefer = self.seat.as_deref().or(self.last_seat.as_deref());
+        let account = match self.ctx.accounts.checkout(prefer) {
             Ok(Checkout::HostLogin) => None,
             Ok(Checkout::Account(lease)) => Some(lease),
             Ok(Checkout::Exhausted { retry_at }) => {
@@ -786,8 +824,11 @@ impl Actor {
             resume,
             permission_mode: Some(to_sdk_mode(self.mode)),
             model: self.model.clone(),
+            effort: self.effort.map(to_sdk_effort),
             // Newer models omit thinking text unless asked; cove shows it, so ask for the summary.
             thinking_display: Some(ThinkingDisplay::Summarized),
+            // Text and thinking arrive piece by piece, so clients show them as Claude writes.
+            include_partial: true,
             can_use_tool: Some(can_use_tool),
             on_elicitation: Some(on_elicitation),
             setting_sources: Some(vec!["user".into(), "project".into(), "local".into()]),
@@ -799,6 +840,7 @@ impl Actor {
             Ok(session) => {
                 if let Some(lease) = &account {
                     tracing::info!(session = %self.id.0, account = %lease.id, "claude started on account");
+                    self.last_seat = Some(lease.id.clone());
                 }
                 self.account = account;
                 self.events = Some(Agent::new(session.clone()).watch());
@@ -1016,6 +1058,13 @@ impl Actor {
             }
             _ => {}
         }
+        match &ev {
+            AgentEvent::TextDelta(piece) => return self.stream_draft(DraftBlock::Text, piece),
+            AgentEvent::ThinkingDelta(piece) => {
+                return self.stream_draft(DraftBlock::Thinking, piece);
+            }
+            _ => {}
+        }
         let mut mapped = match self
             .interrupted
             .then(|| map_stopped_turn_end(&ev))
@@ -1190,16 +1239,27 @@ impl Actor {
             (None, AttachFrom::Tail { .. }) => self.log.last_seq(),
         };
         let mut live = self.live.subscribe();
+        let draft = self.draft.as_ref().map(|d| {
+            self.live_event(EventKind::Draft {
+                block: d.block,
+                offset: 0,
+                text: d.text.clone(),
+            })
+        });
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
-            for ev in backlog {
+            for ev in backlog.into_iter().chain(draft) {
                 if tx.send(ev).await.is_err() {
                     return;
                 }
             }
             // Lagged or closed: end the stream; the reader re-attaches from its last seq.
             while let Ok(ev) = live.recv().await {
-                if ev.seq > last {
+                if matches!(ev.kind, EventKind::Draft { .. }) {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                } else if ev.seq > last {
                     last = ev.seq;
                     if tx.send(ev).await.is_err() {
                         return;
@@ -1210,8 +1270,47 @@ impl Actor {
         Ok(rx)
     }
 
+    /// Adds `piece` to the block Claude is writing and streams it to the clients, unlogged. A piece of
+    /// another kind of block starts a new draft.
+    fn stream_draft(&mut self, block: DraftBlock, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        if self.draft.as_ref().is_some_and(|d| d.block != block) {
+            self.draft = None;
+        }
+        let draft = self.draft.get_or_insert_with(|| Draft {
+            block,
+            text: String::new(),
+        });
+        let offset = draft.text.len() as u64;
+        draft.text.push_str(piece);
+        let ev = self.live_event(EventKind::Draft {
+            block,
+            offset,
+            text: piece.to_owned(),
+        });
+        let _ = self.live.send(ev);
+    }
+
+    /// An unlogged event that follows the last logged one.
+    fn live_event(&self, kind: EventKind) -> SessionEvent {
+        let mut ev = SessionEvent {
+            session: self.id.clone(),
+            seq: self.log.last_seq(),
+            at: crate::store::now_rfc3339(),
+            truncated: false,
+            kind,
+        };
+        cove_proto::cap_fields(&mut ev, cove_proto::MAX_FIELD);
+        ev
+    }
+
     /// Logs and broadcasts an event. False when the log could not be written.
     fn emit(&mut self, kind: EventKind) -> bool {
+        if kind.ends_draft() {
+            self.draft = None;
+        }
         if self.disk_failure.is_some() {
             return false;
         }
@@ -1378,6 +1477,7 @@ impl Actor {
             return None;
         }
         tracing::info!(session = %self.id.0, account = %want, "claude switched account in place");
+        self.last_seat = Some(lease.id.clone());
         self.account = Some(lease);
         self.emit(EventKind::StatusChanged {
             status: self.status,
@@ -1403,6 +1503,41 @@ impl Actor {
         });
     }
 
+    /// Keeps `model` for the next `claude` start and the host's restart, and tells every client.
+    fn set_model(&mut self, model: Option<String>) {
+        if self.model == model {
+            return;
+        }
+        self.model.clone_from(&model);
+        let stored = model.clone();
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.model = stored);
+        self.push(ControlPush::ModelChanged {
+            session: self.id.clone(),
+            project: self.project.clone(),
+            model,
+        });
+    }
+
+    /// Keeps `effort` for the next `claude` start and the host's restart, and tells every client.
+    fn set_effort(&mut self, effort: Option<Effort>) {
+        if self.effort == effort {
+            return;
+        }
+        self.effort = effort;
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.effort = effort);
+        self.push(ControlPush::EffortChanged {
+            session: self.id.clone(),
+            project: self.project.clone(),
+            effort,
+        });
+    }
+
     fn push_status(&self, reason: Option<ErrorKind>) {
         let title = self
             .ctx
@@ -1424,12 +1559,34 @@ impl Actor {
     }
 }
 
+/// The seat of the last account change in the session's last turn.
+fn last_seat(log: &EventLog) -> Option<String> {
+    let events = log.read_tail(1).ok()?;
+    events.into_iter().rev().find_map(|ev| match ev.kind {
+        EventKind::StatusChanged {
+            account: Some(cove_proto::SessionAccount::Seat(seat)),
+            ..
+        } => Some(seat),
+        _ => None,
+    })
+}
+
 fn to_sdk_mode(mode: PermissionMode) -> claude_code_agent::PermissionMode {
     match mode {
         PermissionMode::Default => claude_code_agent::PermissionMode::Default,
         PermissionMode::AcceptEdits => claude_code_agent::PermissionMode::AcceptEdits,
         PermissionMode::Plan => claude_code_agent::PermissionMode::Plan,
         PermissionMode::BypassPermissions => claude_code_agent::PermissionMode::BypassPermissions,
+    }
+}
+
+fn to_sdk_effort(effort: Effort) -> claude_code_agent::Effort {
+    match effort {
+        Effort::Low => claude_code_agent::Effort::Low,
+        Effort::Medium => claude_code_agent::Effort::Medium,
+        Effort::High => claude_code_agent::Effort::High,
+        Effort::Xhigh => claude_code_agent::Effort::Xhigh,
+        Effort::Max => claude_code_agent::Effort::Max,
     }
 }
 

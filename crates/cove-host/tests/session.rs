@@ -133,6 +133,8 @@ impl Fixture {
                 &self.project,
                 title.map(str::to_owned),
                 PermissionMode::Default,
+                None,
+                None,
             )
             .unwrap();
         store

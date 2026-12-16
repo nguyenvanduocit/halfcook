@@ -53,6 +53,23 @@ pub struct SessionInfo {
     pub archived: bool,
     #[serde(default)]
     pub mode: PermissionMode,
+    /// The model the session runs on: a `claude --model` value; `None` is Claude's default.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// How hard the model thinks; `None` is Claude's default.
+    #[serde(default)]
+    pub effort: Option<Effort>,
+}
+
+/// Effort levels, as `claude --effort` takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +186,12 @@ pub enum Request {
         /// The mode the session starts in.
         #[serde(default)]
         mode: PermissionMode,
+        /// The model the session starts on; `None` is Claude's default.
+        #[serde(default)]
+        model: Option<String>,
+        /// The effort the session starts with; `None` is Claude's default.
+        #[serde(default)]
+        effort: Option<Effort>,
     },
     RenameSession {
         session: SessionId,
@@ -242,6 +265,10 @@ pub enum Request {
     SetModel {
         session: SessionId,
         model: Option<String>,
+    },
+    SetEffort {
+        session: SessionId,
+        effort: Option<Effort>,
     },
     /// Runs the session on `seat` from now on (`None`: the pool picks). Refused while a turn runs.
     SetAccount {
@@ -377,6 +404,16 @@ pub enum ControlPush {
         session: SessionId,
         project: ProjectId,
         mode: PermissionMode,
+    },
+    ModelChanged {
+        session: SessionId,
+        project: ProjectId,
+        model: Option<String>,
+    },
+    EffortChanged {
+        session: SessionId,
+        project: ProjectId,
+        effort: Option<Effort>,
     },
 }
 
@@ -533,4 +570,37 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<SessionAccount>,
     },
+    /// Live only, never logged: a piece of the text or thinking block Claude is writing now.
+    /// `offset` is the block's byte length before `text`. It lasts until an event that
+    /// `ends_draft` is logged; the block's own `Text`/`Thinking` event replaces it. Its `seq` is
+    /// the last logged event's.
+    Draft {
+        block: DraftBlock,
+        offset: u64,
+        text: String,
+    },
+}
+
+impl EventKind {
+    /// Logging this event ends the `Draft` being streamed: the whole block arrived, or the turn
+    /// moved on without it.
+    #[must_use]
+    pub fn ends_draft(&self) -> bool {
+        matches!(
+            self,
+            EventKind::UserPrompt { .. }
+                | EventKind::Text { .. }
+                | EventKind::Thinking { .. }
+                | EventKind::Done { .. }
+                | EventKind::Error { .. }
+        )
+    }
+}
+
+/// The kind of block a `Draft` streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftBlock {
+    Text,
+    Thinking,
 }

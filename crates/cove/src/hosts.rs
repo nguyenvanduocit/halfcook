@@ -1,7 +1,7 @@
 //! Hosts the client knows and the session it had open, remembered across launches.
 use std::path::{Path, PathBuf};
 
-use cove_proto::{PermissionMode, SessionId};
+use cove_proto::{Effort, PermissionMode, SessionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -13,6 +13,12 @@ pub struct Remembered {
     /// The permission mode last picked; new sessions start in it.
     #[serde(default)]
     pub last_mode: PermissionMode,
+    /// The model last picked (`None`: Claude's default); new sessions start on it.
+    #[serde(default)]
+    pub last_model: Option<String>,
+    /// The effort last picked (`None`: Claude's default); new sessions start with it.
+    #[serde(default)]
+    pub last_effort: Option<Effort>,
     /// How panes move, take focus and share the window (Settings › Panes).
     #[serde(default)]
     pub panes: crate::panes::PanePrefs,

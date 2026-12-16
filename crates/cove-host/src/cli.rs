@@ -40,7 +40,7 @@ enum Cmd {
         #[arg(long)]
         no_tailnet: bool,
         /// Stop an idle Claude process after this many minutes.
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 5)]
         idle_minutes: u64,
         /// Append the log to this file instead of stderr (the Scheduled Task runs the daemon without a
         /// visible console).
@@ -242,6 +242,7 @@ async fn serve(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), 
         } else {
             crate::peers::Discovery::Tailnet
         },
+        reach_timeout: crate::peers::REACH_TIMEOUT,
         mcp_addr: Some(crate::agents::MCP_ADDR),
     };
     crate::daemon::run(cfg).await.map_err(|e| e.to_string())

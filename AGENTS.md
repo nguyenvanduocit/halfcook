@@ -43,7 +43,11 @@ Board: `.kanban/board.md` (index) | Tasks: `.kanban/tasks/T-NNN-slug.md` | Archi
 
 A full Rust build here takes minutes, so it is the slowest step in any task.
 
-- While iterating, build only what you changed: `cargo check -p <crate>` and `cargo test -p <crate> <filter>`. Run `cargo clippy --workspace --all-targets` once before committing.
+- While iterating, build only what you changed: `cargo check -p <crate>` and `cargo test -p <crate> <filter>`. Run `cargo clippy --workspace --all-targets` and `cargo nextest run --workspace` once before committing. nextest runs every test binary in parallel and keeps going past a failure, so it finishes in the time of the slowest test.
 - Run `scripts/install-app.sh dev|release` once, when the change is ready to try in the app, not after every edit.
 - Start long builds with the Bash tool's `run_in_background`; you are notified when they finish. Do not write `until`/`sleep` loops that poll their output.
 - Run cargo with the environment as it is. Do not prefix it with `RUSTC_WRAPPER=` or a custom `CARGO_BUILD_BUILD_DIR`: either one changes the build setup and makes cargo rebuild from scratch.
+
+## UI changes
+
+Any task that changes what the window shows starts with a mockup: render the proposed UI headless with shadcn-rs devtools, show the screenshot to the user, and write the real code only after they agree. The `/mockup` skill (`.claude/skills/mockup/SKILL.md`) has the steps.

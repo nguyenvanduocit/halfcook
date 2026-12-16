@@ -18,7 +18,6 @@ use query::{
 };
 
 use crate::daemon::Daemon;
-use crate::peers::REACH_TIMEOUT;
 
 /// Where the daemon serves the agents' MCP endpoint: loopback, next to the tailnet port 7443.
 pub const MCP_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7444));
@@ -139,10 +138,11 @@ impl Agents {
             }
         } else {
             let c = d.peers().control(d.node().await, host).await?;
+            let reach = d.peers().reach_timeout();
             // A delivery to an idle session answers once Claude has started there.
             let limit = match req {
-                Request::Deliver { .. } => REACH_TIMEOUT + crate::deliver::START_WAIT,
-                _ => REACH_TIMEOUT,
+                Request::Deliver { .. } => reach + crate::deliver::START_WAIT,
+                _ => reach,
             };
             match tokio::time::timeout(limit, c.call(req)).await {
                 Ok(Ok(r)) => r,
@@ -391,6 +391,8 @@ impl Agents {
                     project,
                     title,
                     mode,
+                    model: None,
+                    effort: None,
                 },
             )
             .await?

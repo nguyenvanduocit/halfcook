@@ -1,5 +1,5 @@
 //! A session's transcript, built from its events (pure).
-use cove_proto::{ErrorKind, EventKind, ImageId, RequestId, SessionEvent, SessionStatus, TaskInfo};
+use cove_proto::{DraftBlock, ErrorKind, EventKind, ImageId, RequestId, SessionEvent, SessionStatus, TaskInfo};
 use serde_json::Value;
 
 pub use crate::diff::ToolBody;
@@ -46,14 +46,25 @@ pub struct Transcript {
     header: Header,
     first_seq: Option<u64>,
     last_seq: u64,
+    /// The last item is the block Claude is writing; it stays last until an event that `ends_draft`.
+    drafting: bool,
 }
 
 impl Transcript {
-    /// Adds an event; one at or before the last applied seq is ignored.
+    /// Adds an event; one at or before the last applied seq is ignored. A `Draft` counts only right
+    /// after the event it follows.
     pub fn apply(&mut self, ev: SessionEvent) {
+        if let EventKind::Draft { block, offset, text } = ev.kind {
+            if ev.seq == self.last_seq {
+                self.apply_draft(block, offset, &text);
+            }
+            return;
+        }
         if ev.seq <= self.last_seq {
             return;
         }
+        let draft = if self.drafting { self.items.pop() } else { None };
+        self.drafting = draft.is_some() && !ev.kind.ends_draft();
         self.last_seq = ev.seq;
         self.first_seq.get_or_insert(ev.seq);
         match ev.kind {
@@ -89,6 +100,38 @@ impl Transcript {
                     self.items.push(Item::Truncated);
                 }
             }
+        }
+        if self.drafting {
+            self.items.extend(draft);
+        }
+    }
+
+    /// Writes `text` at byte `offset` of the draft. Offset 0 starts a new draft; a piece past the
+    /// draft's end waits for the logged block.
+    fn apply_draft(&mut self, block: DraftBlock, offset: u64, text: &str) {
+        let Ok(offset) = usize::try_from(offset) else { return };
+        let current = match (self.drafting, self.items.last_mut(), block) {
+            (true, Some(Item::Assistant { markdown: t }), DraftBlock::Text)
+            | (true, Some(Item::Thinking { text: t }), DraftBlock::Thinking) => Some(t),
+            _ => None,
+        };
+        match current {
+            Some(t) if offset <= t.len() && t.is_char_boundary(offset) => {
+                t.truncate(offset);
+                t.push_str(text);
+            }
+            Some(_) => {}
+            None if offset == 0 => {
+                if self.drafting {
+                    self.items.pop();
+                }
+                self.items.push(match block {
+                    DraftBlock::Text => Item::Assistant { markdown: text.to_owned() },
+                    DraftBlock::Thinking => Item::Thinking { text: text.to_owned() },
+                });
+                self.drafting = true;
+            }
+            None => {}
         }
     }
 
@@ -203,7 +246,8 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind) {
         EventKind::RequestResolved { .. }
         | EventKind::BackgroundTasks { .. }
         | EventKind::RateLimited { .. }
-        | EventKind::StatusChanged { .. } => {}
+        | EventKind::StatusChanged { .. }
+        | EventKind::Draft { .. } => {}
     }
 }
 

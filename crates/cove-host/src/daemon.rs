@@ -35,6 +35,8 @@ pub struct DaemonConfig {
     pub node_name: Option<String>,
     /// Where the other cove hosts come from.
     pub discovery: Discovery,
+    /// How long another host may take to answer before it counts as unreachable.
+    pub reach_timeout: Duration,
     /// Loopback address of the agents' MCP endpoint; `None` serves none and gives sessions no MCP server.
     pub mcp_addr: Option<SocketAddr>,
 }
@@ -154,7 +156,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         state_dir: cfg.state_dir.clone(),
         node_name: cfg.node_name,
         host_name: cfg.host_name,
-        peers: Peers::new(cfg.discovery),
+        peers: Peers::new(cfg.discovery, cfg.reach_timeout),
         assigned_name: Mutex::new(None),
         sessions: Mutex::new(HashMap::new()),
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
@@ -554,11 +556,13 @@ impl Daemon {
                 project,
                 title,
                 mode,
+                model,
+                effort,
             } => {
                 let record = self
                     .ctx
                     .store()
-                    .create_session(&project, title, mode)
+                    .create_session(&project, title, mode, model, effort)
                     .map_err(|e| store_error(&e))?;
                 let log = EventLog::open(&self.state_dir, &record.info.id)
                     .map_err(|e| store_error(&e))?;
@@ -699,6 +703,9 @@ impl Daemon {
             }
             Request::SetModel { session, model } => {
                 done(self.handle(&session)?.set_model(model).await)
+            }
+            Request::SetEffort { session, effort } => {
+                done(self.handle(&session)?.set_effort(effort).await)
             }
             Request::SetAccount { session, seat } => {
                 done(self.handle(&session)?.set_account(seat).await)

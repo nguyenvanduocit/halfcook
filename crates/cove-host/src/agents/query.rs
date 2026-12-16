@@ -250,6 +250,8 @@ mod tests {
                 status,
                 archived: false,
                 mode: PermissionMode::Default,
+                model: None,
+                effort: None,
             },
         }
     }

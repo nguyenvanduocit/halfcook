@@ -5,6 +5,7 @@ mod account_pool;
 mod agent_pane;
 mod app;
 mod attach_images;
+mod chat_text;
 mod conversation;
 mod dialogs;
 mod diff;

@@ -52,6 +52,7 @@ async fn start(state: &Path, script: Script) -> (DaemonHandle, SocketAddr) {
         host_name: "testhost".into(),
         node_name: None,
         discovery: Discovery::Fixed(vec![]),
+        reach_timeout: cove_host::peers::REACH_TIMEOUT,
         mcp_addr: Some(([127, 0, 0, 1], 0).into()),
     })
     .await
@@ -77,6 +78,8 @@ async fn new_session(client: &Resilient, work: &Path) -> SessionId {
             project: project.id,
             title: None,
             mode: PermissionMode::Default,
+            model: None,
+            effort: None,
         })
         .await
         .unwrap()
@@ -314,6 +317,7 @@ async fn a_taken_port_leaves_the_host_running() {
         host_name: "testhost".into(),
         node_name: None,
         discovery: Discovery::Fixed(vec![]),
+        reach_timeout: cove_host::peers::REACH_TIMEOUT,
         mcp_addr: Some(addr),
     })
     .await

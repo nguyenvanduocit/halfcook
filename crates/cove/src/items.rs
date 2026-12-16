@@ -1,6 +1,8 @@
 //! The transcript's items: messages, thinking, tool calls with their diffs, and the cards that wait for the
 //! user (permission, question, plan, MCP request).
 
+use std::collections::BTreeMap;
+
 use chatcn::content::{MarkdownProps, markdown};
 use cove_proto::{ElicitationAction, ImageId, PermissionDecision, Request, RequestId, SessionId};
 use gui::component::{dynamic_view, show};
@@ -30,35 +32,47 @@ impl Eq for Shown {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Row {
     One(Shown),
-    /// `live` while a step still runs: the group stays open; once done it folds into one line.
-    Steps { items: Vec<Shown>, live: bool },
+    /// `live` while a step still runs: the group stays open; once done it folds into one line. `latest_thought` is
+    /// the position in `items` of the transcript's latest thinking, which starts open.
+    Steps { items: Vec<Shown>, live: bool, latest_thought: Option<usize> },
 }
 
 /// `items` as rows: each run of tool calls and thinking becomes one group. The last run is live while the session
-/// runs; any run with a call still waiting for its result is live too.
+/// runs; any run with a call still waiting for its result is live too. The group holding the latest thinking marks it.
 pub(crate) fn rows(items: Vec<Shown>, running: bool) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     let n = items.len();
+    let latest_thought = items.iter().rposition(|s| matches!(s.0, Item::Thinking { .. }));
     for (i, shown) in items.into_iter().enumerate() {
         let step = matches!(shown.0, Item::Tool { .. } | Item::Thinking { .. });
         let pending = matches!(shown.0, Item::Tool { result: None, .. });
         let last = i + 1 == n;
+        let latest = latest_thought == Some(i);
         match out.last_mut() {
-            Some(Row::Steps { items, live }) if step => {
+            Some(Row::Steps { items, live, latest_thought }) if step => {
+                if latest {
+                    *latest_thought = Some(items.len());
+                }
                 items.push(shown);
                 *live |= pending || (last && running);
             }
-            _ if step => out.push(Row::Steps { items: vec![shown], live: pending || (last && running) }),
+            _ if step => out.push(Row::Steps {
+                items: vec![shown],
+                live: pending || (last && running),
+                latest_thought: latest.then_some(0),
+            }),
             _ => out.push(Row::One(shown)),
         }
     }
     out
 }
 
-/// A group of steps: open while live, folded into "N steps" once done.
-pub(crate) fn steps_view(cx: &Cx, key: &str, items: &[Shown], live: bool) -> Element {
-    let inner = |cx: &Cx, key: &str, items: &[Shown]| {
-        column(0.0).children(items.iter().enumerate().map(|(i, s)| item_view(cx, &format!("{key}/{i}"), &s.0))).into_element()
+/// A group of steps: open while live, folded into "N steps" once done. The step at `latest_thought` starts open.
+pub(crate) fn steps_view(cx: &Cx, key: &str, items: &[Shown], live: bool, latest_thought: Option<usize>) -> Element {
+    let inner = move |cx: &Cx, key: &str, items: &[Shown]| {
+        column(0.0)
+            .children(items.iter().enumerate().map(|(i, s)| item_view(cx, &format!("{key}/{i}"), &s.0, latest_thought == Some(i))))
+            .into_element()
     };
     if live {
         return inner(cx, key, items);
@@ -81,7 +95,7 @@ pub(crate) fn steps_view(cx: &Cx, key: &str, items: &[Shown], live: bool) -> Ele
     let (cx2, k, items) = (cx.clone(), key.to_owned(), items.to_vec());
     div()
         .padding_y(1.0)
-        .child(fold(cx, &format!("steps/{key}"), title, move || div().padding_left(12.0).child(inner(&cx2, &k, &items))))
+        .child(fold(cx, &format!("steps/{key}"), false, title, move || div().padding_left(12.0).child(inner(&cx2, &k, &items))))
         .into_element()
 }
 
@@ -114,14 +128,19 @@ fn tool_icon(name: &str) -> Icon {
 }
 
 
-/// One transcript item; `key` names it among its siblings (for the open/closed state of folds).
-pub(crate) fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
-    // Tool calls and thinking are steps of one turn: they sit close together; everything else gets room.
-    let space = if matches!(item, Item::Tool { .. } | Item::Thinking { .. }) { 1.0 } else { 10.0 };
-    div().padding_y(space).child(item_body(cx, key, item)).into_element()
+/// One transcript item; `key` names it among its siblings (for the open/closed state of folds). A thinking block
+/// starts open when `open` is set.
+pub(crate) fn item_view(cx: &Cx, key: &str, item: &Item, open: bool) -> Element {
+    // A turn's steps and its text read as one flow, so they sit close; prompts, cards and errors get room.
+    let space = match item {
+        Item::Tool { .. } | Item::Thinking { .. } => 0.0,
+        Item::Assistant { .. } => 4.0,
+        _ => 10.0,
+    };
+    div().padding_y(space).child(item_body(cx, key, item, open)).into_element()
 }
 
-fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
+fn item_body(cx: &Cx, key: &str, item: &Item, open: bool) -> Element {
     let t = theme();
     match item {
         Item::User { text: body, images } => row(0.0)
@@ -133,23 +152,20 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
                     .padding_y(10.0)
                     .radius(18.0)
                     .background(t.muted)
-                    .when(!body.is_empty(), |c| c.child(text(body.clone()).line_height(21.0)))
+                    .when(!body.is_empty(), |c| c.child(crate::chat_text::plain(body).line_height(21.0)))
                     .when(!images.is_empty(), |c| c.child(sent_images(cx.app.s, images))),
             )
             .into_element(),
-        Item::Assistant { markdown: md } => div().child(markdown(MarkdownProps::default().text(md.clone()))).into_element(),
+        Item::Assistant { markdown: md } => crate::chat_text::reply(md),
         Item::Thinking { text: body } => {
             let body = body.trim().to_owned();
-            fold(cx, &format!("thinking/{key}"), text("Thinking").italic(true).text_color(t.muted_foreground), move || {
-                div().padding_left(28.0).child(text(body.clone()).text_size(13.0).italic(true).text_color(theme().muted_foreground))
+            fold(cx, &format!("thinking/{key}"), open, text("Thinking").italic(true).text_color(t.muted_foreground), move || {
+                div().padding_left(28.0).child(crate::chat_text::plain(&body).text_size(13.0).italic(true).text_color(theme().muted_foreground))
             })
         }
         Item::Tool { id, name, input, body, result, children } => tool_card(cx, id, name, input, body, result.as_ref(), children),
         Item::Pending { request_id, card } => pending_card(cx, request_id, card),
-        Item::Cost { usd } => row(0.0)
-            .justify_content(Justify::End)
-            .child(text(format!("${usd:.4}")).text_size(11.0).text_color(t.muted_foreground))
-            .into_element(),
+        Item::Cost { usd } => row(0.0).justify_content(Justify::End).child(crate::message_actions::cost_label(*usd)).into_element(),
         Item::Error { kind, message } => column(4.0)
             .padding(12.0)
             .radius(8.0)
@@ -183,9 +199,11 @@ fn sent_images(s: State, ids: &[ImageId]) -> Div {
     r
 }
 
-/// A clickable title that shows `body` while open; open state is kept by `key` across re-renders.
-fn fold<E: IntoElement>(cx: &Cx, key: &str, title: impl IntoElement, body: impl Fn() -> E + 'static) -> Element {
+/// A clickable title that shows `body` while open. It starts as `default` until the user opens or closes it; that
+/// choice is kept by `key` across re-renders.
+fn fold<E: IntoElement>(cx: &Cx, key: &str, default: bool, title: impl IntoElement, body: impl Fn() -> E + 'static) -> Element {
     let expanded = cx.pane.expanded;
+    let is_open = move |o: &BTreeMap<String, bool>, k: &str| o.get(k).copied().unwrap_or(default);
     let (k1, k2, k3) = (key.to_owned(), key.to_owned(), key.to_owned());
     let i = Interaction::new();
     column(4.0)
@@ -193,19 +211,18 @@ fn fold<E: IntoElement>(cx: &Cx, key: &str, title: impl IntoElement, body: impl 
             row(8.0)
                 .interaction(i)
                 .padding_x(6.0)
-                .padding_y(4.0)
+                .padding_y(2.0)
                 .radius(6.0)
                 .background(i.hover(Color::TRANSPARENT, theme().muted.opacity(0.6)))
                 .cursor(Cursor::Pointer)
                 .on_click(move |_| {
                     expanded.update(|o| {
-                        if !o.remove(&k1) {
-                            o.insert(k1.clone());
-                        }
+                        let open = is_open(o, &k1);
+                        o.insert(k1.clone(), !open);
                     });
                 })
                 .child(
-                    dynamic_view(move || expanded.with(|o| o.contains(&k2)), |open: &bool| {
+                    dynamic_view(move || expanded.with(|o| is_open(o, &k2)), |open: &bool| {
                         icon(if *open { Icon::ChevronDown } else { Icon::ChevronRight })
                             .size(14.0)
                             .text_color(theme().muted_foreground)
@@ -214,7 +231,7 @@ fn fold<E: IntoElement>(cx: &Cx, key: &str, title: impl IntoElement, body: impl 
                 )
                 .child(title),
         )
-        .child(show(move || expanded.with(|o| o.contains(&k3)), body))
+        .child(show(move || expanded.with(|o| is_open(o, &k3)), body))
         .into_element()
 }
 
@@ -254,7 +271,7 @@ fn tool_card(
     let (inner, body, result, children) = (cx.clone(), body.clone(), result.cloned(), children.to_vec());
     let key = format!("tool/{id}");
     let fold_key = key.clone();
-    fold(cx, &fold_key, title, move || tool_body(&inner, &key, &body, result.as_ref(), &children))
+    fold(cx, &fold_key, false, title, move || tool_body(&inner, &key, &body, result.as_ref(), &children))
 }
 
 /// Opens the agent of tool call `id` in the right pane, where it can be watched beside the conversation.
@@ -296,7 +313,7 @@ fn tool_body(cx: &Cx, key: &str, body: &ToolBody, result: Option<&ToolResult>, c
         );
     }
     if !children.is_empty() {
-        let nested = children.iter().enumerate().map(|(i, c)| item_view(cx, &format!("{key}/{i}"), c));
+        let nested = children.iter().enumerate().map(|(i, c)| item_view(cx, &format!("{key}/{i}"), c, false));
         col = col.child(column(10.0).padding_left(12.0).border_left(2.0).border_color(t.border).children(nested));
     }
     col

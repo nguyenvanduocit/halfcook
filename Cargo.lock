@@ -966,7 +966,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "claude-code-agent"
 version = "0.14.0"
-source = "git+https://github.com/nguyenvanduocit/claude-code-agent?rev=248abbf52abcc32bf159e5ddcf382e2b134fa9a7#248abbf52abcc32bf159e5ddcf382e2b134fa9a7"
+source = "git+https://github.com/nguyenvanduocit/claude-code-agent?rev=ea6c64efed1e2e7ad28fda19850e3f6215b78490#ea6c64efed1e2e7ad28fda19850e3f6215b78490"
 dependencies = [
  "async-stream",
  "chrono",
@@ -1107,6 +1107,7 @@ dependencies = [
  "gui",
  "image",
  "mac-usernotifications",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "sha2",
@@ -1116,6 +1117,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -4593,6 +4595,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6554,6 +6567,12 @@ dependencies = [
  "rand 0.9.5",
  "web-time",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

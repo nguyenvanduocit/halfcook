@@ -54,6 +54,7 @@ async fn start(state: &Path, sim: &Simulator) -> DaemonHandle {
         host_name: "testhost".into(),
         node_name: None,
         discovery: cove_host::peers::Discovery::Fixed(vec![]),
+        reach_timeout: cove_host::peers::REACH_TIMEOUT,
         mcp_addr: None,
     })
     .await
@@ -77,6 +78,8 @@ async fn new_session(control: &Control, work: &Path) -> SessionId {
             project: project.id,
             title: None,
             mode: PermissionMode::Default,
+            model: None,
+            effort: None,
         })
         .await
         .unwrap()
@@ -348,6 +351,7 @@ async fn launched_with(mcp_addr: Option<std::net::SocketAddr>) -> (SessionId, Se
         host_name: "testhost".into(),
         node_name: None,
         discovery: cove_host::peers::Discovery::Fixed(vec![]),
+        reach_timeout: cove_host::peers::REACH_TIMEOUT,
         mcp_addr,
     })
     .await

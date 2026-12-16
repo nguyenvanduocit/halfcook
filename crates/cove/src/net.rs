@@ -9,7 +9,7 @@ use cove_net::{AuthState, Dialer, Node, Resilient};
 
 use crate::hosts::{Channel, THIS_MAC};
 use cove_proto::{
-    AttachFrom, ControlPush, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent,
+    AttachFrom, ControlPush, Effort, ImageId, ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent,
     SessionId, SessionInfo,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -25,7 +25,7 @@ pub enum Cmd {
     /// Stop reaching a host the user removed.
     RemoveHost(String),
     CreateProject { host: String, name: String, path: String, create_dir: bool },
-    CreateSession { host: String, project: ProjectId, mode: PermissionMode },
+    CreateSession { host: String, project: ProjectId, mode: PermissionMode, model: Option<String>, effort: Option<Effort> },
     /// Stream this session's events (the last turns first), alongside the other open sessions' streams.
     Open { host: String, session: SessionId },
     /// Stop streaming this session's events: no pane shows it any more.
@@ -75,12 +75,16 @@ pub enum Note {
     SessionCreated { host: String, session: SessionInfo },
     /// A session's permission mode changed on its host.
     Mode { host: String, session: SessionId, mode: PermissionMode },
+    /// A session's model changed on its host.
+    Model { host: String, session: SessionId, model: Option<String> },
+    /// A session's effort changed on its host.
+    Effort { host: String, session: SessionId, effort: Option<Effort> },
     Event { host: String, ev: SessionEvent },
     /// The last turns of a session just opened, all at once; live events follow as `Event`s.
     Opened { host: String, session: SessionId, events: Vec<SessionEvent> },
     Older { host: String, session: SessionId, events: Vec<SessionEvent> },
-    /// The answer to `ListFolders`.
-    Folders { host: String, listing: Result<Folders, String> },
+    /// The answer to `ListFolders` for `asked` (`None`: the home folder).
+    Folders { host: String, asked: Option<String>, listing: Result<Folders, String> },
     /// The answer to `GetImage`, decoded for display.
     Image { image: ImageId, shown: Result<gui::ImageSource, String> },
     /// A prompt that did not reach the host, and why.
@@ -95,11 +99,10 @@ pub enum Note {
     Synced(String),
 }
 
-/// A folder on a host and what the picker shows of it.
+/// A folder on a host and what the picker shows of it: its sub-folders, and for the home folder the recent ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folders {
     pub path: String,
-    pub parent: Option<String>,
     pub folders: Vec<String>,
     pub recent: Vec<String>,
 }
@@ -320,6 +323,8 @@ impl Net {
                     Ok(ControlPush::SessionsChanged { project }) => list_sessions(&r, &h, project, &notify).await,
                     Ok(push @ ControlPush::StatusChanged { .. }) => notify(Note::Status { host: h.clone(), push }),
                     Ok(ControlPush::ModeChanged { session, mode, .. }) => notify(Note::Mode { host: h.clone(), session, mode }),
+                    Ok(ControlPush::ModelChanged { session, model, .. }) => notify(Note::Model { host: h.clone(), session, model }),
+                    Ok(ControlPush::EffortChanged { session, effort, .. }) => notify(Note::Effort { host: h.clone(), session, effort }),
                     Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
@@ -367,9 +372,9 @@ impl Net {
                     }
                 });
             }
-            Cmd::CreateSession { project, mode, .. } => {
+            Cmd::CreateSession { project, mode, model, effort, .. } => {
                 tokio::spawn(async move {
-                    match r.call(Request::CreateSession { project: project.clone(), title: None, mode }).await {
+                    match r.call(Request::CreateSession { project: project.clone(), title: None, mode, model, effort }).await {
                         Ok(Response::Session { session }) => {
                             notify(Note::SessionCreated { host: host.clone(), session });
                             list_sessions(&r, &host, project, &notify).await;
@@ -426,12 +431,12 @@ impl Net {
             }
             Cmd::ListFolders { path, .. } => {
                 tokio::spawn(async move {
-                    let listing = match r.call(Request::ListFolders { path }).await {
-                        Ok(Response::Folders { path, parent, folders, recent }) => Ok(Folders { path, parent, folders, recent }),
+                    let listing = match r.call(Request::ListFolders { path: path.clone() }).await {
+                        Ok(Response::Folders { path, folders, recent, .. }) => Ok(Folders { path, folders, recent }),
                         Ok(other) => Err(format!("unexpected reply {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
-                    notify(Note::Folders { host, listing });
+                    notify(Note::Folders { host, asked: path, listing });
                 });
             }
             Cmd::GetImage { session, image, .. } => {

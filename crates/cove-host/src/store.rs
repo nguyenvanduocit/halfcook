@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cove_proto::{
-    PermissionMode, Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource,
+    Effort, PermissionMode, Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -158,6 +158,8 @@ impl Store {
         project: &ProjectId,
         title: Option<String>,
         mode: PermissionMode,
+        model: Option<String>,
+        effort: Option<Effort>,
     ) -> Result<SessionRecord, StoreError> {
         if !self.state.projects.contains_key(project) {
             return Err(StoreError::NotFound(format!("project {project}")));
@@ -177,6 +179,8 @@ impl Store {
                 status: SessionStatus::Idle,
                 archived: false,
                 mode,
+                model,
+                effort,
             },
             claude_session_id: None,
         };
@@ -351,14 +355,14 @@ mod tests {
                 .create_project("w", work.path().to_str().unwrap(), false)
                 .unwrap();
             let auto = s
-                .create_session(&p.id, None, PermissionMode::Default)
+                .create_session(&p.id, None, PermissionMode::Default, None, None)
                 .unwrap();
             assert_eq!(
                 (auto.info.title.as_str(), auto.info.title_source),
                 ("New session", TitleSource::Auto)
             );
             let named = s
-                .create_session(&p.id, Some("mine".into()), PermissionMode::Default)
+                .create_session(&p.id, Some("mine".into()), PermissionMode::Default, None, None)
                 .unwrap();
             assert_eq!(named.info.title_source, TitleSource::User);
             assert!(!s.set_auto_title(&named.info.id, "other").unwrap());

@@ -45,6 +45,7 @@ fn cap_kind(kind: &mut EventKind, max: usize) -> bool {
         EventKind::UserPrompt { text, .. }
         | EventKind::Text { text }
         | EventKind::Thinking { text }
+        | EventKind::Draft { text, .. }
         | EventKind::Error { message: text, .. }
         | EventKind::PlanRequested { plan: text, .. } => cap_string(text, max),
         EventKind::ToolUse { input, .. } | EventKind::PermissionRequested { input, .. } => {

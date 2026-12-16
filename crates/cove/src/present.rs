@@ -1,7 +1,7 @@
 //! What the client shows for wire data, and the answers it sends back (pure).
 use std::collections::BTreeMap;
 
-use cove_proto::{ErrorKind, PermissionMode, SessionStatus};
+use cove_proto::{Effort, ErrorKind, PermissionMode, SessionStatus};
 use serde_json::Value;
 
 /// One option of an AskUserQuestion question.
@@ -151,6 +151,44 @@ pub fn mode_of(value: &str) -> Option<PermissionMode> {
     MODES.iter().find(|(_, v, _)| *v == value).map(|(m, _, _)| *m)
 }
 
+/// Models as the model select lists them: select value, label. The values are `claude --model` aliases, which
+/// follow each family's newest model; `default` leaves the choice to Claude.
+pub const MODELS: [(&str, &str); 4] = [("default", "Default model"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+
+/// The select value naming `model`.
+#[must_use]
+pub fn model_value(model: Option<&str>) -> String {
+    model.unwrap_or("default").to_owned()
+}
+
+/// The model a select value names; `None` is Claude's default.
+#[must_use]
+pub fn model_of(value: &str) -> Option<String> {
+    (value != "default").then(|| value.to_owned())
+}
+
+/// Effort levels as the effort select lists them: select value, label.
+pub const EFFORTS: [(Option<Effort>, &str, &str); 6] = [
+    (None, "default", "Default effort"),
+    (Some(Effort::Low), "low", "Low effort"),
+    (Some(Effort::Medium), "medium", "Medium effort"),
+    (Some(Effort::High), "high", "High effort"),
+    (Some(Effort::Xhigh), "xhigh", "Extra high effort"),
+    (Some(Effort::Max), "max", "Max effort"),
+];
+
+/// The select value naming `effort`.
+#[must_use]
+pub fn effort_value(effort: Option<Effort>) -> &'static str {
+    EFFORTS.iter().find(|(e, _, _)| *e == effort).map_or("default", |(_, v, _)| v)
+}
+
+/// The effort a select value names: `Some(None)` is Claude's default, `None` an unknown value.
+#[must_use]
+pub fn effort_of(value: &str) -> Option<Option<Effort>> {
+    EFFORTS.iter().find(|(_, v, _)| *v == value).map(|(e, _, _)| *e)
+}
+
 /// The client's Tailscale node name for a machine name: `cove-<machine>`, lowercased, other characters as `-`.
 #[must_use]
 pub fn client_node_name(machine: &str) -> String {
@@ -259,6 +297,70 @@ pub fn crumbs(path: &str) -> Vec<(String, String)> {
     out
 }
 
+/// `path` without surrounding spaces or a trailing `/` (`/` stays `/`).
+#[must_use]
+pub fn clean_path(path: &str) -> &str {
+    let path = path.trim();
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') { "/" } else { trimmed }
+}
+
+/// Whether `path` is `root` or inside it.
+#[must_use]
+pub fn within(path: &str, root: &str) -> bool {
+    path == root || root == "/" && path.starts_with('/') || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The folders the picker's columns list, left to right: `root`, then each folder down to `selected`, which lists
+/// last. A `selected` outside `root` starts the columns at `/`; an empty or relative one shows `root` alone.
+#[must_use]
+pub fn column_paths(root: &str, selected: &str) -> Vec<String> {
+    let selected = clean_path(selected);
+    if !selected.starts_with('/') {
+        return vec![root.to_owned()];
+    }
+    let base = if within(selected, root) { root } else { "/" };
+    let mut out = vec![base.to_owned()];
+    let rest = if base == "/" { selected } else { &selected[base.len()..] };
+    let mut at = base.to_owned();
+    for part in rest.split('/').filter(|p| !p.is_empty()) {
+        at = child_path(&at, part);
+        out.push(at.clone());
+    }
+    out
+}
+
+/// An arrow key in the folder picker's columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// The folder an arrow key moves the picker to from the last folder of `chain` (its columns, see
+/// [`column_paths`]), given the sub-folders `listed` knows of a folder: Up and Down move among the folder's
+/// siblings, Right into its first sub-folder, Left to its parent. `None`: nowhere to go.
+#[must_use]
+pub fn step<'a>(chain: &[String], listed: impl Fn(&str) -> Option<&'a [String]>, step: Step) -> Option<String> {
+    let picked = chain.last()?;
+    let first_child = || listed(picked)?.first().map(|f| child_path(picked, f));
+    let Some(parent) = chain.len().checked_sub(2).and_then(|i| chain.get(i)) else {
+        // The first column's folder itself: only into it.
+        return matches!(step, Step::Down | Step::Right).then(first_child).flatten();
+    };
+    let siblings = || listed(parent);
+    let at = || siblings()?.iter().position(|f| *f == folder_name(picked));
+    let sibling = |i: usize| siblings()?.get(i).map(|f| child_path(parent, f));
+    match step {
+        Step::Left => Some(parent.clone()),
+        Step::Right => first_child(),
+        Step::Up => sibling(at()?.checked_sub(1)?),
+        Step::Down => sibling(at().map_or(0, |i| i + 1)),
+    }
+}
+
 /// The path of sub-folder `name` of `parent`.
 #[must_use]
 pub fn child_path(parent: &str, name: &str) -> String {
@@ -305,6 +407,8 @@ mod tests {
         assert_eq!(client_node_name("Work-MacBook-Air"), "cove-work-macbook-air");
         assert_eq!(result_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])), "a\nb");
         assert_eq!(mode_of("acceptEdits"), Some(PermissionMode::AcceptEdits));
+        assert_eq!((model_of("default"), model_of("opus"), model_value(None)), (None, Some("opus".to_owned()), "default".to_owned()));
+        assert_eq!((effort_of("xhigh"), effort_of("default"), effort_of("huge")), (Some(Some(Effort::Xhigh)), Some(None), None));
     }
 
     #[test]

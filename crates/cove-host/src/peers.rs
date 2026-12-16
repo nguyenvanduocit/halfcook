@@ -10,7 +10,7 @@ use crate::agents::AgentError;
 /// Every tailnet node whose name starts with this is a cove host.
 pub const HOST_PREFIX: &str = "cove-host-";
 
-/// How long a peer may take to answer before it counts as unreachable.
+/// The reach timeout a real host runs with (see `Peers::reach_timeout`).
 pub const REACH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long to wait on this host's own node (peer list, assigned name). It answers only once control
@@ -27,16 +27,24 @@ pub enum Discovery {
 
 pub struct Peers {
     discovery: Discovery,
+    reach_timeout: Duration,
     conns: Mutex<HashMap<String, Resilient>>,
 }
 
 impl Peers {
     #[must_use]
-    pub fn new(discovery: Discovery) -> Peers {
+    pub fn new(discovery: Discovery, reach_timeout: Duration) -> Peers {
         Peers {
             discovery,
+            reach_timeout,
             conns: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How long a peer may take to answer before it counts as unreachable.
+    #[must_use]
+    pub fn reach_timeout(&self) -> Duration {
+        self.reach_timeout
     }
 
     fn conns(&self) -> std::sync::MutexGuard<'_, HashMap<String, Resilient>> {
@@ -111,14 +119,14 @@ impl Peers {
             .clone())
     }
 
-    /// The current control connection to `host`, or `Unreachable` after `REACH_TIMEOUT`.
+    /// The current control connection to `host`, or `Unreachable` after the reach timeout.
     pub async fn control(
         &self,
         node: Option<Arc<Node>>,
         host: &str,
     ) -> Result<Arc<Control>, AgentError> {
         let r = self.connection(node, host).await?;
-        match tokio::time::timeout(REACH_TIMEOUT, r.control()).await {
+        match tokio::time::timeout(self.reach_timeout, r.control()).await {
             Ok(Ok(c)) => Ok(c),
             _ => Err(AgentError::Unreachable(host.to_owned())),
         }

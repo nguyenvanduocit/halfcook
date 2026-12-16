@@ -38,7 +38,7 @@ pub(crate) fn agent_pane(app: App, pane: Pane, tool_id: String) -> Element {
         move || s.transcript.with(|t| t.tool(&id_steps).cloned().map(|i| Shown(i, None))),
         move |tool: &Option<Shown>| match tool {
             Some(Shown(Item::Tool { id, children, .. }, _)) if !children.is_empty() => column(10.0)
-                .children(children.iter().enumerate().map(|(i, c)| item_view(&cx, &format!("agent/{id}/{i}"), c)))
+                .children(children.iter().enumerate().map(|(i, c)| item_view(&cx, &format!("agent/{id}/{i}"), c, false)))
                 .into_element(),
             Some(_) => text("No steps yet.").text_size(12.0).text_color(theme().muted_foreground).into_element(),
             None => text("This agent is not in the loaded history.").text_size(12.0).text_color(theme().muted_foreground).into_element(),

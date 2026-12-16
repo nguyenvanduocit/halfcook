@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use cove_proto::{
-    ControlPush, EventKind, ImageInput, PermissionMode, Project, ProjectId, Request, SessionEvent, SessionId, SessionInfo,
+    ControlPush, Effort, EventKind, ImageInput, PermissionMode, Project, ProjectId, Request, SessionEvent, SessionId, SessionInfo,
     SessionStatus,
 };
 use gui::component::dynamic_view;
@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::attach_images::Attached;
 use crate::hosts::{Channel, Remembered, THIS_MAC, state_dir};
-use crate::net::{Cmd, Folders, Note, SignIn};
+use crate::net::{Cmd, Note, SignIn};
 use crate::view::Transcript;
 use crate::{conversation, dialogs, notify_rules, panes, settings, sidebar};
 use cove_layout::{Options, PaneId, Workspace};
@@ -56,6 +56,14 @@ pub(crate) enum Shot {
 // The pixels compare by identity, which is an equivalence.
 impl Eq for Shot {}
 
+/// One folder's sub-folders as the New project picker knows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Listing {
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
+}
+
 /// Where a notification click asks to go: a host and one of its sessions.
 type Clicks = Sender<(String, SessionId)>;
 
@@ -77,15 +85,18 @@ pub(crate) struct State {
     pub(crate) new_host: Signal<String>,
     /// The cove hosts the tailnet listed last (`Note::Discovered`).
     pub(crate) discovered: Signal<BTreeSet<String>>,
-    /// The New project dialog: open, its host, its fields, the host's error, and the folder listing it shows.
+    /// The New project dialog: open, its host, its fields and the host's error.
     pub(crate) pf_open: Signal<bool>,
     pub(crate) form_host: Signal<Option<String>>,
     pub(crate) pf_name: Signal<String>,
     pub(crate) pf_path: Signal<String>,
-    pub(crate) pf_create: Signal<bool>,
     pub(crate) pf_error: Signal<Option<String>>,
-    /// `None` while the listing is on its way.
-    pub(crate) pf_browse: Signal<Option<Result<Folders, String>>>,
+    /// The folder picker: the host's home folder (`None` while asked), its recent folders, the folder its first
+    /// column lists, and every folder listed so far by path.
+    pub(crate) pf_home: Signal<Option<Result<String, String>>>,
+    pub(crate) pf_recent: Signal<Vec<String>>,
+    pub(crate) pf_root: Signal<String>,
+    pub(crate) pf_listings: Signal<BTreeMap<String, Listing>>,
     /// Images of sent messages, by id.
     pub(crate) images: Signal<BTreeMap<String, Shot>>,
     /// Each session's last known status by (host, session id), from every status push and, for sessions not
@@ -121,8 +132,9 @@ pub(crate) struct Pane {
     pub(crate) older_done: Signal<bool>,
     /// The session's history has arrived (or came from `App::seen`): until then the transcript shows nothing.
     pub(crate) loaded: Signal<bool>,
-    /// The folded-open tool cards and thinking blocks, by item key.
-    pub(crate) expanded: Signal<BTreeSet<String>>,
+    /// The folds (tool cards, thinking blocks, step groups) the user opened or closed, by item key: `true` is open.
+    /// A fold the user never touched shows its default.
+    pub(crate) expanded: Signal<BTreeMap<String, bool>>,
     /// The background agent shown in the right panel, by the `Agent`/`Task` tool call that launched it.
     pub(crate) agent_open: Signal<Option<String>>,
     /// The right panel (the session's details, or the agent `agent_open` names) shows.
@@ -145,7 +157,7 @@ impl Pane {
             transcript: Signal::new(Transcript::default()),
             older_done: Signal::new(false),
             loaded: Signal::new(false),
-            expanded: Signal::new(BTreeSet::new()),
+            expanded: Signal::new(BTreeMap::new()),
             agent_open: Signal::new(None),
             details: Signal::new(details),
             loading_older: Signal::new(false),
@@ -227,9 +239,11 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
         form_host: Signal::new(None),
         pf_name: Signal::new(String::new()),
         pf_path: Signal::new(String::new()),
-        pf_create: Signal::new(true),
         pf_error: Signal::new(None),
-        pf_browse: Signal::new(None),
+        pf_home: Signal::new(None),
+        pf_recent: Signal::new(Vec::new()),
+        pf_root: Signal::new(String::new()),
+        pf_listings: Signal::new(BTreeMap::new()),
         images: Signal::new(BTreeMap::new()),
         statuses: Signal::new(BTreeMap::new()),
         undelivered: Signal::new(None),
@@ -356,7 +370,6 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         Note::ProjectCreated { error: Some(e), .. } => s.pf_error.set(Some(e)),
         Note::ProjectCreated { error: None, .. } => gui::batch(|| {
             s.pf_open.set(false);
-            s.pf_browse.set(None);
             s.pf_name.set(String::new());
             s.pf_path.set(String::new());
             s.pf_error.set(None);
@@ -372,7 +385,9 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             });
             open_session(app, host, id);
         }
-        Note::Mode { host, session, mode } => store_mode(s, &host, &session, mode),
+        Note::Mode { host, session, mode } => store_info(s, &host, &session, |x| x.mode = mode),
+        Note::Model { host, session, model } => store_info(s, &host, &session, |x| x.model = model),
+        Note::Effort { host, session, effort } => store_info(s, &host, &session, |x| x.effort = effort),
         Note::Event { host, ev } => {
             if let Some(pane) = pane_showing(s, &host, &ev.session) {
                 fetch_images(app, &host, std::slice::from_ref(&ev));
@@ -405,20 +420,22 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 });
             }
         }
-        Note::Folders { host, listing } => {
-            if s.form_host.get_untracked().as_deref() == Some(host.as_str()) {
-                // Only the first listing (the home folder) carries the recent folders: keep them while browsing.
-                let kept = s.pf_browse.with_untracked(|b| match b {
-                    Some(Ok(f)) => f.recent.clone(),
-                    _ => Vec::new(),
-                });
-                let listing = listing.map(|mut f| {
-                    if f.recent.is_empty() {
-                        f.recent = kept;
+        Note::Folders { host, asked, listing } => {
+            if s.pf_open.get_untracked() && s.form_host.get_untracked().as_deref() == Some(host.as_str()) {
+                gui::batch(|| match (asked, listing) {
+                    (None, Ok(f)) => {
+                        s.pf_home.set(Some(Ok(f.path.clone())));
+                        s.pf_recent.set(f.recent);
+                        s.pf_root.set(f.path.clone());
+                        s.pf_listings.update(|m| {
+                            m.insert(f.path, Listing::Ready(f.folders));
+                        });
                     }
-                    f
+                    (None, Err(e)) => s.pf_home.set(Some(Err(e))),
+                    (Some(asked), listing) => s.pf_listings.update(|m| {
+                        m.insert(asked, listing.map_or_else(Listing::Failed, |f| Listing::Ready(f.folders)));
+                    }),
                 });
-                s.pf_browse.set(Some(listing));
             }
         }
         Note::Image { image, shown } => s.images.update(|m| {
@@ -666,7 +683,7 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
     let cached = app.seen.borrow().get(&(host.clone(), session.0.clone())).cloned();
     gui::batch(|| {
         pane.loaded.set(cached.is_some());
-        pane.expanded.update(BTreeSet::clear);
+        pane.expanded.update(BTreeMap::clear);
         pane.agent_open.set(None);
         pane.transcript.update(|t| *t = cached.unwrap_or_default());
         pane.older_done.set(false);
@@ -680,32 +697,54 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
     send(app, Cmd::Open { host, session });
 }
 
-/// Starts a session in `project` of `host`, in the mode last picked; it opens once the host made it.
+/// Starts a session in `project` of `host`, in the mode, model and effort last picked; it opens once the host made it.
 pub(crate) fn new_session(app: &App, host: String, project: ProjectId) {
-    let mode = app.s.remembered.with_untracked(|r| r.last_mode);
-    send(app, Cmd::CreateSession { host, project, mode });
+    let (mode, model, effort) = app.s.remembered.with_untracked(|r| (r.last_mode, r.last_model.clone(), r.last_effort));
+    send(app, Cmd::CreateSession { host, project, mode, model, effort });
 }
 
-/// `pane`'s session's permission mode, as its host last told. Tracks the pane's session and `hosts`.
-pub(crate) fn open_mode(s: State, pane: Pane) -> PermissionMode {
-    let Some((host, id)) = pane.open.get() else { return PermissionMode::default() };
-    s.hosts.with(|hs| find_session(hs, &host, &id)).map(|(x, _)| x.mode).unwrap_or_default()
+/// `pane`'s session as its host last told. Tracks the pane's session and `hosts`.
+pub(crate) fn open_info(s: State, pane: Pane) -> Option<SessionInfo> {
+    let (host, id) = pane.open.get()?;
+    s.hosts.with(|hs| find_session(hs, &host, &id)).map(|(x, _)| x)
 }
 
 /// Switches `pane`'s session to `mode`, and remembers it for new sessions.
 pub(crate) fn set_open_mode(app: &App, pane: Pane, mode: PermissionMode) {
     let s = app.s;
     let Some((host, session)) = pane.open.get_untracked() else { return };
-    store_mode(s, &host, &session, mode);
+    store_info(s, &host, &session, |x| x.mode = mode);
     s.remembered.update(|r| r.last_mode = mode);
     save_remembered(app);
     send(app, Cmd::Send { host, req: Request::SetPermissionMode { session, mode } });
 }
 
-fn store_mode(s: State, host: &str, session: &SessionId, mode: PermissionMode) {
+/// Switches `pane`'s session to `model` (`None`: Claude's default), and remembers it for new sessions.
+pub(crate) fn set_open_model(app: &App, pane: Pane, model: Option<String>) {
+    let s = app.s;
+    let Some((host, session)) = pane.open.get_untracked() else { return };
+    let stored = model.clone();
+    store_info(s, &host, &session, |x| x.model = stored);
+    s.remembered.update(|r| r.last_model.clone_from(&model));
+    save_remembered(app);
+    send(app, Cmd::Send { host, req: Request::SetModel { session, model } });
+}
+
+/// Switches `pane`'s session to `effort` (`None`: Claude's default), and remembers it for new sessions.
+pub(crate) fn set_open_effort(app: &App, pane: Pane, effort: Option<Effort>) {
+    let s = app.s;
+    let Some((host, session)) = pane.open.get_untracked() else { return };
+    store_info(s, &host, &session, |x| x.effort = effort);
+    s.remembered.update(|r| r.last_effort = effort);
+    save_remembered(app);
+    send(app, Cmd::Send { host, req: Request::SetEffort { session, effort } });
+}
+
+/// Applies `f` to `session` of `host` in the client's copy of the host's sessions.
+fn store_info(s: State, host: &str, session: &SessionId, f: impl FnOnce(&mut SessionInfo)) {
     with_host(s, host, |h| {
         if let Some(x) = h.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|x| x.id == *session) {
-            x.mode = mode;
+            f(x);
         }
     });
 }
@@ -763,9 +802,11 @@ pub(crate) fn new_project(app: &App, host: &str) {
         s.form_host.set(Some(host.to_owned()));
         s.pf_name.set(String::new());
         s.pf_path.set(String::new());
-        s.pf_create.set(true);
         s.pf_error.set(None);
-        s.pf_browse.set(None);
+        s.pf_home.set(None);
+        s.pf_recent.set(Vec::new());
+        s.pf_root.set(String::new());
+        s.pf_listings.set(BTreeMap::new());
         s.pf_open.set(true);
     });
     send(app, Cmd::ListFolders { host: host.to_owned(), path: None });
@@ -928,5 +969,55 @@ mod tests {
             println!("> {line}\n{}", answer.lines().take(12).collect::<Vec<_>>().join("\n"));
         }
     }
-}
 
+    /// Renders a made-up transcript (prompt, thinking, text between folded step groups) headless into
+    /// `target/mock.png`, with no host: `cargo test -p cove mock_transcript -- --ignored`.
+    #[test]
+    #[ignore = "development aid: writes a picture"]
+    fn mock_transcript() {
+        use cove_proto::{EventKind, SessionEvent};
+        let session = SessionId("mock".into());
+        let events = vec![
+            EventKind::UserPrompt { text: "spacing hơi lớn đó".into(), images: vec![] },
+            EventKind::Thinking { text: "Looking at the rows.".into() },
+            EventKind::Text { text: "Mình sẽ mở Todo, **chuẩn hóa tiêu chí nghiệm thu** và bổ sung ví dụ.".into() },
+            EventKind::ToolUse { id: "t1".into(), name: "Bash".into(), input: serde_json::json!({"command": "cargo check"}), server: false },
+            EventKind::ToolResult { tool_use_id: "t1".into(), content: serde_json::json!("ok"), is_error: false, structured: None },
+            EventKind::Thinking { text: "It compiles.".into() },
+            EventKind::Text { text: "A peer session is blocked on my in-progress wiring so it compiles, then message them, which wraps onto a second line.".into() },
+            EventKind::ToolUse { id: "t2".into(), name: "Read".into(), input: serde_json::json!({"file_path": "a.rs"}), server: false },
+            EventKind::ToolResult { tool_use_id: "t2".into(), content: serde_json::json!("ok"), is_error: false, structured: None },
+            EventKind::Text { text: "The whole client compiles now.".into() },
+            EventKind::Done { cost_usd: Some(10.8576) },
+            EventKind::StatusChanged { status: SessionStatus::Idle, account: None },
+        ];
+        let component = move || {
+            let (events, session) = (events.clone(), session.clone());
+            gui::component::once::component(move || {
+                let mut theme = shadcn::Theme::default();
+                theme.scheme = shadcn::Scheme::Dark;
+                shadcn::install(theme, shadcn::VEGA);
+                chatcn::theme::install(chatcn::Preset::Ink.into());
+                let app = start(Some(PathBuf::from("/nonexistent/cove-mock.sock")), Channel::Dev);
+                app.s.reopen.set(None);
+                let mut t = Transcript::default();
+                for (seq, kind) in (1..).zip(events.clone()) {
+                    t.apply(SessionEvent { session: session.clone(), seq, at: String::new(), truncated: false, kind });
+                }
+                if let Some(pane) = app.s.panes.with_untracked(|p| p.values().next().copied()) {
+                    pane.open.set(Some((THIS_MAC.to_owned(), session.clone())));
+                    pane.transcript.update(|old| *old = t);
+                    pane.loaded.set(true);
+                }
+                root(app)
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1100, 760, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        println!("{}", session.run("screenshot target/mock.png").unwrap());
+        if let Ok(cmd) = std::env::var("COVE_MOCK_RUN") {
+            for cmd in cmd.split(';') { println!("{}", session.run(cmd).unwrap_or_else(|e| e)); }
+        }
+    }
+}
