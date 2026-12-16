@@ -1,4 +1,4 @@
-//! A background agent in the right pane, drawn as a chat of its own: what it was asked, its steps and replies,
+//! A background agent in a tab of the right panel, drawn as a chat of its own: what it was asked, its steps and replies,
 //! whether it still runs with Stop, and a composer whose messages the main session forwards to it.
 //! Its items are the ones nested under the `Agent`/`Task` tool call that launched it.
 use std::rc::Rc;
@@ -6,8 +6,8 @@ use std::rc::Rc;
 use cove_proto::{Request, TaskInfo};
 use gui::component::dynamic_view;
 use gui::prelude::*;
-use gui::{Callback, Color, Element, Icon, Signal, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, button, theme, tooltip};
+use gui::{Callback, Color, Element, Signal, text};
+use shadcn::theme;
 
 use crate::app::{App, BLUE, Pane, Undelivered, column, dot, row, send_open};
 use crate::chat::{self, ChatActions, ChatProps, Side, Slot};
@@ -17,31 +17,15 @@ use crate::items::Cx;
 use crate::present;
 use crate::view::Item;
 
-/// The pane for the agent launched by tool call `tool_id`.
+/// The tab for the agent launched by tool call `tool_id`: whether it still runs, over its chat. The tab names it.
 pub(crate) fn agent_pane(app: App, pane: Pane, tool_id: String) -> Element {
     let s = pane;
     let t = theme();
-    let (id_task, id_title) = (tool_id.clone(), tool_id.clone());
-    let back = tooltip(
-        button(ButtonVariant::Ghost, ButtonSize::IconSm)
-            .named("agent-back")
-            .child(icon(Icon::ArrowLeft).size(14.0))
-            .on_click(move |_| s.agent_open.set(None)),
-        text("Back to details"),
-    );
+    let id_task = tool_id.clone();
     let header = row(8.0)
-        .min_height(36.0)
-        .padding_x(12.0)
-        .child(back)
-        .child(icon(Icon::Bot).size(14.0).text_color(t.muted_foreground))
-        .child(
-            text_bound(move || title(s, &id_title))
-                .font_weight(600)
-                .text_size(13.0)
-                .truncate(true)
-                .flex_grow(1.0)
-                .min_width(0.0),
-        )
+        .min_height(32.0)
+        .flex_shrink(0.0)
+        .padding_x(16.0)
         .child(dynamic_view(
             move || running_task(s, &id_task),
             |task: &Option<TaskInfo>| state(task.is_some()),
@@ -51,8 +35,6 @@ pub(crate) fn agent_pane(app: App, pane: Pane, tool_id: String) -> Element {
         .width(pct(100.0))
         .height(pct(100.0))
         .background(t.background)
-        .border_left(1.0)
-        .border_color(t.sidebar_border)
         .child(header)
         .child(
             column(0.0)
@@ -210,7 +192,7 @@ fn running_task(s: Pane, tool_id: &str) -> Option<TaskInfo> {
 }
 
 /// The task's description while it runs, else the tool call's own summary.
-fn title(s: Pane, tool_id: &str) -> String {
+pub(crate) fn title(s: Pane, tool_id: &str) -> String {
     if let Some(task) = running_task(s, tool_id) {
         return task.description;
     }

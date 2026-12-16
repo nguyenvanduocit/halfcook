@@ -655,7 +655,7 @@ fn agent_row(
     row(8.0)
         .named(name)
         .cursor(Cursor::Pointer)
-        .on_click(move |_| pane.agent_open.set(Some(id.clone())))
+        .on_click(move |_| crate::side_tabs::open_agent(pane, id.clone()))
         .child(text(label.to_owned()).text_color(t.muted_foreground).flex_shrink(0.0))
         .child(text(what.to_owned()).truncate(true).min_width(0.0))
         .when_some(model, |r, m| r.child(text(m).text_color(t.muted_foreground).flex_shrink(0.0)))
@@ -686,7 +686,7 @@ fn open_agent(s: Pane, id: &str) -> Element {
             .named("open-agent")
             .aria_label("Open agent")
             .child(icon(Icon::ExternalLink).size(12.0))
-            .on_click(move |_| s.agent_open.set(Some(id.clone()))),
+            .on_click(move |_| crate::side_tabs::open_agent(s, id.clone())),
         text("Open agent"),
     )
     .into_element()

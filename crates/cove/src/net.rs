@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cove_net::{AuthState, Control, Dialer, Link, Node, Resilient};
+use cove_net::{AuthState, Control, Dialer, Link, NetError, Node, Resilient};
 
 use crate::hosts::Channel;
 use cove_proto::{
-    AttachFrom, ControlPush, Effort, HostInfo, HostModels, ImageId, ImageInput, PermissionMode, Project,
-    ProjectId, Request, Response, SessionEvent, SessionId, SessionInfo, SessionLive,
+    AttachFrom, ContextDetail, ControlPush, Effort, ErrorCode, HostInfo, HostModels, ImageId,
+    ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent, SessionId,
+    SessionInfo, SessionLive, SessionProcesses,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -63,6 +64,16 @@ pub enum Cmd {
     ListFolders {
         host: String,
         path: Option<String>,
+    },
+    /// What fills a session's context window; answered with `Note::ContextDetail`.
+    GetContextDetail {
+        host: String,
+        session: SessionId,
+    },
+    /// A session's CLI process tree; answered with `Note::Processes`.
+    GetProcesses {
+        host: String,
+        session: SessionId,
     },
     /// The bytes of an image a user message carries.
     GetImage {
@@ -231,6 +242,18 @@ pub enum Note {
         host: String,
         session: SessionId,
         live: SessionLive,
+    },
+    /// The answer to `GetContextDetail`, or why there is none, in words for the panel.
+    ContextDetail {
+        host: String,
+        session: SessionId,
+        detail: Result<ContextDetail, String>,
+    },
+    /// The answer to `GetProcesses`, or why there is none, in words for the panel.
+    Processes {
+        host: String,
+        session: SessionId,
+        processes: Result<SessionProcesses, String>,
     },
     /// The answer to `GetImage`, `ReadImage` or `FetchImage`, decoded for display.
     Image {
@@ -726,6 +749,8 @@ impl Net {
             | Cmd::Close { host, .. }
             | Cmd::LoadBefore { host, .. }
             | Cmd::ListFolders { host, .. }
+            | Cmd::GetContextDetail { host, .. }
+            | Cmd::GetProcesses { host, .. }
             | Cmd::GetImage { host, .. }
             | Cmd::ReadImage { host, .. }
             | Cmd::Prompt { host, .. }
@@ -910,6 +935,44 @@ impl Net {
                     });
                 });
             }
+            Cmd::GetContextDetail { session, .. } => {
+                tokio::spawn(async move {
+                    let req = Request::GetContextDetail {
+                        session: session.clone(),
+                    };
+                    let detail = match r.call(req).await {
+                        Ok(Response::ContextDetail { detail }) => Ok(detail),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(NetError::Refused {
+                            code: ErrorCode::NotFound,
+                            ..
+                        }) => Err(NOT_RUNNING.to_owned()),
+                        Err(e) => Err(refusal(&e)),
+                    };
+                    notify(Note::ContextDetail {
+                        host,
+                        session,
+                        detail,
+                    });
+                });
+            }
+            Cmd::GetProcesses { session, .. } => {
+                tokio::spawn(async move {
+                    let req = Request::GetProcesses {
+                        session: session.clone(),
+                    };
+                    let processes = match r.call(req).await {
+                        Ok(Response::Processes { processes }) => Ok(processes),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(refusal(&e)),
+                    };
+                    notify(Note::Processes {
+                        host,
+                        session,
+                        processes,
+                    });
+                });
+            }
             Cmd::GetImage { session, image, .. } => {
                 tokio::spawn(async move {
                     let shown = match r
@@ -1033,11 +1096,25 @@ impl Net {
             Cmd::Send { req, .. } => {
                 tokio::spawn(async move {
                     if let Err(e) = r.call(req).await {
-                        notify(Note::Failed(format!("{host}: {e}")));
+                        notify(Note::Failed(format!("{host}: {}", refusal(&e))));
                     }
                 });
             }
         }
+    }
+}
+
+/// Why a session has no context or processes to show: no CLI runs for it.
+pub(crate) const NOT_RUNNING: &str = "Claude is not running in this session; its next prompt starts it.";
+
+/// Why a call failed, in words; a host older than the request says it does not do that yet.
+fn refusal(e: &NetError) -> String {
+    match e {
+        NetError::Refused {
+            code: ErrorCode::Unsupported,
+            ..
+        } => "This host does not do this yet; update cove on it.".to_owned(),
+        other => other.to_string(),
     }
 }
 

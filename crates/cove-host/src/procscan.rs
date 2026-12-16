@@ -138,3 +138,139 @@ impl ProcScan for SysinfoScan {
         gone_within(&mut sys, &mut refresh)
     }
 }
+
+/// One row of the process table, as a session's process tree shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcRow {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub name: String,
+    pub args: String,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub running_secs: u64,
+}
+
+/// `root` and every process under it, depth first, children in pid order; empty when `root` is not in `rows`.
+#[must_use]
+pub fn process_tree(rows: &[ProcRow], root: u32) -> Vec<cove_proto::ProcessInfo> {
+    let mut children = std::collections::HashMap::<u32, Vec<&ProcRow>>::new();
+    for r in rows {
+        if let Some(parent) = r.parent.filter(|&p| p != r.pid) {
+            children.entry(parent).or_default().push(r);
+        }
+    }
+    for list in children.values_mut() {
+        list.sort_by_key(|r| r.pid);
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<(&ProcRow, u8)> = rows
+        .iter()
+        .filter(|r| r.pid == root)
+        .map(|r| (r, 0))
+        .take(1)
+        .collect();
+    while let Some((r, depth)) = stack.pop() {
+        if !seen.insert(r.pid) {
+            continue;
+        }
+        out.push(cove_proto::ProcessInfo {
+            pid: r.pid,
+            depth,
+            name: r.name.clone(),
+            args: r.args.clone(),
+            cpu_percent: r.cpu_percent,
+            memory_bytes: r.memory_bytes,
+            running_secs: r.running_secs,
+        });
+        if let Some(kids) = children.get(&r.pid) {
+            stack.extend(kids.iter().rev().map(|k| (*k, depth.saturating_add(1))));
+        }
+    }
+    out
+}
+
+/// Samples the process table for session process trees. It keeps the last sample, so a process's CPU use is
+/// measured since the previous request.
+#[derive(Default)]
+pub struct ProcessSampler(std::sync::Mutex<Option<sysinfo::System>>);
+
+impl ProcessSampler {
+    /// `root`'s process tree now. Blocks while it reads the process table.
+    pub fn tree(&self, root: u32) -> Vec<cove_proto::ProcessInfo> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sys = guard.get_or_insert_with(System::new);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_cmd(UpdateKind::OnlyIfNotSet),
+        );
+        let rows: Vec<ProcRow> = sys
+            .processes()
+            .values()
+            .map(|p| ProcRow {
+                pid: p.pid().as_u32(),
+                parent: p.parent().map(sysinfo::Pid::as_u32),
+                name: p.name().to_string_lossy().into_owned(),
+                args: p
+                    .cmd()
+                    .iter()
+                    .skip(1)
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                cpu_percent: p.cpu_usage(),
+                memory_bytes: p.memory(),
+                running_secs: p.run_time(),
+            })
+            .collect();
+        process_tree(&rows, root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(pid: u32, parent: Option<u32>) -> ProcRow {
+        ProcRow {
+            pid,
+            parent,
+            name: format!("p{pid}"),
+            args: String::new(),
+            cpu_percent: 0.0,
+            memory_bytes: 0,
+            running_secs: 0,
+        }
+    }
+
+    #[test]
+    fn process_tree_is_depth_first_under_the_root() {
+        // 10 ─ 30 ─ 31
+        //    └ 20
+        // 1 and 40 are outside the tree; 50 is its own parent.
+        let rows = [
+            row(1, None),
+            row(31, Some(30)),
+            row(20, Some(10)),
+            row(10, Some(1)),
+            row(30, Some(10)),
+            row(40, Some(1)),
+            row(50, Some(50)),
+        ];
+        let tree: Vec<(u32, u8)> = process_tree(&rows, 10)
+            .iter()
+            .map(|p| (p.pid, p.depth))
+            .collect();
+        assert_eq!(tree, [(10, 0), (20, 1), (30, 1), (31, 2)]);
+        assert!(process_tree(&rows, 99).is_empty());
+    }
+}

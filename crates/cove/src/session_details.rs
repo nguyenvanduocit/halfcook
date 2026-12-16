@@ -1,143 +1,385 @@
-//! A pane's session's details, in a panel on the right of its conversation: its status, where it runs, the
-//! account it uses, its background tasks, and the latest rate limit and error.
-use cove_proto::{Request, SessionAccount, SessionStatus, TaskInfo};
+//! The Details tab of a session's side panel: its status, where it runs, the account it uses, the latest rate
+//! limit and error, and its CLI's process tree with Interrupt and Restart CLI.
+use std::time::Duration;
+
+use cove_proto::{Request, SessionAccount, SessionProcesses, SessionStatus};
 use gui::component::{dynamic_view, show};
 use gui::prelude::*;
-use gui::{Color, Div, Element, div, text, text_bound};
-use shadcn::{SelectSize, select, theme};
+use gui::{Color, Div, Element, Signal, div, text, text_bound};
+use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, select, theme};
 
 use crate::account_pool::Choice;
-use crate::app::{AMBER, App, BLUE, Pane, State, column, dot, row, send_open, status_color};
+use crate::app::{AMBER, App, GREEN, Pane, State, column, dot, row, send, send_open, status_color};
 use crate::conversation::{open_session_info, status_of};
+use crate::net::Cmd;
 use crate::present;
 
 pub(crate) fn session_details(app: App, pane: Pane) -> Element {
     let (s, p) = (app.s, pane);
-    let t = theme();
-    column(0.0)
+    poll_processes(app.clone(), p);
+    let picker_app = app.clone();
+    column(16.0)
         .named("session-details")
-        .width(pct(100.0))
-        .height(pct(100.0))
-        .background(t.sidebar)
-        .border_left(1.0)
-        .border_color(t.sidebar_border)
+        .child(field(
+            "Status",
+            dynamic_view(
+                move || status_of(s, p),
+                |st: &Option<SessionStatus>| status_line(*st),
+            ),
+        ))
+        .child(field(
+            "Host",
+            text_bound(move || {
+                p.open
+                    .with(|o| o.as_ref().map(|(h, _)| crate::app::host_label(s, h)))
+                    .unwrap_or_default()
+            }),
+        ))
+        .child(field(
+            "Folder",
+            text_bound(move || {
+                open_session_info(s, p)
+                    .map(|(_, p)| p.path)
+                    .unwrap_or_default()
+            }),
+        ))
+        .child(field_bound(
+            move || account_title(s, p),
+            dynamic_view(
+                move || account_choices(s, p),
+                move |choices: &Vec<Choice>| account_picker(picker_app.clone(), p, choices.clone()),
+            ),
+        ))
+        .child(show(
+            move || p.transcript.with(|t| t.header().rate_limit_until.is_some()),
+            move || {
+                field(
+                    "Rate limited until",
+                    text_bound(move || {
+                        p.transcript
+                            .with(|t| t.header().rate_limit_until.clone().unwrap_or_default())
+                    })
+                    .text_color(Color::hex(AMBER)),
+                )
+            },
+        ))
+        .child(show(
+            move || p.transcript.with(|t| t.header().last_error.is_some()),
+            move || {
+                field(
+                    "Last error",
+                    text_bound(move || {
+                        let h = p
+                            .open
+                            .with(|o| o.as_ref().map(|(h, _)| h.clone()))
+                            .unwrap_or_default();
+                        p.transcript.with(|t| match &t.header().last_error {
+                            Some((kind, msg)) => present::error_action(*kind, &h)
+                                .unwrap_or_else(|| present::cut(msg, 160)),
+                            None => String::new(),
+                        })
+                    })
+                    .text_color(theme().destructive),
+                )
+            },
+        ))
+        .child(column(6.0).child(label("Process")).child(dynamic_view(
+            move || {
+                (
+                    p.processes.with(|x| ProcessView::of(x.as_ref())),
+                    status_of(s, p) == Some(SessionStatus::Running),
+                )
+            },
+            move |(view, working): &(ProcessView, bool)| process_box(&app, p, view, *working),
+        )))
+        .into_element()
+}
+
+/// How often the details ask the host for the session's processes while they show.
+const PROCESS_POLL: Duration = Duration::from_secs(2);
+
+/// Asks for the open session's processes now and every `PROCESS_POLL` while the calling view lives: the
+/// effect and its timer belong to it and stop with it.
+fn poll_processes(app: App, p: Pane) {
+    let tick = Signal::new(0_u64);
+    gui::Effect::new(move || {
+        let _ = tick.get();
+        if let Some((host, session)) = p.open.get() {
+            send(&app, Cmd::GetProcesses { host, session });
+        }
+        gui::clock::after(PROCESS_POLL, move || {
+            tick.update(|n| *n = n.wrapping_add(1))
+        });
+    });
+}
+
+/// The light green of a working CLI.
+const WORKING: u32 = 0x4ade80;
+
+/// The process box's words, read from the host's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessView {
+    /// "Reading…", why the host did not answer, or that no CLI runs; `None` with a table.
+    note: Option<String>,
+    rows: Vec<ProcessRow>,
+    /// Total CPU and memory, `3.1% CPU · 218 MB`; empty without rows.
+    totals: String,
+    /// `Claude Code 2.1.348`, or empty.
+    version: String,
+}
+
+/// One process's cells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessRow {
+    depth: u8,
+    name: String,
+    args: String,
+    pid: String,
+    cpu: String,
+    memory: String,
+    running: String,
+}
+
+impl ProcessView {
+    fn of(procs: Option<&Result<SessionProcesses, String>>) -> ProcessView {
+        let empty = |note: &str| ProcessView {
+            note: Some(note.to_owned()),
+            rows: Vec::new(),
+            totals: String::new(),
+            version: String::new(),
+        };
+        let x = match procs {
+            None => return empty("Reading…"),
+            Some(Err(e)) => return empty(e),
+            Some(Ok(x)) => x,
+        };
+        let version = x
+            .cli_version
+            .as_ref()
+            .map(|v| format!("Claude Code {v}"))
+            .unwrap_or_default();
+        if x.processes.is_empty() {
+            return ProcessView {
+                version,
+                ..empty(crate::net::NOT_RUNNING)
+            };
+        }
+        let cpu: f32 = x.processes.iter().map(|p| p.cpu_percent).sum();
+        let mem: u64 = x.processes.iter().map(|p| p.memory_bytes).sum();
+        ProcessView {
+            note: None,
+            rows: x
+                .processes
+                .iter()
+                .map(|p| ProcessRow {
+                    depth: p.depth,
+                    name: p.name.clone(),
+                    args: p.args.clone(),
+                    pid: p.pid.to_string(),
+                    cpu: present::percent(p.cpu_percent),
+                    memory: present::memory(p.memory_bytes),
+                    running: present::duration(p.running_secs),
+                })
+                .collect(),
+            totals: format!("{} CPU · {}", present::percent(cpu), present::memory(mem)),
+            version,
+        }
+    }
+}
+
+/// The session's CLI and the processes under it: whether it works, how many there are and what they use, one
+/// row each, then the CLI's version with Interrupt and Restart CLI.
+fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element {
+    let t = theme();
+    let n = view.rows.len();
+    let (word, color) = if working {
+        ("Working", Color::hex(WORKING))
+    } else {
+        ("Idle", t.muted_foreground)
+    };
+    let header = row(8.0)
+        .padding_x(12.0)
+        .height(36.0)
+        .child(dot(color, 6.0))
         .child(
-            row(0.0)
-                .min_height(36.0)
-                .padding_x(16.0)
-                .child(text("Details").font_weight(600).text_size(13.0)),
+            text(word)
+                .text_size(12.0)
+                .font_weight(500)
+                .text_color(color),
+        )
+        // A count only over a table: "0 processes" beside a note would read as a fact the host never told.
+        .child(
+            text(if view.note.is_some() {
+                String::new()
+            } else {
+                format!("{n} process{}", if n == 1 { "" } else { "es" })
+            })
+                .text_size(12.0)
+                .text_color(t.muted_foreground)
+                .flex_grow(1.0),
         )
         .child(
-            column(16.0)
+            text(view.totals.clone())
+                .text_size(12.0)
+                .text_color(t.muted_foreground),
+        );
+    let body = match &view.note {
+        Some(words) => note(words),
+        None => process_table(&view.rows),
+    };
+    let (interrupt_app, restart_app) = (app.clone(), app.clone());
+    let cli_runs = !view.rows.is_empty();
+    let footer = working || cli_runs || !view.version.is_empty();
+    column(0.0)
+        .named("process-box")
+        .radius(10.0)
+        .border(1.0)
+        .border_color(t.border)
+        .overflow(Overflow::Hidden)
+        .child(header)
+        .when(working, |c| {
+            c.child(
+                div()
+                    .height(2.0)
+                    .width(pct(100.0))
+                    .background(Color::hex(GREEN)),
+            )
+        })
+        .child(body)
+        .when(footer, |c| c.child(
+            row(8.0)
+                .padding_x(12.0)
+                .padding_bottom(12.0)
+                .child(
+                    text(view.version.clone())
+                        .text_size(11.0)
+                        .text_color(t.muted_foreground)
+                        .truncate(true)
+                        .min_width(0.0)
+                        .flex_grow(1.0),
+                )
+                // Each button only where it acts: Interrupt during a turn, Restart CLI while a CLI runs.
+                .when(working, |r| {
+                    r.child(
+                        button(ButtonVariant::Outline, ButtonSize::Sm)
+                            .named("process-interrupt")
+                            .child("Interrupt")
+                            .on_click(move |_| {
+                                send_open(&interrupt_app, p, |session| Request::Interrupt { session });
+                            }),
+                    )
+                })
+                .when(cli_runs, |r| {
+                    r.child(
+                        button(ButtonVariant::Outline, ButtonSize::Sm)
+                            .named("process-restart")
+                            .child("Restart CLI")
+                            .on_click(move |_| {
+                                send_open(&restart_app, p, |session| Request::RestartCli { session });
+                            }),
+                    )
+                }),
+        ))
+        .into_element()
+}
+
+/// The process tree as a table: Process, PID, CPU, Memory, Running.
+fn process_table(rows: &[ProcessRow]) -> Element {
+    let t = theme();
+    let head = |v: &str, w: f32| {
+        text(v.to_owned())
+            .text_size(11.0)
+            .text_color(t.muted_foreground)
+            .width(w)
+            .flex_shrink(0.0)
+            .text_align(TextAlign::Right)
+            .into_element()
+    };
+    column(0.0)
+        .padding_x(12.0)
+        .padding_y(8.0)
+        .child(
+            row(0.0)
+                .height(24.0)
+                .child(
+                    text("Process")
+                        .text_size(11.0)
+                        .text_color(t.muted_foreground)
+                        .flex_grow(1.0),
+                )
+                .child(head("PID", 52.0))
+                .child(head("CPU", 44.0))
+                .child(head("Memory", 60.0))
+                .child(head("Running", 52.0)),
+        )
+        .children(rows.iter().map(proc_row))
+        .into_element()
+}
+
+/// One process: its name and muted arguments, indented under its parent, then pid, CPU, memory and age.
+fn proc_row(x: &ProcessRow) -> Element {
+    let t = theme();
+    let num = |v: &str, w: f32| {
+        text(v.to_owned())
+            .text_size(12.0)
+            .width(w)
+            .flex_shrink(0.0)
+            .text_align(TextAlign::Right)
+            .into_element()
+    };
+    row(0.0)
+        .height(28.0)
+        .child(
+            row(6.0)
                 .flex_grow(1.0)
-                .min_height(0.0)
-                .overflow_y(Overflow::Scroll)
-                .padding_x(16.0)
-                .padding_top(8.0)
-                .padding_bottom(16.0)
-                .child(field(
-                    "Status",
-                    dynamic_view(
-                        move || status_of(s, p),
-                        |st: &Option<SessionStatus>| status_line(*st),
-                    ),
-                ))
-                .child(field(
-                    "Host",
-                    text_bound(move || {
-                        p.open
-                            .with(|o| o.as_ref().map(|(h, _)| crate::app::host_label(s, h)))
-                            .unwrap_or_default()
-                    }),
-                ))
-                .child(field(
-                    "Folder",
-                    text_bound(move || {
-                        open_session_info(s, p)
-                            .map(|(_, p)| p.path)
-                            .unwrap_or_default()
-                    }),
-                ))
-                .child(field_bound(
-                    move || account_title(s, p),
-                    dynamic_view(
-                        move || account_choices(s, p),
-                        move |choices: &Vec<Choice>| {
-                            account_picker(app.clone(), p, choices.clone())
-                        },
-                    ),
-                ))
-                .child(show(
-                    move || p.transcript.with(|t| !t.header().running_tasks.is_empty()),
-                    move || {
-                        field_bound(
-                            move || {
-                                let n = p.transcript.with(|t| t.header().running_tasks.len());
-                                format!("Background task{}", if n == 1 { "" } else { "s" })
-                            },
-                            dynamic_view(
-                                move || p.transcript.with(|t| t.header().running_tasks.clone()),
-                                move |tasks: &Vec<TaskInfo>| {
-                                    column(4.0)
-                                        .children(tasks.iter().map(|task| task_row(p, task)))
-                                        .into_element()
-                                },
-                            ),
-                        )
-                    },
-                ))
-                .child(show(
-                    move || p.transcript.with(|t| t.header().rate_limit_until.is_some()),
-                    move || {
-                        field(
-                            "Rate limited until",
-                            text_bound(move || {
-                                p.transcript.with(|t| {
-                                    t.header().rate_limit_until.clone().unwrap_or_default()
-                                })
-                            })
-                            .text_color(Color::hex(AMBER)),
-                        )
-                    },
-                ))
-                .child(show(
-                    move || p.transcript.with(|t| t.header().last_error.is_some()),
-                    move || {
-                        field(
-                            "Last error",
-                            text_bound(move || {
-                                let h = p
-                                    .open
-                                    .with(|o| o.as_ref().map(|(h, _)| h.clone()))
-                                    .unwrap_or_default();
-                                p.transcript.with(|t| match &t.header().last_error {
-                                    Some((kind, msg)) => present::error_action(*kind, &h)
-                                        .unwrap_or_else(|| present::cut(msg, 160)),
-                                    None => String::new(),
-                                })
-                            })
-                            .text_color(theme().destructive),
-                        )
-                    },
-                )),
+                .min_width(0.0)
+                .overflow(Overflow::Hidden)
+                .padding_right(4.0)
+                .padding_left(f32::from(x.depth.min(6)) * 14.0)
+                .when(x.depth > 0, |r| {
+                    r.child(text("└").text_size(12.0).text_color(t.muted_foreground))
+                })
+                .child(
+                    text(x.name.clone())
+                        .text_size(12.0)
+                        .font_weight(600)
+                        .nowrap(true)
+                        .flex_shrink(0.0),
+                )
+                .child(
+                    text(x.args.clone())
+                        .text_size(12.0)
+                        .text_color(t.muted_foreground)
+                        .truncate(true)
+                        .min_width(0.0),
+                ),
+        )
+        .child(num(&x.pid, 52.0))
+        .child(num(&x.cpu, 44.0))
+        .child(num(&x.memory, 60.0))
+        .child(num(&x.running, 52.0))
+        .into_element()
+}
+
+/// A muted line inside the process box, for when there is no table to show.
+fn note(words: &str) -> Element {
+    div()
+        .padding_x(12.0)
+        .padding_y(10.0)
+        .child(
+            text(words.to_owned())
+                .text_size(12.0)
+                .text_color(theme().muted_foreground),
         )
         .into_element()
 }
 
-/// A background task; an agent's opens it in this pane, a shell's has nothing to open.
-fn task_row(s: Pane, task: &TaskInfo) -> Element {
-    let Some(tool_id) = task.tool_use_id.clone().filter(|_| task.kind.holds_turn()) else {
-        return text(task.description.clone())
-            .text_color(theme().muted_foreground)
-            .into_element();
-    };
-    let i = Interaction::new();
-    text(task.description.clone())
-        .interaction(i)
-        .text_color(Color::hex(BLUE))
-        .underline(i.hover(false, true))
-        .cursor(Cursor::Pointer)
-        .on_click(move |_| s.agent_open.set(Some(tool_id.clone())))
+/// The muted label over a field.
+fn label(words: &str) -> Element {
+    text(words.to_owned())
+        .text_size(11.0)
+        .font_weight(500)
+        .text_color(theme().muted_foreground)
         .into_element()
 }
 
@@ -291,299 +533,5 @@ fn account_label(s: State, p: Pane) -> Option<String> {
                     )
             }))
         }
-    }
-}
-
-#[cfg(test)]
-mod mock {
-    use gui::component::dynamic_view;
-    use gui::prelude::*;
-    use gui::{Color, Element, Icon, Signal, div, icon, text};
-    use shadcn::{
-        ButtonSize, ButtonVariant, MenuItem, button, dropdown_menu, dropdown_menu_content,
-        dropdown_menu_item, dropdown_menu_shortcut, dropdown_menu_trigger, progress, theme,
-    };
-
-    use crate::app::{AMBER, BLUE, column, dot, row};
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Tab {
-        Details,
-        Context,
-        Tasks,
-        Agent,
-    }
-
-    fn tab_pill(cur: Signal<Tab>, me: Tab, ic: Icon, label: &str, name: &'static str) -> Element {
-        let t = theme();
-        let label = label.to_owned();
-        div().named(name).child(dynamic_view(
-            move || cur.get() == me,
-            move |on: &bool| {
-                let on = *on;
-                row(6.0)
-                    .padding_x(8.0)
-                    .height(28.0)
-                    .radius(8.0)
-                    .border(1.0)
-                    .border_color(if on { t.border } else { Color::TRANSPARENT })
-                    .background(if on { t.muted } else { Color::TRANSPARENT })
-                    .cursor(Cursor::Pointer)
-                    .on_click(move |_| cur.set(me))
-                    .child(icon(ic).size(14.0).text_color(if on { t.foreground } else { t.muted_foreground }))
-                    .flex_shrink(0.0)
-                    .child(
-                        text(label.clone())
-                            .max_width(140.0)
-                            .truncate(true)
-                            .text_size(12.0)
-                            .font_weight(500)
-                            .nowrap(true)
-                            .text_color(if on { t.foreground } else { t.muted_foreground }),
-                    )
-                    .child(icon(Icon::X).size(12.0).text_color(t.muted_foreground))
-                    .into_element()
-            },
-        ))
-        .into_element()
-    }
-
-    fn add_menu() -> Element {
-        let t = theme();
-        let item = |id: &str, ic: Icon, keys: &str| {
-            dropdown_menu_item(id, MenuItem::default())
-                .on_select(|_| ())
-                .child(icon(ic).size(14.0).text_color(t.muted_foreground))
-                .child(id.to_owned())
-                .child(dropdown_menu_shortcut(keys))
-        };
-        dropdown_menu()
-            .child(dropdown_menu_trigger(
-                button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                    .named("side-add")
-                    .child(icon(Icon::Plus).size(14.0)),
-            ))
-            .child(
-                dropdown_menu_content()
-                    .width(220.0)
-                    .child(item("Details", Icon::Info, "⌥⌘1"))
-                    .child(item("Context", Icon::PieChart, "⌥⌘2"))
-                    .child(item("Background tasks", Icon::Layers, "⌥⌘3")),
-            )
-            .into_element()
-    }
-
-    fn label(s: &str) -> Element {
-        text(s.to_owned())
-            .text_size(11.0)
-            .font_weight(500)
-            .text_color(theme().muted_foreground)
-            .into_element()
-    }
-
-    fn kv(k: &str, v: &str) -> Element {
-        row(8.0)
-            .child(text(k.to_owned()).text_size(12.0).text_color(theme().muted_foreground).flex_grow(1.0))
-            .child(text(v.to_owned()).text_size(12.0))
-            .into_element()
-    }
-
-    fn field(k: &str, v: impl IntoElement) -> Element {
-        column(4.0).child(label(k)).child(div().text_size(12.0).child(v)).into_element()
-    }
-
-    fn details() -> Element {
-        column(16.0)
-            .child(field(
-                "Status",
-                row(6.0).child(dot(Color::hex(BLUE), 6.0)).child(text("Running").font_weight(500).text_color(Color::hex(BLUE))),
-            ))
-            .child(field("Host", text("This Mac")))
-            .child(field("Folder", text("/Users/me/projects/poe2")))
-            .child(field("Account", text("work@example.com")))
-            .child(field("Rate limited until", text("14:20").text_color(Color::hex(AMBER))))
-            .into_element()
-    }
-
-    fn context() -> Element {
-        let t = theme();
-        let cat = |c: u32, name: &str, tok: &str| {
-            row(8.0)
-                .child(dot(Color::hex(c), 8.0))
-                .child(text(name.to_owned()).text_size(12.0).flex_grow(1.0))
-                .child(text(tok.to_owned()).text_size(12.0).text_color(t.muted_foreground))
-                .into_element()
-        };
-        let mcp = |name: &str, ok: bool, n: &str| {
-            row(8.0)
-                .child(dot(Color::hex(if ok { 0x4ADE80 } else { 0xF87171 }), 6.0))
-                .child(text(name.to_owned()).text_size(12.0).flex_grow(1.0))
-                .child(text(n.to_owned()).text_size(12.0).text_color(t.muted_foreground))
-                .into_element()
-        };
-        column(20.0)
-            .child(
-                column(8.0)
-                    .child(label("Context window"))
-                    .child(
-                        row(8.0)
-                            .child(text("84.2k / 200k tokens").text_size(13.0).font_weight(600).flex_grow(1.0))
-                            .child(text("42%").text_size(12.0).text_color(t.muted_foreground)),
-                    )
-                    .child(progress(42.0))
-                    .child(cat(0x9CA3AF, "System prompt", "3.1k"))
-                    .child(cat(0x60A5FA, "System tools", "14.8k"))
-                    .child(cat(0xA78BFA, "MCP tools", "9.6k"))
-                    .child(cat(0xFBBF24, "Memory files", "2.4k"))
-                    .child(cat(0x34D399, "Messages", "54.3k"))
-                    .child(cat(0x3F3F46, "Free space", "115.8k")),
-            )
-            .child(
-                column(8.0)
-                    .child(label("Session"))
-                    .child(kv("Model", "Opus 5.5"))
-                    .child(kv("Permission mode", "Auto"))
-                    .child(kv("Branch", "main"))
-                    .child(kv("Cost", "$3.42"))
-                    .child(kv("Turns", "18")),
-            )
-            .child(
-                column(8.0)
-                    .child(label("MCP servers"))
-                    .child(mcp("cove", true, "19 tools"))
-                    .child(mcp("paseo", true, "42 tools"))
-                    .child(mcp("figma", false, "failed")),
-            )
-            .child(
-                column(8.0)
-                    .child(label("Process"))
-                    .child(kv("Claude Code", "2.3.1 · pid 48211"))
-                    .child(kv("Started", "10:02, 1h 14m ago"))
-                    .child(
-                        row(8.0)
-                            .child(button(ButtonVariant::Outline, ButtonSize::Sm).child("Interrupt"))
-                            .child(button(ButtonVariant::Outline, ButtonSize::Sm).child("Restart CLI")),
-                    ),
-            )
-            .into_element()
-    }
-
-    fn task_card(running: bool, desc: &str, agent: bool, dur: &str) -> Element {
-        let t = theme();
-        row(8.0)
-            .padding_x(12.0)
-            .height(40.0)
-            .radius(10.0)
-            .background(t.muted)
-            .cursor(Cursor::Pointer)
-            .child(if running { dot(Color::hex(BLUE), 6.0).into_element() } else { Element::Empty })
-            .child(icon(if agent { Icon::Bot } else { Icon::Terminal }).size(14.0).text_color(t.muted_foreground))
-            .child(text(desc.to_owned()).text_size(12.0).truncate(true).min_width(0.0).flex_grow(1.0))
-            .child(icon(if agent { Icon::ArrowRight } else { Icon::ChevronRight }).size(12.0).text_color(t.muted_foreground))
-            .child(text(dur.to_owned()).text_size(12.0).text_color(t.muted_foreground).nowrap(true))
-            .into_element()
-    }
-
-    fn group(title: &str, n: usize) -> Element {
-        let t = theme();
-        row(4.0)
-            .child(text(format!("{title} {n}")).text_size(12.0).font_weight(500).text_color(t.muted_foreground))
-            .child(icon(Icon::ChevronDown).size(12.0).text_color(t.muted_foreground))
-            .into_element()
-    }
-
-    fn tasks() -> Element {
-        column(8.0)
-            .child(group("Running", 2))
-            .child(task_card(true, "Verify POE2 passive respec", true, "1m 12s"))
-            .child(task_card(true, "scripts/cargo nextest run --workspace", false, "38s"))
-            .child(div().height(8.0))
-            .child(group("Finished", 4))
-            .child(task_card(false, "Fix cove UI bugs 1-3", true, "4m 02s"))
-            .child(task_card(false, "mkdir -p /tmp/claude-0/scratchpad/pw && cd /tmp/claude-0", false, "1m 09s"))
-            .child(task_card(false, "sleep 20; cd /home/user/poe2 && .claude/skills/pob/scripts/run.sh", false, "21s"))
-            .child(task_card(false, "apt-get install -y luarocks >/dev/null 2>&1", false, "31s"))
-            .into_element()
-    }
-
-    fn agent() -> Element {
-        let t = theme();
-        column(12.0)
-            .child(
-                row(8.0)
-                    .child(dot(Color::hex(BLUE), 6.0))
-                    .child(text("Running").text_size(12.0).text_color(Color::hex(BLUE)))
-                    .child(text("· Haiku 5.5").text_size(12.0).text_color(t.muted_foreground)),
-            )
-            .child(
-                div().padding(12.0).radius(12.0).background(t.card).child(
-                    text("Verify the POE2 passive respec cost at level 60 against poe2wiki.net and report a confidence per claim.").text_size(12.0),
-                ),
-            )
-            .child(text("Ran  curl -s https://poe2wiki.net/…  ›").text_size(12.0).text_color(t.muted_foreground))
-            .child(text("The wiki blocks this environment; checking the repo's cached guides instead.").text_size(12.0))
-            .child(text("(the agent's chat, as the agent pane draws it today, without its Back header)").text_size(11.0).text_color(t.muted_foreground))
-            .into_element()
-    }
-
-    fn panel() -> Element {
-        let t = theme();
-        let cur = Signal::new(Tab::Tasks);
-        let tabs = row(4.0)
-            .flex_grow(1.0)
-            .min_width(0.0)
-            .overflow_x(Overflow::Scroll)
-            .child(tab_pill(cur, Tab::Details, Icon::Info, "Details", "tab-details"))
-            .child(tab_pill(cur, Tab::Context, Icon::PieChart, "Context", "tab-context"))
-            .child(tab_pill(cur, Tab::Tasks, Icon::Layers, "Background tasks", "tab-tasks"))
-            .child(tab_pill(cur, Tab::Agent, Icon::Bot, "Verify POE2 passive respec", "tab-agent"));
-        let strip = row(4.0)
-            .min_height(44.0)
-            .padding_x(8.0)
-            .border_bottom(1.0)
-            .border_color(t.sidebar_border)
-            .child(tabs)
-            .child(add_menu())
-            .child(button(ButtonVariant::Ghost, ButtonSize::IconSm).child(icon(Icon::X).size(14.0)));
-        column(0.0)
-            .width(pct(100.0))
-            .height(pct(100.0))
-            .background(t.sidebar)
-            .border_left(1.0)
-            .border_color(t.sidebar_border)
-            .child(strip)
-            .child(
-                div().flex_grow(1.0).min_height(0.0).overflow_y(Overflow::Scroll).padding(16.0).child(dynamic_view(
-                    move || cur.get(),
-                    |tab: &Tab| match tab {
-                        Tab::Details => details(),
-                        Tab::Context => context(),
-                        Tab::Tasks => tasks(),
-                        Tab::Agent => agent(),
-                    },
-                )),
-            )
-            .into_element()
-    }
-
-    #[test]
-    #[ignore = "development aid: writes a picture"]
-    fn mock_side_tabs() {
-        let component = || {
-            gui::component::once::component(|| {
-                shadcn::install(crate::app::cove_theme(), shadcn::VEGA);
-                div().width(pct(100.0)).height(pct(100.0)).background(theme().background).text_color(theme().foreground).child(panel())
-            })
-            .into_element()
-        };
-        let scenario = gui::app::Scenario::measuring(component, 560, 760, 2.0).unwrap();
-        let mut session = gui::devtools::Session::new(scenario).unwrap();
-        println!("{}", session.run("screenshot target/mock-side-tasks.png").unwrap());
-        println!("{}", session.run("click #tab-context").unwrap());
-        println!("{}", session.run("screenshot target/mock-side-context.png").unwrap());
-        println!("{}", session.run("click #tab-details").unwrap());
-        println!("{}", session.run("screenshot target/mock-side-details.png").unwrap());
-        println!("{}", session.run("click #side-add").unwrap());
-        println!("{}", session.run("screenshot target/mock-side-menu.png").unwrap());
     }
 }

@@ -1,0 +1,161 @@
+{
+ "categories": [
+  {
+   "id": "system_prompt",
+   "name": "System prompt",
+   "tokens": 2653,
+   "color": "promptBorder",
+   "kind": "used"
+  },
+  {
+   "id": "system_tools",
+   "name": "System tools",
+   "tokens": 11710,
+   "color": "inactive",
+   "kind": "used"
+  },
+  {
+   "id": "system_tools_deferred",
+   "name": "System tools (deferred)",
+   "tokens": 18643,
+   "color": "inactive",
+   "isDeferred": true,
+   "kind": "deferred"
+  },
+  {
+   "id": "custom_agents",
+   "name": "Custom agents",
+   "tokens": 241,
+   "color": "permission",
+   "kind": "used"
+  },
+  {
+   "id": "memory_files",
+   "name": "Memory files",
+   "tokens": 7351,
+   "color": "claude",
+   "kind": "used"
+  },
+  {
+   "id": "skills",
+   "name": "Skills",
+   "tokens": 14468,
+   "color": "warning",
+   "kind": "used"
+  },
+  {
+   "id": "messages",
+   "name": "Messages",
+   "tokens": 1782,
+   "color": "purple_FOR_SUBAGENTS_ONLY",
+   "kind": "used"
+  },
+  {
+   "id": "autocompact_buffer",
+   "name": "Autocompact buffer",
+   "tokens": 33000,
+   "color": "inactive",
+   "kind": "buffer"
+  },
+  {
+   "id": "free_space",
+   "name": "Free space",
+   "tokens": 928795,
+   "color": "promptBorder",
+   "kind": "free"
+  }
+ ],
+ "totalTokens": 38205,
+ "maxTokens": 1000000,
+ "rawMaxTokens": 1000000,
+ "autocompactSource": "model-default",
+ "percentage": 4,
+ "model": "claude-opus-5-5",
+ "memoryFiles": [
+  {
+   "path": "/Users/me/.claude/CLAUDE.md",
+   "type": "User",
+   "tokens": 7351
+  }
+ ],
+ "mcpTools": [],
+ "toolSearch": {
+  "enabled": true,
+  "mode": "tst",
+  "reason": "tst_enabled"
+ },
+ "mcpInstructions": [],
+ "agents": [
+  {
+   "agentType": "feature-dev:code-architect",
+   "source": "plugin",
+   "pluginId": "feature-dev@claude-plugins-official",
+   "path": "/Users/me/.claude/plugins/cache/claude-plugins-official/feature-dev/1.0.1/agents/code-architect.md",
+   "tokens": 82
+  },
+  {
+   "agentType": "feature-dev:code-explorer",
+   "source": "plugin",
+   "pluginId": "feature-dev@claude-plugins-official",
+   "path": "/Users/me/.claude/plugins/cache/claude-plugins-official/feature-dev/1.0.1/agents/code-explorer.md",
+   "tokens": 76
+  }
+ ],
+ "slashCommands": {
+  "totalCommands": 98,
+  "includedCommands": 98,
+  "tokens": 917
+ },
+ "skills": {
+  "totalSkills": 98,
+  "includedSkills": 98,
+  "tokens": 14468,
+  "skillFrontmatter": [
+   {
+    "name": "agent-browser-cloak",
+    "source": "userSettings",
+    "path": "/Users/me/.claude/skills/agent-browser-cloak/SKILL.md",
+    "tokens": 151
+   },
+   {
+    "name": "aio-make-it-work",
+    "source": "userSettings",
+    "path": "/Users/me/.claude/skills/aio-make-it-work/SKILL.md",
+    "tokens": 167
+   },
+   {
+    "name": "clean-slate",
+    "source": "userSettings",
+    "path": "/Users/me/.claude/skills/clean-slate/SKILL.md",
+    "tokens": 453
+   }
+  ]
+ },
+ "autoCompactThreshold": 967000,
+ "isAutoCompactEnabled": true,
+ "messageBreakdown": {
+  "toolCallTokens": 0,
+  "toolResultTokens": 0,
+  "attachmentTokens": 2891,
+  "assistantMessageTokens": 0,
+  "userMessageTokens": 0,
+  "redirectedContextTokens": 0,
+  "unattributedTokens": 0,
+  "toolCallsByType": [],
+  "attachmentsByType": [
+   {
+    "name": "hook_success",
+    "tokens": 1978
+   },
+   {
+    "name": "hook_additional_context",
+    "tokens": 913
+   }
+  ]
+ },
+ "apiUsage": null,
+ "coldResumeQuota": {
+  "percentPerMillionTokens": 0.9335,
+  "minPercent": 5
+ }
+}

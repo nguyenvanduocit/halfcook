@@ -9,6 +9,7 @@ mod attach_images;
 mod chat;
 mod chat_parts;
 mod chat_text;
+mod context_tab;
 mod conversation;
 mod dialogs;
 mod diff;
@@ -23,7 +24,9 @@ mod queue;
 mod self_improve;
 mod session_details;
 mod settings;
+mod side_tabs;
 mod sidebar;
+mod tasks_tab;
 mod view;
 
 fn main() -> std::process::ExitCode {

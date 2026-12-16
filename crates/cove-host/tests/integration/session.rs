@@ -977,3 +977,26 @@ async fn prompt_with_files_stores_them_and_names_them_to_claude() {
     let err = s.prompt("too many".into(), vec![], many).await.unwrap_err();
     assert!(err.to_string().contains("at most 20"), "{err}");
 }
+
+#[tokio::test]
+async fn restart_cli_ends_the_process_and_the_next_prompt_resumes() {
+    let sim = Simulator::new(
+        Script::new()
+            .turn(Turn::reply("one"))
+            .turn(Turn::reply("two")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("first".into(), vec![], vec![]).await.unwrap();
+    until(&mut rx, idle).await;
+    assert!(s.cli_process().await.unwrap().is_some());
+    s.restart_cli().await.unwrap();
+    assert_eq!(s.status().await.unwrap(), (SessionStatus::Idle, false));
+    assert_eq!(s.cli_process().await.unwrap(), None);
+    s.prompt("second".into(), vec![], vec![]).await.unwrap();
+    until(&mut rx, idle).await;
+    let launches = sim.report().launches;
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1].resume.as_deref(), Some("sim-session"));
+}

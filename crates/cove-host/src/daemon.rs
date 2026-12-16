@@ -10,7 +10,7 @@ use base64::Engine as _;
 use cove_net::{AuthState, Caller, Handler, NetError, Node, ServerHandle, serve};
 use cove_proto::{
     AttachFrom, ControlPush, ErrorCode, HostInfo, NodeAuth, NodeState, Request, Response,
-    SessionEvent, SessionId, SessionStatus, TitleSource,
+    SessionEvent, SessionId, SessionProcesses, SessionStatus, TitleSource,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -89,6 +89,8 @@ pub struct Daemon {
     tailnet: tokio::sync::Mutex<Tailnet>,
     /// The sessions agents of this host watch (`Agents::watch`).
     watches: crate::agents::Watches,
+    /// Samples the process trees of the sessions' CLIs.
+    processes: Arc<crate::procscan::ProcessSampler>,
 }
 
 /// A running daemon; `stop` closes listeners, the tailnet node and every Claude process.
@@ -170,6 +172,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         sessions: Mutex::new(HashMap::new()),
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
         watches: crate::agents::Watches::default(),
+        processes: Arc::default(),
     });
     // What the CLI offers is known before any session starts.
     let probe = daemon.ctx.clone();
@@ -821,6 +824,60 @@ impl Daemon {
             Request::ReorderQueue { session, ids } => {
                 done(self.handle(&session)?.reorder_queue(ids).await)
             }
+            Request::GetContextDetail { session } => {
+                let usage = self
+                    .handle(&session)?
+                    .context_detail()
+                    .await
+                    .map_err(|e| session_error(&e))?
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::NotFound,
+                            format!("Claude Code is not running for session {session}"),
+                        )
+                    })?;
+                let home = crate::folders::home_dir();
+                let detail = crate::mapping::context_detail(&usage, &home.to_string_lossy())
+                    .map_err(|e| {
+                        error(
+                            ErrorCode::Internal,
+                            format!("cannot read Claude Code's context usage: {e}"),
+                        )
+                    })?;
+                Response::ContextDetail { detail }
+            }
+            Request::GetProcesses { session } => {
+                let cli = self
+                    .handle(&session)?
+                    .cli_process()
+                    .await
+                    .map_err(|e| session_error(&e))?;
+                let processes = match cli {
+                    Some(cli) => {
+                        let processes = match cli.pid {
+                            Some(pid) => {
+                                let sampler = self.processes.clone();
+                                tokio::task::spawn_blocking(move || sampler.tree(pid))
+                                    .await
+                                    .map_err(|e| {
+                                        error(
+                                            ErrorCode::Internal,
+                                            format!("cannot read the process table: {e}"),
+                                        )
+                                    })?
+                            }
+                            None => Vec::new(),
+                        };
+                        SessionProcesses {
+                            cli_version: cli.version,
+                            processes,
+                        }
+                    }
+                    None => SessionProcesses::default(),
+                };
+                Response::Processes { processes }
+            }
+            Request::RestartCli { session } => done(self.handle(&session)?.restart_cli().await),
             Request::ListFolders { path } => {
                 let home = crate::folders::home_dir();
                 crate::folders::list(path.as_deref(), &home)

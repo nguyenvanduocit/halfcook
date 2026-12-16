@@ -120,6 +120,14 @@ pub enum SessionError {
     NoSuchQueued(String),
 }
 
+/// A session's running `claude` process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliProcess {
+    /// `None` for a CLI without a process of its own (a replay).
+    pub pid: Option<u32>,
+    pub version: Option<String>,
+}
+
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 
 enum Answer {
@@ -168,6 +176,10 @@ enum Cmd {
         reply: Reply<Vec<SessionEvent>>,
     },
     Archive(bool, Reply<()>),
+    /// Ends the `claude` process; the next prompt starts a fresh one that resumes the session.
+    RestartCli(Reply<()>),
+    /// The running `claude` process, if any.
+    Claude(oneshot::Sender<Option<Session>>),
     Status(oneshot::Sender<(SessionStatus, bool)>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -446,6 +458,40 @@ impl SessionHandle {
     /// Hides or shows the session; archiving stops its process.
     pub async fn archive(&self, archived: bool) -> Result<(), SessionError> {
         self.call(|reply| Cmd::Archive(archived, reply)).await
+    }
+
+    /// Ends the session's `claude` process; the session stays, and its next prompt starts a fresh one that resumes it.
+    pub async fn restart_cli(&self) -> Result<(), SessionError> {
+        self.call(Cmd::RestartCli).await
+    }
+
+    /// What fills the context window, counted exactly by the CLI (`get_context_usage`, detail `full`); `None` while
+    /// no `claude` runs. The CLI answers outside the session task, so events keep flowing while it counts.
+    pub async fn context_detail(&self) -> Result<Option<Value>, SessionError> {
+        let Some(c) = self.claude().await? else {
+            return Ok(None);
+        };
+        c.context_usage(true)
+            .await
+            .map(Some)
+            .map_err(|e| SessionError::Claude(e.to_string()))
+    }
+
+    /// The running `claude` process; `None` while none runs.
+    pub async fn cli_process(&self) -> Result<Option<CliProcess>, SessionError> {
+        Ok(self.claude().await?.map(|c| CliProcess {
+            pid: c.pid(),
+            version: c.cli_version().map(str::to_owned),
+        }))
+    }
+
+    async fn claude(&self) -> Result<Option<Session>, SessionError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Claude(reply))
+            .await
+            .map_err(|_| SessionError::Closed)?;
+        rx.await.map_err(|_| SessionError::Closed)
     }
 
     /// The status and whether a `claude` process runs for the session.
@@ -750,6 +796,21 @@ impl Actor {
                     project: self.project.clone(),
                 });
                 let _ = reply.send(r.map_err(SessionError::from));
+            }
+            Cmd::RestartCli(reply) => {
+                let mid_turn = self.turn.is_some();
+                self.stop_claude().await;
+                if mid_turn {
+                    self.emit(EventKind::Error {
+                        kind: ErrorKind::Generic,
+                        message: "Claude Code was restarted during the turn".into(),
+                    });
+                }
+                let _ = reply.send(Ok(()));
+                self.pump().await;
+            }
+            Cmd::Claude(reply) => {
+                let _ = reply.send(self.claude.clone());
             }
             Cmd::Status(reply) => {
                 let _ = reply.send((self.status, self.claude.is_some()));
@@ -1386,8 +1447,10 @@ impl Actor {
     }
 
     async fn on_claude_exit(&mut self) {
+        // `stop_claude` ends the turn, so whether one was running is read first.
+        let mid_turn = self.turn.is_some();
         self.stop_claude().await;
-        if self.turn.take().is_some() {
+        if mid_turn {
             self.emit(EventKind::Error {
                 kind: ErrorKind::Generic,
                 message: "Claude Code exited during the turn".into(),

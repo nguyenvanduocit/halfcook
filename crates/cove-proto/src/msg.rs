@@ -304,6 +304,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileInput>,
     },
+    /// What fills the session's context window, counted exactly by its CLI. Answered with `ContextDetail`; an
+    /// older host refuses it as `Unsupported`, a session whose CLI is not running as `NotFound`.
+    GetContextDetail {
+        session: SessionId,
+    },
+    /// The session's CLI process and every process under it. Answered with `Processes` (empty while no CLI runs);
+    /// an older host refuses it as `Unsupported`.
+    GetProcesses {
+        session: SessionId,
+    },
+    /// Ends the session's CLI process; the session stays, and its next prompt starts a fresh CLI that resumes it.
+    /// An older host refuses it as `Unsupported`.
+    RestartCli {
+        session: SessionId,
+    },
     /// Stops one background task of the session.
     StopTask {
         session: SessionId,
@@ -505,6 +520,12 @@ pub enum Response {
     Models {
         models: HostModels,
     },
+    ContextDetail {
+        detail: ContextDetail,
+    },
+    Processes {
+        processes: SessionProcesses,
+    },
     Folders {
         /// The folder listed, absolute.
         path: String,
@@ -591,6 +612,83 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
+}
+
+/// What fills a session's context window, from the CLI's `get_context_usage` with `detail: "full"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextDetail {
+    /// The model the CLI counted for, as it names it (`claude-opus-5-5`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Tokens in use: every request's share plus the conversation's.
+    pub used: u64,
+    /// The context window.
+    pub window: u64,
+    /// Tokens kept free for autocompaction; 0 when autocompact is off.
+    #[serde(default)]
+    pub autocompact_buffer: u64,
+    /// Sent with every request: system prompt, built-in tools, memory files, skills, custom agents, slash
+    /// commands, MCP tools; in the CLI's order, empty ones included.
+    #[serde(default)]
+    pub every_request: Vec<ContextCategory>,
+    /// The conversation so far: your prompts, Claude's replies, tool calls, tool results, attachments.
+    #[serde(default)]
+    pub conversation: Vec<ContextCategory>,
+    /// Known to the CLI but not sent until used (deferred tools).
+    #[serde(default)]
+    pub not_loaded: Vec<ContextCategory>,
+}
+
+/// One part of the context window and what is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextCategory {
+    /// The CLI's id (`memory_files`) or, for a conversation part, cove's (`user_messages`).
+    pub id: String,
+    pub name: String,
+    pub tokens: u64,
+    /// Its items, largest first; empty when the CLI does not list them.
+    #[serde(default)]
+    pub items: Vec<ContextItem>,
+}
+
+/// One item inside a context category: a memory file, a skill, an agent, a tool, an attachment type.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub name: String,
+    /// Where it comes from, for a second muted line (`~/.claude/CLAUDE.md · User`); empty when nothing to say.
+    #[serde(default)]
+    pub detail: String,
+    pub tokens: u64,
+}
+
+/// A session's CLI and every process under it, read on the host.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionProcesses {
+    /// The CLI's version (`2.1.348`), when known.
+    #[serde(default)]
+    pub cli_version: Option<String>,
+    /// The CLI first, then its descendants depth first; empty while no CLI runs for the session.
+    #[serde(default)]
+    pub processes: Vec<ProcessInfo>,
+}
+
+/// One process in a session's tree.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    /// Steps below the CLI: 0 for the CLI itself.
+    pub depth: u8,
+    /// The executable's name (`claude`, `node`).
+    pub name: String,
+    /// Its arguments after the executable, joined by spaces.
+    #[serde(default)]
+    pub args: String,
+    /// CPU use since the host last sampled it, in percent of one core.
+    pub cpu_percent: f32,
+    /// Resident memory.
+    pub memory_bytes: u64,
+    /// How long it has run, measured on the host.
+    pub running_secs: u64,
 }
 
 /// How much of the context window the last answer used, in tokens.

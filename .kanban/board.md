@@ -19,6 +19,7 @@
 - [T-010](tasks/T-010-model-picker-from-claude.md) Model picker lists what each host's Claude Code offers — high/M
 
 ## Done
+- [T-016](tasks/T-016-side-panel-tabs.md) Side panel tabs: Details, Context, Background tasks, agents — high/L
 - [T-013](tasks/T-013-file-attachments.md) File attachments — high/M
 - [T-009](tasks/T-009-apply-cargo-build-analysis.md) Apply Cargo build analysis — medium/M
 - [T-008](tasks/T-008-speed-up-cove-builds.md) Speed up Cove builds — high/M

@@ -336,6 +336,56 @@ pub fn ago_secs(s: i64) -> String {
     }
 }
 
+/// A token count, short: `412`, `2.7k`, `38.2k`, `929k`, `1M`.
+#[must_use]
+pub fn tokens(n: u64) -> String {
+    #[allow(clippy::cast_precision_loss)] // display only
+    let f = n as f64;
+    let short = |v: f64, unit: &str| {
+        let s = if v < 100.0 {
+            format!("{v:.1}")
+        } else {
+            format!("{v:.0}")
+        };
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_950 => short(f / 1_000.0, "k"),
+        _ => short(f / 1_000_000.0, "M"),
+    }
+}
+
+/// A length of time, as a clock reads it: `38s`, `4m 02s`, `1h 14m`.
+#[must_use]
+pub fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3_600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3_600, secs % 3_600 / 60),
+    }
+}
+
+/// A percentage with at most one decimal, `.0` dropped: `0%`, `2.7%`, `31%`.
+#[must_use]
+pub fn percent(p: f32) -> String {
+    let s = format!("{p:.1}");
+    format!("{}%", s.strip_suffix(".0").unwrap_or(&s))
+}
+
+/// Resident memory, short: `14 MB`, `1.2 GB`.
+#[must_use]
+pub fn memory(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    #[allow(clippy::cast_precision_loss)] // display only
+    let gb = bytes as f64 / (1024.0 * MB as f64);
+    if bytes >= 1024 * MB {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{} MB", bytes.div_ceil(MB))
+    }
+}
+
 /// Seconds since the Unix epoch of an RFC 3339 time (`2026-12-15T09:08:00.123Z`, `…+07:00`).
 #[must_use]
 pub fn unix_seconds(at: &str) -> Option<i64> {

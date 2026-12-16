@@ -6,9 +6,9 @@ use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{Callback, Div, Element, Icon, Signal, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast};
+use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast, tooltip};
 
-use crate::agent_pane::{agent_pane, is_forward};
+use crate::agent_pane::is_forward;
 use crate::app::{
     App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older,
     new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
@@ -24,7 +24,7 @@ use crate::net::Cmd;
 use crate::present;
 use crate::queue::edit_queue;
 use crate::self_improve;
-use crate::session_details::session_details;
+use crate::side_tabs::{SideTab, SideTabs, side_panel};
 use crate::view::Item;
 
 // ── the page ─────────────────────────────────────────────────────────────────
@@ -54,8 +54,9 @@ pub(crate) fn page(app: App) -> Element {
         .into_element()
 }
 
-/// The open session's status and title, on the window buttons' line; a press on it moves the window, like the
-/// sidebar's top row. Empty while no session is open.
+/// The open session's status and title, on the window buttons' line, with a button that shows the side panel
+/// again while it is closed; a press on it moves the window, like the sidebar's top row. Empty while no session
+/// is open.
 fn title_row(s: State, pane: Pane) -> Div {
     let t = theme();
     let title = move || match open_session_info(s, pane) {
@@ -92,6 +93,20 @@ fn title_row(s: State, pane: Pane) -> Div {
                             .truncate(true)
                             .min_width(0.0),
                     )
+            },
+        ))
+        .child(div().flex_grow(1.0))
+        .child(show(
+            move || pane.open.with(Option::is_some) && !pane.side.with(SideTabs::is_open),
+            move || {
+                tooltip(
+                    button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                        .named("side-show")
+                        .aria_label("Show side panel")
+                        .child(icon(Icon::Info).size(14.0))
+                        .on_click(move |_| pane.side.update(SideTabs::reveal)),
+                    text("Show side panel"),
+                )
             },
         ))
 }
@@ -259,8 +274,8 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
 
 // ── the open session ─────────────────────────────────────────────────────────
 
-/// `pane`'s session as a chat: the thread, the composer with the host's queue, and the session's details (or one of
-/// its agents) in the side panel.
+/// `pane`'s session as a chat: the thread, the composer with the host's queue, and the session's tabs (details,
+/// context, background tasks, its agents) in the side panel.
 pub(crate) fn conversation(app: App, pane: Pane) -> Element {
     let st = app.s;
     let running = move || status_of(st, pane) == Some(SessionStatus::Running);
@@ -370,17 +385,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         .iter()
         .map(|(_, v, label)| ((*v).to_owned(), (*label).to_owned()))
         .collect();
-    let side: Slot = Rc::new(move || {
-        let a = side_app.clone();
-        dynamic_view(
-            move || pane.agent_open.get(),
-            move |open: &Option<String>| match open {
-                Some(tool_id) => agent_pane(a.clone(), pane, tool_id.clone()),
-                None => session_details(a.clone(), pane),
-            },
-        )
-        .into_element()
-    });
+    let side: Slot = Rc::new(move || side_panel(side_app.clone(), pane));
     let older: Slot = Rc::new(move || {
         let a = older_app.clone();
         show(
@@ -481,15 +486,13 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         }),
         focus_request: pane.focus_composer,
         side_panel: side,
-        // An agent the user opened shows even in a narrow page; the details wait for room beside the thread.
+        // An agent the user opened shows even in a narrow page; the other tabs wait for room beside the thread.
         side: Rc::new(move || {
-            if pane.agent_open.with(Option::is_some) {
-                Side::Always
-            } else if pane.details.get() {
-                Side::IfRoom
-            } else {
-                Side::Closed
-            }
+            pane.side.with(|s| match s.shown() {
+                Some(SideTab::Agent(_)) => Side::Always,
+                Some(_) => Side::IfRoom,
+                None => Side::Closed,
+            })
         }),
         placeholder: "Message Claude…".to_owned(),
         queue_placeholder: "Queue a message for after this turn…".to_owned(),

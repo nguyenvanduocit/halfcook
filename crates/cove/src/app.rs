@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use cove_proto::{
-    ControlPush, Effort, EventKind, HostModels, ImageInput, PermissionMode, Project, ProjectId,
-    Request, SessionEvent, SessionId, SessionInfo, SessionLive, SessionStatus,
+    ContextDetail, ControlPush, Effort, EventKind, HostModels, ImageInput, PermissionMode, Project,
+    ProjectId, Request, SessionEvent, SessionId, SessionInfo, SessionLive, SessionProcesses,
+    SessionStatus,
 };
 use gui::component::dynamic_view;
 use gui::mailbox::Sender;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::attach_images::Attached;
 use crate::hosts::{Channel, Remembered, state_dir};
 use crate::net::{Cmd, Note, SignIn};
+use crate::side_tabs::SideTabs;
 use crate::view::Transcript;
 use crate::{conversation, dialogs, notify_rules, settings, sidebar};
 
@@ -159,10 +161,13 @@ pub(crate) struct Pane {
     pub(crate) loaded: Signal<bool>,
     /// Keys of open folds in the agent panel.
     pub(crate) expanded: Signal<BTreeSet<String>>,
-    /// The background agent shown in the right panel, by the `Agent`/`Task` tool call that launched it.
-    pub(crate) agent_open: Signal<Option<String>>,
-    /// The right panel (the session's details, or the agent `agent_open` names) shows.
-    pub(crate) details: Signal<bool>,
+    /// The right panel's tabs, the active one, and whether it shows.
+    pub(crate) side: Signal<SideTabs>,
+    /// What fills the session's context window, as its host last counted it, or why it could not; `None` until
+    /// asked.
+    pub(crate) context_detail: Signal<Option<Result<ContextDetail, String>>>,
+    /// The session's CLI process tree, as its host last read it, or why it could not; `None` until asked.
+    pub(crate) processes: Signal<Option<Result<SessionProcesses, String>>>,
     pub(crate) loading_older: Signal<bool>,
     pub(crate) composer: Signal<String>,
     /// Images waiting in the composer.
@@ -186,8 +191,9 @@ impl Pane {
             older_done: Signal::new(false),
             loaded: Signal::new(false),
             expanded: Signal::new(BTreeSet::new()),
-            agent_open: Signal::new(None),
-            details: Signal::new(true),
+            side: Signal::new(SideTabs::default()),
+            context_detail: Signal::new(None),
+            processes: Signal::new(None),
             loading_older: Signal::new(false),
             composer: Signal::new(String::new()),
             attached: Signal::new(Vec::new()),
@@ -539,6 +545,24 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 pane.live.set(live);
             }
         }
+        Note::ContextDetail {
+            host,
+            session,
+            detail,
+        } => {
+            if let Some(pane) = pane_showing(s, &host, &session) {
+                pane.context_detail.set(Some(detail));
+            }
+        }
+        Note::Processes {
+            host,
+            session,
+            processes,
+        } => {
+            if let Some(pane) = pane_showing(s, &host, &session) {
+                pane.processes.set(Some(processes));
+            }
+        }
         Note::Event { host, ev } => {
             if let Some(pane) = pane_showing(s, &host, &ev.session) {
                 fetch_images(app, &host, std::slice::from_ref(&ev));
@@ -762,7 +786,9 @@ fn clear_pane(app: &App, pane: Pane) {
     stop_streaming(app, pane);
     gui::batch(|| {
         pane.open.set(None);
-        pane.agent_open.set(None);
+        pane.side.update(SideTabs::forget_agents);
+        pane.context_detail.set(None);
+        pane.processes.set(None);
         pane.transcript.update(|t| *t = Transcript::default());
     });
 }
@@ -845,7 +871,9 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
     gui::batch(|| {
         pane.loaded.set(cached.is_some());
         pane.expanded.update(BTreeSet::clear);
-        pane.agent_open.set(None);
+        pane.side.update(SideTabs::forget_agents);
+        pane.context_detail.set(None);
+        pane.processes.set(None);
         pane.transcript.update(|t| *t = cached.unwrap_or_default());
         pane.older_done.set(false);
         pane.loading_older.set(false);
@@ -1356,6 +1384,9 @@ mod tests {
         };
         let mut events = vec![
             EventKind::UserPrompt { text: "sửa 3 bug UI giúp tao".into(), images: vec![], files: vec![] },
+            EventKind::ToolUse { id: "bg1".into(), name: "Bash".into(), server: false,
+                input: serde_json::json!({"command": "apt-get install -y luarocks >/dev/null 2>&1", "run_in_background": true}) },
+            EventKind::ToolResult { tool_use_id: "bg1".into(), content: serde_json::json!("Command running in background"), is_error: false, structured: None },
             EventKind::ToolUse { id: "agent1".into(), name: "Agent".into(), server: false, input: serde_json::json!({
                 "description": "Fix cove UI bugs 1-3", "subagent_type": "general-purpose", "run_in_background": true, "model": "haiku",
                 "prompt": "Fix the three UI bugs in crates/cove: the empty-state title wraps, the session row count is off by one, and the side panel loses its width on reopen. Verify each in Dev A with devtools."})},
@@ -1413,14 +1444,90 @@ mod tests {
                 pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
                 pane.transcript.update(|old| *old = t);
                 pane.loaded.set(true);
-                pane.agent_open.set(Some("agent1".into()));
+                pane.side.update(|s| {
+                    s.open(crate::side_tabs::SideTab::Context);
+                    s.open(crate::side_tabs::SideTab::Tasks);
+                });
+                crate::side_tabs::open_agent(pane, "agent1".into());
+                pane.context_detail.set(Some(Ok(mock_context())));
+                pane.processes.set(Some(Ok(mock_processes())));
                 root(app)
             })
             .into_element()
         };
-        let scenario = gui::app::Scenario::measuring(component, 1280, 820, 2.0).unwrap();
+        // COVE_MOCK_WIDTH: a wider window, for a wider side panel.
+        let width = std::env::var("COVE_MOCK_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1280);
+        let scenario = gui::app::Scenario::measuring(component, width, 820, 2.0).unwrap();
         let mut session = gui::devtools::Session::new(scenario).unwrap();
         let name = if finished { "finished" } else { "running" };
         println!("{}", session.run(&format!("screenshot target/mock-agent-{name}.png")).unwrap());
+        for (tab, shot) in [("tab-tasks", "tasks"), ("tab-context", "context"), ("tab-details", "details")] {
+            println!("{}", session.run(&format!("click #{tab}")).unwrap());
+            println!("{}", session.run(&format!("screenshot target/real-side-{shot}-{name}.png")).unwrap());
+        }
+        for step in ["click #tab-context", "click Skills", "click Memory files", "click #context-more", "screenshot target/real-side-context-open.png", "click #tab-details"] {
+            println!("{}", session.run(step).unwrap());
+        }
+        println!("{}", session.run("click #side-add").unwrap());
+        println!("{}", session.run(&format!("screenshot target/real-side-menu-{name}.png")).unwrap());
+        for step in ["key Escape", "click #side-close", "screenshot target/real-side-closed.png", "click #side-show", "screenshot target/real-side-reopened.png"] {
+            println!("{}", session.run(step).unwrap_or_else(|e| e));
+        }
+    }
+
+    /// A context window as a host might count it, for the panel's pictures.
+    fn mock_context() -> cove_proto::ContextDetail {
+        use cove_proto::{ContextCategory, ContextItem};
+        let cat = |id: &str, name: &str, tokens: u64, items: Vec<ContextItem>| ContextCategory {
+            id: id.into(),
+            name: name.into(),
+            tokens,
+            items,
+        };
+        let item = |name: &str, detail: &str, tokens: u64| ContextItem { name: name.into(), detail: detail.into(), tokens };
+        let skills = (0..14)
+            .map(|i| item(&format!("skill-{i}"), &format!("~/.claude/skills/skill-{i}/SKILL.md · User"), 400 - i * 20))
+            .collect();
+        cove_proto::ContextDetail {
+            model: Some("claude-opus-5-5".into()),
+            used: 38_200,
+            window: 1_000_000,
+            autocompact_buffer: 33_000,
+            every_request: vec![
+                cat("system_prompt", "System prompt", 2_700, vec![]),
+                cat("system_tools", "Built-in tools", 11_700, vec![]),
+                cat("memory_files", "Memory files", 7_400, vec![item("CLAUDE.md", "~/.claude/CLAUDE.md · User", 7_400)]),
+                cat("skills", "Skills", 14_500, skills),
+                cat("custom_agents", "Custom agents", 241, vec![]),
+                cat("mcp_tools", "MCP tools", 0, vec![]),
+            ],
+            conversation: vec![
+                cat("user_messages", "Your prompts", 400, vec![]),
+                cat("attachments", "Attachments", 1_400, vec![item("hook_success", "", 1_000), item("hook_additional_context", "", 400)]),
+            ],
+            not_loaded: vec![cat("deferred_tools", "Deferred tools", 18_600, vec![])],
+        }
+    }
+
+    /// A CLI with three processes under it, for the panel's pictures.
+    fn mock_processes() -> cove_proto::SessionProcesses {
+        let p = |pid: u32, depth: u8, name: &str, args: &str, cpu: f32, mb: u64, secs: u64| cove_proto::ProcessInfo {
+            pid,
+            depth,
+            name: name.into(),
+            args: args.into(),
+            cpu_percent: cpu,
+            memory_bytes: mb * 1024 * 1024,
+            running_secs: secs,
+        };
+        cove_proto::SessionProcesses {
+            cli_version: Some("2.1.348".into()),
+            processes: vec![
+                p(99290, 0, "claude", "--output-format stream-json --resume 01M9abc", 0.4, 171, 4_440),
+                p(99355, 1, "memory", "mcp", 0.0, 14, 4_440),
+                p(99361, 1, "node", "paseo-mcp/dist/index.js", 0.0, 19, 4_440),
+                p(10422, 1, "bash", "-c scripts/cargo nextest run --workspace", 2.7, 14, 38),
+            ],
+        }
     }
 }
