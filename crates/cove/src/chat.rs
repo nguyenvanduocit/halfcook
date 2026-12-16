@@ -285,48 +285,14 @@ fn thread(
         .into_element()
 }
 
-/// One turn. A prompt shows with Edit under it. An answer shows its parts, each kept by its key; once finished, the
-/// work before its last reply folds into one summary line that opens to every step, and its footer says how long
-/// it worked, with Copy and Retry. While it runs, the footer counts the time.
+/// One turn. A prompt shows with Edit under it. An answer shows its parts, each kept by its key, and its footer says
+/// how long it worked, with Copy and Retry. While it runs, the footer counts the time.
 fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>>) -> Element {
     // A role and a key are the turn's for its whole life under its key.
     let (role, key) = gui::untrack(|| turn.with(|t| (t.role, t.key.clone())));
     let live = Computed::new(move || turn.with(|t| t.live));
-    // The parts in sight: the fold's as one summary line in their place, or all of them.
-    let fold_key = format!("turn/{key}");
-    let shown = Computed::new(move || turn.with(|t| rows(t, &fold_key)));
-    let cx = p.cx.clone();
-    // A turn that ended while the reader had one of its steps open stays as it ran.
-    let as_ran = Signal::new(false);
-    let expanded = cx.pane.expanded;
-    let step_open = move || {
-        turn.with_untracked(|t| {
-            let keys: Vec<&str> = t
-                .parts
-                .get(t.fold.as_ref().map_or(0..0, |f| f.from..f.to))
-                .unwrap_or_default()
-                .iter()
-                .map(Part::key)
-                .collect();
-            expanded.with_untracked(|o| keys.iter().any(|k| o.contains(*k)))
-        })
-    };
-    let was_live = std::cell::Cell::new(live.get_untracked());
-    as_ran.set(!was_live.get() && step_open());
-    gui::Effect::new(move || {
-        let now_live = live.get();
-        if was_live.replace(now_live) && !now_live && step_open() {
-            as_ran.set(true);
-        }
-    });
-    let shown = Computed::new(move || {
-        if as_ran.get() {
-            turn.with(|t| t.parts.iter().cloned().map(Row::Part).collect())
-        } else {
-            shown.get()
-        }
-    });
-    let parts = parts_view(cx.clone(), shown, live);
+    let shown = Computed::new(move || turn.with(|t| t.parts.clone()));
+    let parts = parts_view(p.cx.clone(), shown, live);
     let footer = match role {
         Role::User => Element::Empty,
         Role::Assistant => answer_footer(p, turn, key, stopped),
@@ -337,102 +303,26 @@ fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>
         .into_element()
 }
 
-/// A row of an answer: one of its parts, or its folded work as one summary line that opens to `hidden`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Row {
-    Part(Part),
-    Fold {
-        key: String,
-        title: String,
-        hidden: Vec<Part>,
-    },
-}
-
-impl Row {
-    fn key(&self) -> &str {
-        match self {
-            Row::Part(p) => p.key(),
-            Row::Fold { key, .. } => key,
-        }
-    }
-}
-
-/// `t`'s parts as rows, with its fold, if any, as one row keyed `key` where the folded parts were.
-fn rows(t: &Turn, key: &str) -> Vec<Row> {
-    let at = |r: std::ops::Range<usize>| {
-        t.parts
-            .get(r)
-            .map(<[Part]>::to_vec)
-            .unwrap_or_default()
-    };
-    let Some(f) = &t.fold else {
-        return t.parts.iter().cloned().map(Row::Part).collect();
-    };
-    let mut out: Vec<Row> = at(0..f.from).into_iter().map(Row::Part).collect();
-    out.push(Row::Fold {
-        key: key.to_owned(),
-        title: f.title.clone(),
-        hidden: at(f.from..f.to),
-    });
-    out.extend(at(f.to..t.parts.len()).into_iter().map(Row::Part));
-    out
-}
-
-/// `parts`, each row kept by its key and drawn again only when it changes.
-fn parts_view(cx: Cx, parts: Computed<Vec<Row>>, live: Computed<bool>) -> Element {
+/// `parts`, each kept by its key and drawn again only when it changes.
+fn parts_view(cx: Cx, parts: Computed<Vec<Part>>, live: Computed<bool>) -> Element {
     each(
         move || parts.get(),
-        |row: &Row| row.key().to_owned(),
+        |part: &Part| part.key().to_owned(),
         move |r| {
             let cx = cx.clone();
             dynamic_view(
                 move || (r.item(), live.get()),
-                move |(row, live): &(Row, bool)| {
+                move |(part, live): &(Part, bool)| {
                     let cx = Cx {
                         live: *live,
                         ..cx.clone()
                     };
-                    match row {
-                        Row::Part(part) => part_view(&cx, part),
-                        Row::Fold { key, title, hidden } => summary_line(&cx, key, title, hidden.clone()),
-                    }
+                    part_view(&cx, part)
                 },
             )
         },
     )
     .into_element()
-}
-
-/// A finished answer's work as one row, "Edited 2 files and ran 3 commands"; open, every step one by one behind
-/// a line.
-fn summary_line(cx: &Cx, key: &str, title: &str, hidden: Vec<Part>) -> Element {
-    let s = Step {
-        glyph: Icon::AlignLeft,
-        label: title.to_owned(),
-        detail: String::new(),
-        loading: false,
-        failed: false,
-        open_by_default: false,
-    };
-    let (inner, prefix) = (cx.clone(), key.to_owned());
-    let body: Rc<dyn Fn() -> Element> = Rc::new(move || {
-        column(0.0)
-            .children(
-                hidden
-                    .iter()
-                    .flat_map(Part::items)
-                    .map(|item| item_view(&inner, &format!("{prefix}/{}", step_key(item)), item)),
-            )
-            .into_element()
-    });
-    step(
-        cx,
-        key,
-        s,
-        Opens::Rows { max_height: None },
-        None,
-        Some(body),
-    )
 }
 
 /// A part: the thought Claude is writing, open; an item as cove draws it; or a run of steps grouped into one row
@@ -481,12 +371,11 @@ fn part_view(cx: &Cx, part: &Part) -> Element {
     }
 }
 
-/// A step's name inside a run or a fold: a tool call by its id, anything else by its words' length.
+/// A step's name inside a run: a tool call by its id, a thought by its words' length.
 fn step_key(item: &Item) -> String {
     match item {
         Item::Tool { id, .. } => id.clone(),
         Item::Thinking { text } => format!("thinking-{}", text.len()),
-        Item::Assistant { markdown } => format!("text-{}", markdown.len()),
         _ => String::new(),
     }
 }

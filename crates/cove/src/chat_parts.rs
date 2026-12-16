@@ -1,6 +1,5 @@
 //! A session's transcript as turns (pure): what a pane's chat draws. Each turn is a prompt or an answer. In an
-//! answer, consecutive tool calls and finished thoughts group into one run; a finished answer folds the work before
-//! its last reply into one summary line.
+//! answer, consecutive tool calls and finished thoughts group into one run; its replies stay in sight between runs.
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -27,16 +26,6 @@ pub(crate) struct Turn {
     /// When the prompt was sent and when the answer ended, in unix seconds.
     pub started: Option<i64>,
     pub ended: Option<i64>,
-    /// A finished answer with work before its last reply: that work, folded into one summary line.
-    pub fold: Option<Fold>,
-}
-
-/// The work of a finished answer, shown as one line until it is opened: `parts[from..to]`, titled `title`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Fold {
-    pub from: usize,
-    pub to: usize,
-    pub title: String,
 }
 
 /// What a turn shows, each named by what it is (a tool call by its id), never by where it sits.
@@ -59,14 +48,6 @@ impl Part {
     pub(crate) fn key(&self) -> &str {
         match self {
             Part::One { key, .. } | Part::Run { key, .. } => key,
-        }
-    }
-
-    /// The items it holds, a run's one by one.
-    pub(crate) fn items(&self) -> Vec<&Item> {
-        match self {
-            Part::One { item, .. } => vec![item.as_ref()],
-            Part::Run { steps, .. } => steps.iter().collect(),
         }
     }
 }
@@ -101,7 +82,6 @@ pub(crate) fn turns(items: &[Item], running: bool) -> Vec<Turn> {
                 live: false,
                 started: *at,
                 ended: None,
-                fold: None,
             });
             prompt = Some(*at);
             answering = false;
@@ -164,11 +144,6 @@ fn answer_turn(
         });
     }
     flush(&mut parts, &mut steps);
-    let fold = if live || prompt.is_none() {
-        None
-    } else {
-        fold_of(&parts)
-    };
     Turn {
         key: format!("t{n}"),
         role: Role::Assistant,
@@ -177,7 +152,6 @@ fn answer_turn(
         live,
         started: prompt.flatten(),
         ended,
-        fold,
     }
 }
 
@@ -205,38 +179,6 @@ fn flush(parts: &mut Vec<Part>, steps: &mut Vec<(String, Item)>) {
             });
         }
     }
-}
-
-/// The fold of a finished answer: the work before its last reply and after its last content row (a launch, a
-/// send or a question, never folded), when that holds a tool call or an earlier reply (thoughts alone are not worth a fold).
-fn fold_of(parts: &[Part]) -> Option<Fold> {
-    let reply = parts.iter().rposition(
-        |p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Assistant { .. })),
-    )?;
-    let from = parts
-        .get(..reply)?
-        .iter()
-        .rposition(|p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Tool { name, .. } if is_content(name))))
-        .map_or(0, |a| a.saturating_add(1));
-    let before = parts.get(from..reply)?;
-    let worked = before
-        .iter()
-        .flat_map(Part::items)
-        .any(|i| matches!(i, Item::Tool { .. } | Item::Assistant { .. }));
-    if !worked {
-        return None;
-    }
-    let steps: Vec<Item> = before.iter().flat_map(Part::items).cloned().collect();
-    let title = run_title(&steps);
-    Some(Fold {
-        from,
-        to: reply,
-        title: if title.is_empty() {
-            "View turn details".to_owned()
-        } else {
-            title
-        },
-    })
 }
 
 fn item_key(i: usize, item: &Item) -> String {
@@ -295,7 +237,7 @@ pub(crate) fn has_attachments(turn: &Turn) -> bool {
     })
 }
 
-/// A folded run's state.
+/// A run's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunState {
     Running,
@@ -465,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn turns_group_steps_fold_finished_answers_and_end_at_done() {
+    fn turns_group_steps_and_end_at_done() {
         let thought = || Item::Thinking { text: "hm".into() };
         let items = [
             Item::User {
@@ -506,19 +448,11 @@ mod tests {
             return assert_eq!(t.len(), 3);
         };
         assert_eq!(
-            done.fold,
-            Some(Fold {
-                from: 0,
-                to: 3,
-                title: "Ran 2 commands".into()
-            })
-        );
-        assert_eq!(
             (done.cost, done.started, done.ended, done.live),
             (Some(0.5), Some(100), Some(285), false)
         );
         assert_eq!(turn_text(done), "one\n\ntwo");
-        assert!(live.live && live.fold.is_none());
+        assert!(live.live);
         assert!(matches!(
             live.parts.last(),
             Some(Part::One {
