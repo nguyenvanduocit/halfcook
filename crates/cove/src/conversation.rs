@@ -23,6 +23,7 @@ use crate::model_settings::model_settings;
 use crate::net::Cmd;
 use crate::present;
 use crate::queue::edit_queue;
+use crate::self_improve;
 use crate::session_details::session_details;
 use crate::view::Item;
 
@@ -293,36 +294,41 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
             .into_iter()
             .map(|a| a.input)
             .collect();
-        let files: Vec<_> = pane
-            .attached_files
-            .get_untracked()
-            .into_iter()
-            .map(attach_files::AttachedFile::into_input)
-            .collect();
+        let files = pane.attached_files.get_untracked();
         let Some((host, session)) = pane.open.get_untracked() else {
             return false;
         };
+        let what = self_improve::command(&text);
+        let report = what.map(self_improve::prompt);
+        let reporting = report.is_some();
+        if what == Some("") {
+            toast(Toast::new(ToastKind::Warning, "Nothing sent").description("Say what went wrong after /self-improve"));
+            return false;
+        }
         if text.is_empty() && images.is_empty() && files.is_empty() {
             return false;
         }
-        if !files.is_empty() && !pane.live.with_untracked(|l| l.can_attach_files) {
+        if (reporting || !files.is_empty()) && !pane.live.with_untracked(|l| l.can_attach_files) {
             toast(
                 Toast::new(ToastKind::Warning, "Files not sent")
                     .description("This host is too old for file attachments. Update cove-host."),
             );
             return false;
         }
-        send_prompt(
-            &send_app,
-            Undelivered {
-                host,
-                session,
-                text,
-                images,
-                files,
-                error: String::new(),
-            },
-        );
+        let p = Undelivered {
+            host,
+            session,
+            text: report.unwrap_or(text),
+            images,
+            files: Vec::new(),
+            error: String::new(),
+        };
+        if reporting {
+            self_improve::start(&send_app, p, files);
+        } else {
+            let files = files.into_iter().map(attach_files::AttachedFile::into_input).collect();
+            send_prompt(&send_app, Undelivered { files, ..p });
+        }
         pane.attached.set(Vec::new());
         pane.attached_files.set(Vec::new());
         true

@@ -214,21 +214,25 @@ pub(crate) struct App {
     /// Where images to attach go: the files the picker read on its own thread, or a pasted image.
     /// Files the user picked or pasted, each with its name.
     pub(crate) picked: Sender<Result<Vec<Picked>, String>>,
+    /// This window's devtools, asked for `/self-improve`'s debug data.
+    pub(crate) devtools: gui::devtools::Local,
     /// The transcripts of sessions opened before, by (host, session id): shown at once when one is opened again,
     /// while its history is fetched anew.
     seen: Rc<std::cell::RefCell<BTreeMap<(String, String), Transcript>>>,
 }
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
-/// `local`: a host's unix socket to use instead of Tailscale; `channel`: which installed app this is.
+/// `local`: a host's unix socket to use instead of Tailscale; `channel`: which installed app this is; `devtools`: the
+/// handle the window's devtools answer.
 pub fn setup(
     local: Option<PathBuf>,
     channel: Channel,
+    devtools: gui::devtools::Local,
 ) -> impl FnOnce() -> Element + Clone + 'static {
     move || {
         gui::component::once::component(move || {
             shadcn::install(cove_theme(), shadcn::VEGA);
-            root(start(local, channel))
+            root(start(local, channel, devtools))
         })
         .into_element()
     }
@@ -264,7 +268,7 @@ pub(crate) fn cove_theme() -> shadcn::Theme {
 }
 
 /// The state, the mailbox the network thread reports to, and the network thread; reopens the last session.
-fn start(local: Option<PathBuf>, channel: Channel) -> App {
+fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Local) -> App {
     let path = state_dir().join(if local.is_some() {
         "dev-hosts.json"
     } else {
@@ -326,6 +330,7 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
         remembered_path: Rc::new(path),
         local: local.is_some(),
         picked,
+        devtools,
         seen: Rc::default(),
     };
     let opener = app.clone();
@@ -1183,7 +1188,7 @@ mod tests {
         let socket = std::env::var_os("COVE_HOST_SOCKET").map(PathBuf::from);
         let path = std::env::var("COVE_SCRIPT").unwrap();
         let mut scenario =
-            gui::app::Scenario::measuring(setup(socket, Channel::Release), 1280, 852, 1.0).unwrap();
+            gui::app::Scenario::measuring(setup(socket, Channel::Release, gui::devtools::Local::new()), 1280, 852, 1.0).unwrap();
         // COVE_WINDOW_INACTIVE: the window starts without the keyboard focus, as cove.app opened in the background.
         if std::env::var_os("COVE_WINDOW_INACTIVE").is_some() {
             scenario.set_window_active(false);
@@ -1262,6 +1267,7 @@ mod tests {
                 let app = start(
                     Some(PathBuf::from("/nonexistent/cove-mock.sock")),
                     Channel::DevA,
+                    gui::devtools::Local::new(),
                 );
                 app.s.reopen.set(None);
                 // A wide screenshot-shaped checkerboard: the shape that overflowed, its edges show any blur.
@@ -1386,7 +1392,11 @@ mod tests {
             let (events, session) = (events.clone(), session.clone());
             gui::component::once::component(move || {
                 shadcn::install(cove_theme(), shadcn::VEGA);
-                let app = start(Some(PathBuf::from("/nonexistent/cove-mock.sock")), Channel::DevA);
+                let app = start(
+                    Some(PathBuf::from("/nonexistent/cove-mock.sock")),
+                    Channel::DevA,
+                    gui::devtools::Local::new(),
+                );
                 app.s.reopen.set(None);
                 let mut t = Transcript::default();
                 for (seq, kind) in (1..).zip(events.clone()) {

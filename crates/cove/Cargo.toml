@@ -23,8 +23,8 @@ unicode-segmentation = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 similar = "2"
 sha2 = "0.10"
-gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "162cd5c46ce6644411e90b00fb7306208353af56" }
-shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "162cd5c46ce6644411e90b00fb7306208353af56" }
+gui = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "2df077b1bfdf7b2585051e03291814d822240c97" }
+shadcn = { git = "https://github.com/nguyenvanduocit/shadcn-rs", rev = "2df077b1bfdf7b2585051e03291814d822240c97" }
 
 [dev-dependencies]
 tempfile = "3"

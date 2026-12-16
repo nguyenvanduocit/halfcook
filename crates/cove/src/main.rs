@@ -20,6 +20,7 @@ mod notify;
 mod notify_rules;
 mod present;
 mod queue;
+mod self_improve;
 mod session_details;
 mod settings;
 mod sidebar;
@@ -50,9 +51,15 @@ fn main() -> std::process::ExitCode {
     // last logs are sent.
     let telemetry =
         shadcn::telemetry::Telemetry::start(shadcn::telemetry::Config::for_app(gui::field::app!()));
-    let options = telemetry.attach(gui::RunOptions::default());
-    let result =
-        gui::run_until_closed_with("cove", move || app::setup(local, channel), options, hooks);
+    // The app's own way into its window's devtools: `/self-improve` attaches what they show.
+    let devtools = gui::devtools::Local::new();
+    let options = telemetry.attach(gui::RunOptions::default().devtools(devtools.clone()));
+    let result = gui::run_until_closed_with(
+        "cove",
+        move || app::setup(local, channel, devtools),
+        options,
+        hooks,
+    );
     drop(telemetry);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
