@@ -619,3 +619,71 @@ async fn watch_notifies_a_lost_connection() {
     );
     assert!(a.agents().unwatch(&s1, &s2).unwrap());
 }
+
+/// The first prompt of `rx`'s session: its text and the names and sizes of its files.
+async fn first_prompt_with_files(
+    rx: &mut mpsc::Receiver<SessionEvent>,
+) -> (String, Vec<(String, u64)>) {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("event in time")
+            .expect("stream open");
+        if let EventKind::UserPrompt { text, files, .. } = ev.kind {
+            return (text, files.into_iter().map(|f| (f.name, f.size)).collect());
+        }
+    }
+}
+
+#[tokio::test]
+async fn self_improve_opens_a_report_session() {
+    let (a, b) = pair(Script::new(), Script::new().fallback(Turn::reply("ok"))).await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    let note = a.work.path().join("note.txt");
+    std::fs::write(&note, "seen at 23:00").unwrap();
+    let paths = [note.to_str().unwrap().to_owned()];
+
+    // Nobody takes reports yet.
+    let err = a.agents().self_improve(&s1, "send hangs", None, &paths).await.unwrap_err();
+    assert!(err.to_string().contains("cove-host self-improve"), "{err}");
+
+    // B takes them in its project.
+    let b_project = b.agents().status(&s2).await.unwrap().project_id;
+    cove_host::improve::save(b._state.path(), Some(&b_project)).unwrap();
+    let to = a.agents().self_improve(&s1, "send hangs\nmore detail", None, &paths).await.unwrap();
+    assert_eq!(to.host, "B");
+    let info = b.agents().status(&to).await.unwrap();
+    assert_eq!(info.title, "self-improve: send hangs");
+    assert_eq!(info.mode, PermissionMode::BypassPermissions);
+    let (text, files) = first_prompt_with_files(&mut b.attach(&to)).await;
+    assert!(text.starts_with(&format!("From: {s1}\n\nsend hangs")), "{text}");
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    for want in ["host.txt", "cove-host.log", "session.json", "transcript.txt", "metrics.json", "note.txt"] {
+        assert!(names.contains(&want), "{want} missing from {names:?}");
+    }
+    assert!(!names.contains(&"trimmed.txt"), "{names:?}");
+
+    // A caller's file that nearly fills a message leaves the host's log too little room: it is cut, and the report
+    // says so.
+    let line = "2026-12-16T23:00:00Z INFO a log line that repeats\n";
+    std::fs::write(a._state.path().join("cove-host.log"), line.repeat(4000)).unwrap();
+    let big = a.work.path().join("big.bin");
+    std::fs::write(&big, vec![b'x'; cove_proto::FILE_BUDGET - 64 * 1024]).unwrap();
+    let to = a
+        .agents()
+        .self_improve(&s1, "big file", None, &[big.to_str().unwrap().to_owned()])
+        .await
+        .unwrap();
+    let (_, files) = first_prompt_with_files(&mut b.attach(&to)).await;
+    let total: u64 = files.iter().map(|(_, s)| s).sum();
+    assert!(total <= cove_proto::FILE_BUDGET as u64, "{total}");
+    assert!(files.iter().any(|(n, _)| n == "trimmed.txt"), "{files:?}");
+
+    // Two hosts taking reports is refused, naming both.
+    let a_project = a.agents().status(&s1).await.unwrap().project_id;
+    cove_host::improve::save(a._state.path(), Some(&a_project)).unwrap();
+    let err = a.agents().self_improve(&s1, "x", None, &paths).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains('A') && msg.contains('B') && msg.contains("more than one"), "{msg}");
+}

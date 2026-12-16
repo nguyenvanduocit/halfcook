@@ -287,6 +287,27 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             agents,
             me,
             def(
+                "self_improve",
+                "Reports a problem with Cove itself (a cove tool or the Cove app misbehaving) to the agent that works on Cove's code: opens a new session in its project with your `text`, this host's log, metrics and your recent transcript attached, plus `files` (paths on your host), signed with your address so it can reply with `send`. Describe what you did, what you expected and what happened. Returns the new session's address.",
+                json!({
+                    "text": { "type": "string", "description": "What went wrong, in your own words" },
+                    "title": { "type": "string", "description": "A short title; the first line of `text` when omitted" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Paths on your host to attach (absolute or ~/)" }
+                }),
+                &["text"],
+            ),
+            |a, me, args| async move {
+                let text: String = arg(&args, "text")?;
+                let files = opt::<Vec<String>>(&args, "files")?.unwrap_or_default();
+                a.self_improve(&me, &text, opt(&args, "title")?, &files)
+                    .await
+                    .map(|addr| json!({ "address": addr.to_string() }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
                 "watch",
                 "Watches a session on any host until `unwatch`: you get a notice as a prompt (from your own host) each time it finishes (with its last turn's text), ends with an error, waits for an answer or stops, and when its host's connection drops and comes back. Watching again replaces the earlier watch. Returns the session's status now.",
                 json!({ "target": target }),

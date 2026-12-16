@@ -183,6 +183,7 @@ async fn lists_all_tools() {
             "query_sessions",
             "rename_session",
             "result",
+            "self_improve",
             "send",
             "status",
             "transcript",

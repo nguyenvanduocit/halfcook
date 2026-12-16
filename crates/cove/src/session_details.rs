@@ -314,11 +314,10 @@ mod mock {
         Agent,
     }
 
-    fn tab_pill(cur: Signal<Tab>, me: Tab, ic: Icon, label: &str, name: &str) -> Element {
+    fn tab_pill(cur: Signal<Tab>, me: Tab, ic: Icon, label: &str, name: &'static str) -> Element {
         let t = theme();
         let label = label.to_owned();
-        let name = name.to_owned();
-        div().named(&name).child(dynamic_view(
+        div().named(name).child(dynamic_view(
             move || cur.get() == me,
             move |on: &bool| {
                 let on = *on;
@@ -332,8 +331,11 @@ mod mock {
                     .cursor(Cursor::Pointer)
                     .on_click(move |_| cur.set(me))
                     .child(icon(ic).size(14.0).text_color(if on { t.foreground } else { t.muted_foreground }))
+                    .flex_shrink(0.0)
                     .child(
                         text(label.clone())
+                            .max_width(140.0)
+                            .truncate(true)
                             .text_size(12.0)
                             .font_weight(500)
                             .nowrap(true)
@@ -527,17 +529,21 @@ mod mock {
     fn panel() -> Element {
         let t = theme();
         let cur = Signal::new(Tab::Tasks);
+        let tabs = row(4.0)
+            .flex_grow(1.0)
+            .min_width(0.0)
+            .overflow_x(Overflow::Scroll)
+            .child(tab_pill(cur, Tab::Details, Icon::Info, "Details", "tab-details"))
+            .child(tab_pill(cur, Tab::Context, Icon::PieChart, "Context", "tab-context"))
+            .child(tab_pill(cur, Tab::Tasks, Icon::Layers, "Background tasks", "tab-tasks"))
+            .child(tab_pill(cur, Tab::Agent, Icon::Bot, "Verify POE2 passive respec", "tab-agent"));
         let strip = row(4.0)
             .min_height(44.0)
             .padding_x(8.0)
             .border_bottom(1.0)
             .border_color(t.sidebar_border)
-            .child(tab_pill(cur, Tab::Details, Icon::Info, "Details", "tab-details"))
-            .child(tab_pill(cur, Tab::Context, Icon::PieChart, "Context", "tab-context"))
-            .child(tab_pill(cur, Tab::Tasks, Icon::Layers, "Background tasks", "tab-tasks"))
-            .child(tab_pill(cur, Tab::Agent, Icon::Bot, "Verify POE2 respec", "tab-agent"))
+            .child(tabs)
             .child(add_menu())
-            .child(div().flex_grow(1.0))
             .child(button(ButtonVariant::Ghost, ButtonSize::IconSm).child(icon(Icon::X).size(14.0)));
         column(0.0)
             .width(pct(100.0))
@@ -566,7 +572,7 @@ mod mock {
         let component = || {
             gui::component::once::component(|| {
                 shadcn::install(crate::app::cove_theme(), shadcn::VEGA);
-                div().width(pct(100.0)).height(pct(100.0)).background(theme().background).child(panel())
+                div().width(pct(100.0)).height(pct(100.0)).background(theme().background).text_color(theme().foreground).child(panel())
             })
             .into_element()
         };

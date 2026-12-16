@@ -13,6 +13,7 @@ pub mod folders;
 pub mod gitstate;
 pub mod host_id;
 pub mod images;
+pub mod improve;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 pub mod launcher;

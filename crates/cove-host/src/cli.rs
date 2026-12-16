@@ -71,6 +71,9 @@ enum Cmd {
     /// Claude accounts sessions are spread over; with none, `claude` uses this Mac's own login.
     #[command(subcommand)]
     Account(AccountCmd),
+    /// Take Cove problem reports (the `self_improve` tool) as new sessions in the project at PATH; `off` stops.
+    /// With no argument, prints the project reports go to.
+    SelfImprove { path: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -170,6 +173,7 @@ pub async fn main() -> ExitCode {
             .map_err(|e| e.to_string()),
         Cmd::Doctor { project_path } => doctor(&project_path).await,
         Cmd::Account(cmd) => account(&state, cmd),
+        Cmd::SelfImprove { path } => self_improve(&state, path.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -376,6 +380,38 @@ async fn doctor(project: &Path) -> Result<(), String> {
     }
     session.close().await;
     Ok(())
+}
+
+/// Shows or sets the project this host takes Cove problem reports in. The daemon reads the setting on every
+/// report, so it takes effect without a restart.
+fn self_improve(state: &Path, path: Option<&str>) -> Result<(), String> {
+    let store = crate::store::Store::open(state).map_err(|e| e.to_string())?;
+    let shown = |id: &cove_proto::ProjectId| {
+        store
+            .project(id)
+            .map_or_else(|| id.to_string(), |p| format!("{} ({}, {})", p.path, p.name, p.id))
+    };
+    match path {
+        None => {
+            match crate::improve::load(state, &store).map_err(|e| e.to_string())? {
+                Some(id) => println!("reports go to {}", shown(&id)),
+                None => println!("off"),
+            }
+            Ok(())
+        }
+        Some("off") => {
+            crate::improve::save(state, None).map_err(|e| e.to_string())?;
+            println!("off: this host takes no reports");
+            Ok(())
+        }
+        Some(path) => {
+            let id = crate::improve::project_at(&store, Path::new(path))
+                .ok_or_else(|| format!("no project at {path}; add it in Cove first"))?;
+            crate::improve::save(state, Some(&id)).map_err(|e| e.to_string())?;
+            println!("reports go to {}", shown(&id));
+            Ok(())
+        }
+    }
 }
 
 fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {

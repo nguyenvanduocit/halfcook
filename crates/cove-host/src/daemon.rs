@@ -294,6 +294,11 @@ impl Daemon {
 
     /// This host's name in agent addresses: the name control assigned to the node when it is up,
     /// else the requested node name, else the machine name.
+    /// Where this daemon keeps its state and its log.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub(crate) async fn self_name(&self) -> String {
         if let Some(name) = self.lock_name().clone() {
             return name;
@@ -693,6 +698,12 @@ impl Daemon {
                     media_type,
                     data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
+            }
+            Request::SelfImproveTarget => {
+                let store = self.ctx.store();
+                let project =
+                    crate::improve::load(&self.state_dir, &store).map_err(|e| store_error(&e))?;
+                Response::SelfImproveTarget { project }
             }
             Request::GetFile { session, file } => {
                 let (name, bytes) = self

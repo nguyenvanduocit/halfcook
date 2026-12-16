@@ -497,6 +497,86 @@ impl Agents {
         }
     }
 
+    /// Files a Cove problem report from `me`: a new session, in bypass mode, in the project the one host that takes
+    /// reports names (`cove-host self-improve`), prompted with `text` signed `me`, this host's logs, metrics and
+    /// `me`'s recent turns, and the files at `paths`. Returns the new session's address.
+    pub async fn self_improve(
+        &self,
+        me: &AgentAddr,
+        text: &str,
+        title: Option<String>,
+        paths: &[String],
+    ) -> Result<AgentAddr, AgentError> {
+        let given = crate::files::read_attachments(paths)?;
+        let (host, project) = self.report_target().await?;
+        let d = self.daemon()?;
+        let parts = crate::improve::collect::host_parts(self, me, d.state_dir()).await;
+        let fixed = given
+            .iter()
+            .fold(0_usize, |n, f| n.saturating_add(f.data_base64.len() / 4 * 3));
+        let (mut parts, cut) =
+            crate::improve::report::fit(parts, fixed, cove_proto::FILE_BUDGET).map_err(|size| {
+                AgentError::BadInput(format!(
+                    "the report is {} MB even with the log and transcript cut; attach fewer files",
+                    size / (1024 * 1024)
+                ))
+            })?;
+        if !cut.is_empty() {
+            parts.push(crate::improve::report::Part::text("trimmed.txt", cut.join("\n")));
+        }
+        let mut files: Vec<FileInput> = parts
+            .into_iter()
+            .map(|p| FileInput {
+                name: p.name,
+                data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, p.bytes),
+            })
+            .collect();
+        files.extend(given);
+        let heading = title.unwrap_or_else(|| text.lines().next().unwrap_or_default().to_owned());
+        let heading: String = heading.trim().chars().take(60).collect();
+        let to = self
+            .create_session(
+                &host,
+                project,
+                Some(format!("self-improve: {heading}")),
+                PermissionMode::BypassPermissions,
+            )
+            .await?;
+        let prompt = format!(
+            "{text}\n\n---\nYou are working on Cove's code. This report came from {me}; reply to it with \
+             mcp__cove__send when you need more or have a fix to try."
+        );
+        self.deliver(me, &to, &prompt, &files).await?;
+        Ok(to)
+    }
+
+    /// The one host that takes Cove problem reports, and its project for them.
+    async fn report_target(&self) -> Result<(String, ProjectId), AgentError> {
+        let hosts = self.targets(&[]).await?;
+        let asked = hosts.into_iter().map(|host| async move {
+            match self.call(&host, Request::SelfImproveTarget).await {
+                Ok(Response::SelfImproveTarget {
+                    project: Some(project),
+                }) => Some((host, project)),
+                // No project set, too old to know reports, or not answering: not a target.
+                _ => None,
+            }
+        });
+        let mut found: Vec<(String, ProjectId)> = join_all(asked).await.into_iter().flatten().collect();
+        match found.len() {
+            0 => Err(AgentError::NotFound(
+                "no cove host takes Cove problem reports; on the Mac that has the cove checkout, run \
+                 `cove-host self-improve <path to the checkout>`"
+                    .into(),
+            )),
+            1 => found.pop().ok_or_else(|| AgentError::NotFound("no report target".into())),
+            _ => Err(AgentError::BadInput(format!(
+                "more than one host takes Cove problem reports ({}); run `cove-host self-improve off` on all but one",
+                found.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
     pub async fn rename_session(&self, target: &AgentAddr, title: &str) -> Result<(), AgentError> {
         let req = Request::RenameSession {
             session: session_of(target)?,

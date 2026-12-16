@@ -285,6 +285,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileInput>,
     },
+    /// The project this host takes Cove problem reports in (`cove-host self-improve`). Answered with
+    /// `SelfImproveTarget`; an older host refuses it as `Unsupported`.
+    SelfImproveTarget,
     /// A file a prompt carried. Answered with `File`.
     GetFile {
         session: SessionId,
@@ -492,6 +495,9 @@ pub enum Response {
     File {
         name: String,
         data_base64: String,
+    },
+    SelfImproveTarget {
+        project: Option<ProjectId>,
     },
     Node {
         node: NodeState,
