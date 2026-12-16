@@ -191,6 +191,26 @@ impl EventLog {
     }
 }
 
+/// Most bytes of events one history reply carries: room under `MAX_MESSAGE` for the reply around them.
+pub const HISTORY_BUDGET: usize = 12 * 1024 * 1024;
+
+/// The newest of `events` whose JSON fits in `budget` bytes together, oldest first; the newest one always, so a
+/// reader moving back with `before_seq` never stalls. A page cut so starts mid-turn: the rest comes with the next.
+#[must_use]
+pub fn newest_within(mut events: Vec<SessionEvent>, budget: usize) -> Vec<SessionEvent> {
+    let mut used = 0_usize;
+    let mut keep = 0_usize;
+    for ev in events.iter().rev() {
+        let size = serde_json::to_string(ev).map_or(usize::MAX, |t| t.len().saturating_add(1));
+        if keep > 0 && used.saturating_add(size) > budget {
+            break;
+        }
+        used = used.saturating_add(size);
+        keep += 1;
+    }
+    events.split_off(events.len().saturating_sub(keep))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

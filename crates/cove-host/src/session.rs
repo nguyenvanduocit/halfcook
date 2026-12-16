@@ -776,9 +776,13 @@ impl Actor {
                 turns,
                 reply,
             } => {
+                // A page over the message limit would be dropped on the wire and leave the client waiting.
                 let _ = reply.send(
                     self.log
                         .read_before(before_seq, turns)
+                        .map(|events| {
+                            crate::eventlog::newest_within(events, crate::eventlog::HISTORY_BUDGET)
+                        })
                         .map_err(SessionError::from),
                 );
             }
