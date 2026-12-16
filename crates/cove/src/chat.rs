@@ -1,11 +1,11 @@
-//! A pane's chat: the thread of turns, the dock above the composer (cove's banner, Claude's todos, the queue),
+//! A session's chat: the thread of turns, the dock above the composer (cove's banner, Claude's todos, the queue),
 //! the composer, and the side panel beside them. Built from shadcn parts and cove's item views.
 use std::rc::Rc;
 
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{
-    Callback, Computed, Element, Icon, Interaction, Key, KeyEvent, NamedKey, Signal, TextField,
+    Callback, Computed, Element, Icon, Key, KeyEvent, NamedKey, Signal, TextField,
     div, icon, text, text_bound,
 };
 use shadcn::{
@@ -41,7 +41,7 @@ pub(crate) struct ChatActions {
     pub retry: Option<Rc<dyn Fn(String)>>,
 }
 
-/// What a pane's chat shows and does.
+/// What a chat shows and does.
 pub(crate) struct ChatProps {
     pub cx: Cx,
     pub turns: Rc<dyn Fn() -> Vec<Turn>>,
@@ -73,9 +73,6 @@ pub(crate) struct ChatProps {
     /// Inside the composer above the text, while `has_attachments` holds.
     pub attachments: Slot,
     pub has_attachments: Rc<dyn Fn() -> bool>,
-    /// The chat's pane holds the focus. As it comes to hold it, the composer takes the keyboard focus, unless
-    /// a press already put the focus inside the chat (selected text, a button).
-    pub focused: Rc<dyn Fn() -> bool>,
     /// Set to hand the composer the keyboard focus, now or as it shows; the composer clears it as it takes it.
     pub focus_request: Signal<bool>,
     pub side_panel: Slot,
@@ -122,12 +119,10 @@ pub(crate) fn chat(p: ChatProps) -> Element {
     let side = p.side_panel.clone();
     let wanted = p.side.clone();
     let p = Rc::new(p);
-    let within = Interaction::new();
     // Unknown until the first layout: the thread alone, the one view that fits any width.
     let room = Signal::new(false);
     div()
         .named("chat")
-        .interaction(within)
         .width(pct(100.0))
         .height(pct(100.0))
         .overflow(Overflow::Hidden)
@@ -142,7 +137,7 @@ pub(crate) fn chat(p: ChatProps) -> Element {
             move |shown: &Shown| {
                 let p = p.clone();
                 match shown {
-                    Shown::Thread => return surface(p, within),
+                    Shown::Thread => return surface(p),
                     Shown::Panel => {
                         return div()
                             .named("chat-side")
@@ -163,7 +158,7 @@ pub(crate) fn chat(p: ChatProps) -> Element {
                                 cx.panel(
                                     0,
                                     PanelConstraints::default(),
-                                    surface(p.clone(), within),
+                                    surface(p.clone()),
                                 ),
                                 cx.handle(0, false, false),
                                 cx.panel(
@@ -182,7 +177,7 @@ pub(crate) fn chat(p: ChatProps) -> Element {
 }
 
 /// The thread, the dock and the composer.
-fn surface(p: Rc<ChatProps>, within: Interaction) -> Element {
+fn surface(p: Rc<ChatProps>) -> Element {
     let t = theme();
     let turns = {
         let f = p.turns.clone();
@@ -217,7 +212,7 @@ fn surface(p: Rc<ChatProps>, within: Interaction) -> Element {
         .padding_x(16.0)
         .padding_bottom(12.0)
         .child(dock(&p))
-        .child(composer(&p, within, busy, stop, stopped));
+        .child(composer(&p, busy, stop, stopped));
     column(0.0)
         .named("chat-surface")
         .height(pct(100.0))
@@ -725,7 +720,6 @@ fn context_share(used: u64, window: u64) -> f32 {
 /// moves to the next mode; ⌘V attaches the clipboard's image.
 fn composer(
     p: &ChatProps,
-    within: Interaction,
     busy: Computed<bool>,
     stop: Rc<dyn Fn() -> bool>,
     stopped: Signal<Option<String>>,
@@ -734,15 +728,6 @@ fn composer(
     let field = TextField::new("");
     let draft = p.draft;
     gui::on_mounted(move || field.set_text(draft.get_untracked()));
-    let pane_focused = p.focused.clone();
-    let _focus_on_enter = gui::watch(
-        move || pane_focused(),
-        move |now, _| {
-            if *now && !within.focus_within() {
-                field.focus.focus();
-            }
-        },
-    );
     let request = p.focus_request;
     gui::Effect::new(move || {
         if request.get() {

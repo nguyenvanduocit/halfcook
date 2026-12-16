@@ -160,7 +160,6 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
         settings: none.clone(),
         attachments: none.clone(),
         has_attachments: Rc::new(|| false),
-        focused: Rc::new(|| false),
         focus_request: Signal::new(false),
         side_panel: none,
         side: Rc::new(|| Side::Closed),

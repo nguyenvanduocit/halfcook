@@ -17,7 +17,6 @@ mod model_settings;
 mod net;
 mod notify;
 mod notify_rules;
-mod panes;
 mod present;
 mod queue;
 mod session_details;

@@ -1090,7 +1090,6 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
- "cove-layout",
  "cove-net",
  "cove-proto",
  "gui",
@@ -1136,13 +1135,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
-]
-
-[[package]]
-name = "cove-layout"
-version = "0.1.0"
-dependencies = [
- "serde",
 ]
 
 [[package]]

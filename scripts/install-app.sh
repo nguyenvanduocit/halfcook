@@ -10,7 +10,8 @@
 # The two dev apps take turns: an agent working in one installs the build into the other, so it never closes the
 # window it runs in. Both use profile dev-app (lightly optimized, quick to rebuild), and both start with
 # GUI_DEVTOOLS=1: the window listens on $TMPDIR/gui-devtools-<pid>.sock for devtools commands, so an agent can
-# inspect and drive the running app (`printf 'tree\n' | nc -U <socket>`).
+# inspect and drive the running app (`printf 'tree\n' | nc -U <socket>`). They build gui and shadcn from
+# ../shadcn-rs (or COVE_SHADCN_PATH); release builds the revision pinned in Cargo.toml.
 #
 # Each app has its own name, bundle identifier, icon and Tailscale node (COVE_CHANNEL in its Info.plist), so
 # all of them run side by side; they share the client's state directory, so they see the same hosts.
@@ -38,6 +39,17 @@ esac
 
 cd "$(dirname "$0")/.."
 APP="/Applications/$NAME.app"
+
+# The dev apps build the UI library from the local checkout next to cove (scripts/cargo patches gui and shadcn
+# to COVE_SHADCN_PATH), so a change in ../shadcn-rs shows in them without moving the pin. Release builds the
+# pinned revision in Cargo.toml.
+if [ "$PROFILE" = dev-app ]; then
+  export COVE_SHADCN_PATH="${COVE_SHADCN_PATH:-../shadcn-rs}"
+  [ -d "$COVE_SHADCN_PATH" ] || { echo "no shadcn-rs checkout at $COVE_SHADCN_PATH: clone it there or set COVE_SHADCN_PATH" >&2; exit 1; }
+  echo "UI library: $COVE_SHADCN_PATH ($(git -C "$COVE_SHADCN_PATH" log -1 --format=%h))"
+else
+  unset COVE_SHADCN_PATH
+fi
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 IDENTITY="${SIGN_IDENTITY:--}"
 

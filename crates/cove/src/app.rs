@@ -1,5 +1,5 @@
-//! The window: the sidebar of hosts → projects → sessions, the panes that each show a session, and the dialogs
-//! that add hosts and projects. State lives in signals; the network thread reports through a mailbox.
+//! The window: the sidebar of hosts → projects → sessions, the page that shows the open session, and the
+//! dialogs that add hosts and projects. State lives in signals; the network thread reports through a mailbox.
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -20,8 +20,7 @@ use crate::attach_images::Attached;
 use crate::hosts::{Channel, Remembered, state_dir};
 use crate::net::{Cmd, Note, SignIn};
 use crate::view::Transcript;
-use crate::{conversation, dialogs, notify_rules, panes, settings, sidebar};
-use cove_layout::{Options, PaneId, Workspace};
+use crate::{conversation, dialogs, notify_rules, settings, sidebar};
 
 pub(crate) const GREEN: u32 = 0x22c55e;
 pub(crate) const BLUE: u32 = 0x60a5fa;
@@ -100,10 +99,8 @@ pub(crate) struct State {
     pub(crate) remembered: Signal<Remembered>,
     pub(crate) sign_in: Signal<SignIn>,
     pub(crate) hosts: Signal<Vec<HostView>>,
-    /// Where the panes are: the split tree, the floating panes, focus and zoom.
-    pub(crate) layout: Signal<Workspace>,
-    /// Each pane's session and what shows it, by pane id; closed panes stay while they can be reopened.
-    pub(crate) panes: Signal<BTreeMap<PaneId, Pane>>,
+    /// The open session and everything about showing it.
+    pub(crate) pane: Pane,
     /// Folded sidebar sections: `h:<host>` and `p:<host>/<project id>`.
     pub(crate) folded: Signal<BTreeSet<String>>,
     /// Settings shows in the main area while this holds.
@@ -132,8 +129,7 @@ pub(crate) struct State {
     pub(crate) undelivered: Signal<Option<Undelivered>>,
     /// The project whose deletion waits for a confirmation: host, id, name.
     pub(crate) deleting: Signal<Option<(String, ProjectId, String)>>,
-    /// The session open when cove last ran: opened in the focused pane once its host lists it, forgotten if the
-    /// host doesn't.
+    /// The session open when cove last ran: opened once its host lists it, forgotten if the host doesn't.
     pub(crate) reopen: Signal<Option<(String, SessionId)>>,
     /// Unix seconds, renewed every minute: the sidebar's session ages read it.
     pub(crate) now: Signal<i64>,
@@ -149,10 +145,9 @@ pub(crate) struct Undelivered {
     pub(crate) error: String,
 }
 
-/// One pane: the session it shows (none: the start page) and everything about showing it.
+/// The main area: the session it shows (none: the start page) and everything about showing it.
 #[derive(Clone, Copy)]
 pub(crate) struct Pane {
-    pub(crate) id: PaneId,
     pub(crate) open: Signal<Option<(String, SessionId)>>,
     pub(crate) transcript: Signal<Transcript>,
     pub(crate) older_done: Signal<bool>,
@@ -177,41 +172,23 @@ pub(crate) struct Pane {
 }
 
 impl Pane {
-    /// A pane showing nothing yet. Its signals belong to no view: they live until [`Pane::dispose`], so the
-    /// pane keeps its session while it is closed and can be reopened.
-    fn new(id: PaneId, details: bool) -> Pane {
-        gui::detached(|| Pane {
-            id,
+    /// Showing nothing yet, with the right panel open.
+    fn new() -> Pane {
+        Pane {
             open: Signal::new(None),
             transcript: Signal::new(Transcript::default()),
             older_done: Signal::new(false),
             loaded: Signal::new(false),
             expanded: Signal::new(BTreeSet::new()),
             agent_open: Signal::new(None),
-            details: Signal::new(details),
+            details: Signal::new(true),
             loading_older: Signal::new(false),
             composer: Signal::new(String::new()),
             attached: Signal::new(Vec::new()),
             jump: Signal::new(false),
             focus_composer: Signal::new(false),
             live: Signal::new(SessionLive::default()),
-        })
-    }
-
-    fn dispose(self) {
-        self.open.dispose();
-        self.transcript.dispose();
-        self.older_done.dispose();
-        self.loaded.dispose();
-        self.expanded.dispose();
-        self.agent_open.dispose();
-        self.details.dispose();
-        self.loading_older.dispose();
-        self.composer.dispose();
-        self.attached.dispose();
-        self.jump.dispose();
-        self.focus_composer.dispose();
-        self.live.dispose();
+        }
     }
 
     fn shows(self, host: &str, session: &SessionId) -> bool {
@@ -287,13 +264,11 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
     });
     let remembered = Remembered::load(&path);
     let last = remembered.last_session.clone();
-    let (layout, first) = Workspace::single();
     let s = State {
         remembered: Signal::new(remembered),
         sign_in: Signal::new(SignIn::Starting(String::new())),
         hosts: Signal::new(Vec::new()),
-        layout: Signal::new(layout),
-        panes: Signal::new(BTreeMap::from([(first, Pane::new(first, true))])),
+        pane: Pane::new(),
         folded: Signal::new(BTreeSet::new()),
         settings_open: Signal::labeled("settings_open", false),
         unreached: Signal::new(Vec::new()),
@@ -326,10 +301,8 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
         let next_image = Rc::clone(&next_image);
         gui::mailbox(move |files: Result<Vec<Vec<u8>>, String>| match files {
             Ok(files) => {
-                if let Some(pane) = focused_untracked(s) {
-                    for bytes in files {
-                        conversation::add_image(pane, &next_image, &bytes);
-                    }
+                for bytes in files {
+                    conversation::add_image(s.pane, &next_image, &bytes);
                 }
             }
             Err(e) => fail(e),
@@ -739,93 +712,14 @@ fn with_host(s: State, host: &str, f: impl FnOnce(&mut HostView)) {
     });
 }
 
-/// The open pane that shows `session` of `host`; a session shows in one pane at most.
+/// The pane, when it shows `session` of `host`.
 fn pane_showing(s: State, host: &str, session: &SessionId) -> Option<Pane> {
-    let open = s.layout.with_untracked(Workspace::panes);
-    s.panes.with_untracked(|m| {
-        open.iter()
-            .filter_map(|id| m.get(id))
-            .copied()
-            .find(|p| p.shows(host, session))
-    })
+    Some(s.pane).filter(|p| p.shows(host, session))
 }
 
-/// The focused pane. Tracks `layout` and `panes`.
-pub(crate) fn focused(s: State) -> Option<Pane> {
-    let id = s.layout.with(Workspace::focus)?;
-    s.panes.with(|m| m.get(&id).copied())
-}
-
-fn focused_untracked(s: State) -> Option<Pane> {
-    gui::untrack(|| focused(s))
-}
-
-/// The session the focused pane shows. Tracks it.
-pub(crate) fn focused_session(s: State) -> Option<(String, SessionId)> {
-    focused(s).and_then(|p| p.open.get())
-}
-
-/// How layout changes size the panes, as Settings says.
-fn options(s: State) -> Options {
-    Options {
-        autobalance: s.remembered.with_untracked(|r| r.panes.autobalance),
-    }
-}
-
-/// Changes the layout with `f`, then lets go of the closed panes that can no longer come back.
-pub(crate) fn change_layout(app: &App, f: impl FnOnce(&mut Workspace, Options)) {
-    let s = app.s;
-    let o = options(s);
-    s.layout.update(|w| f(w, o));
-    let (open, closed) = s.layout.with_untracked(|w| (w.panes(), w.closed()));
-    let gone: Vec<Pane> = s.panes.with_untracked(|m| {
-        m.values()
-            .filter(|p| !open.contains(&p.id) && !closed.contains(&p.id))
-            .copied()
-            .collect()
-    });
-    if !gone.is_empty() {
-        s.panes
-            .update(|m| m.retain(|id, _| open.contains(id) || closed.contains(id)));
-        for p in gone {
-            p.dispose();
-        }
-    }
-}
-
-/// Opens a new pane on `side` of `beside` (else of the focused one), showing the start page, and focuses it.
-pub(crate) fn split_pane(app: &App, beside: Option<PaneId>, side: cove_layout::Side) {
-    // One batch: the layout's new pane and its state appear in the same update, so its view finds both.
-    gui::batch(|| {
-        let mut id = None;
-        change_layout(app, |w, o| id = Some(w.split(beside, side, o)));
-        if let Some(id) = id {
-            // A narrow new pane starts with its right panel folded.
-            app.s.panes.update(|m| {
-                m.insert(id, Pane::new(id, false));
-            });
-        }
-    });
-}
-
-/// Closes pane `id`; its session stops streaming until the pane is reopened.
-pub(crate) fn close_pane(app: &App, id: PaneId) {
-    if let Some(pane) = app.s.panes.with_untracked(|m| m.get(&id).copied()) {
-        stop_streaming(app, pane);
-    }
-    change_layout(app, |w, o| w.close(id, o));
-}
-
-/// Brings back the pane closed last, streaming its session again.
-pub(crate) fn reopen_pane(app: &App) {
-    let mut id = None;
-    change_layout(app, |w, o| id = w.reopen(o));
-    let pane = id.and_then(|id| app.s.panes.with_untracked(|m| m.get(&id).copied()));
-    if let Some((pane, (host, session))) = pane.and_then(|p| p.open.get_untracked().map(|o| (p, o)))
-    {
-        pane.jump.set(true);
-        send(app, Cmd::Open { host, session });
-    }
+/// The session the pane shows. Tracks it.
+pub(crate) fn shown_session(s: State) -> Option<(String, SessionId)> {
+    s.pane.open.get()
 }
 
 fn stop_streaming(app: &App, pane: Pane) {
@@ -904,27 +798,13 @@ pub(crate) fn archive_session(app: &App, host: String, session: SessionId) {
     );
 }
 
-/// Shows `session` of `host`: focuses the pane that already shows it, else opens it in the focused pane (a new
-/// one when there is none).
+/// Shows `session` of `host` in the pane, unless it already shows it.
 pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     let s = app.s;
     s.settings_open.set(false);
-    if let Some(pane) = pane_showing(s, &host, &session) {
-        change_layout(app, |w, _| w.set_focus(pane.id));
-        return;
+    if pane_showing(s, &host, &session).is_none() {
+        show_in(app, s.pane, host, session);
     }
-    let pane = match focused_untracked(s) {
-        Some(p) => p,
-        None => {
-            split_pane(app, None, cove_layout::Side::Right);
-            let Some(p) = focused_untracked(s) else {
-                return;
-            };
-            p.details.set(true);
-            p
-        }
-    };
-    show_in(app, pane, host, session);
 }
 
 /// Opens `session` of `host` in `pane`, in place of what it showed.
@@ -1132,11 +1012,11 @@ pub(crate) fn find_session(
         })
 }
 
-/// The project a new session goes to: the focused pane's session's, else the one last open; `None` when neither
-/// is listed. Tracks `hosts`, the focused pane and `remembered`.
+/// The project a new session goes to: the shown session's, else the one last open; `None` when neither is
+/// listed. Tracks `hosts`, the pane and `remembered`.
 pub(crate) fn current_project(s: State) -> Option<(String, ProjectId)> {
     let (host, id) =
-        focused_session(s).or_else(|| s.remembered.with(|r| r.last_session.clone()))?;
+        shown_session(s).or_else(|| s.remembered.with(|r| r.last_session.clone()))?;
     s.hosts
         .with(|hs| find_session(hs, &host, &id))
         .map(|(_, p)| (host, p.id))
@@ -1251,7 +1131,7 @@ fn root(app: App) -> Element {
                         if *settings {
                             settings::settings(main.clone())
                         } else {
-                            panes::stage(main.clone())
+                            conversation::page(main.clone())
                         }
                     },
                 )),
@@ -1396,11 +1276,10 @@ mod tests {
                         kind,
                     });
                 }
-                if let Some(pane) = app.s.panes.with_untracked(|p| p.values().next().copied()) {
-                    pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
-                    pane.transcript.update(|old| *old = t);
-                    pane.loaded.set(true);
-                }
+                let pane = app.s.pane;
+                pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
+                pane.transcript.update(|old| *old = t);
+                pane.loaded.set(true);
                 root(app)
             })
             .into_element()
@@ -1483,12 +1362,11 @@ mod tests {
                         kind,
                     });
                 }
-                if let Some(pane) = app.s.panes.with_untracked(|p| p.values().next().copied()) {
-                    pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
-                    pane.transcript.update(|old| *old = t);
-                    pane.loaded.set(true);
-                    pane.agent_open.set(Some("agent1".into()));
-                }
+                let pane = app.s.pane;
+                pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
+                pane.transcript.update(|old| *old = t);
+                pane.loaded.set(true);
+                pane.agent_open.set(Some("agent1".into()));
                 root(app)
             })
             .into_element()

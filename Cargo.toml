@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cove-proto", "crates/cove-net", "crates/cove-layout", "crates/cove-host", "crates/cove"]
+members = ["crates/cove-proto", "crates/cove-net", "crates/cove-host", "crates/cove"]
 
 [workspace.package]
 edition = "2024"
@@ -14,7 +14,6 @@ serde_json = "1"
 thiserror = "2"
 cove-proto = { path = "crates/cove-proto" }
 cove-net = { path = "crates/cove-net" }
-cove-layout = { path = "crates/cove-layout" }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

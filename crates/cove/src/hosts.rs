@@ -17,9 +17,6 @@ pub struct Remembered {
     /// The effort last picked (`None`: Claude's default); new sessions start with it.
     #[serde(default)]
     pub last_effort: Option<Effort>,
-    /// How panes move, take focus and share the window (Settings › Panes).
-    #[serde(default)]
-    pub panes: crate::panes::PanePrefs,
 }
 
 impl Remembered {

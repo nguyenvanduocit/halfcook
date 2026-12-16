@@ -12,7 +12,7 @@ use shadcn::{
 
 use crate::app::{
     AMBER, App, BLUE, GREEN, HostView, ProjectView, archive_session, column, current_project, dot,
-    focused_session, new_project, new_session, open_session, row,
+    shown_session, new_project, new_session, open_session, row,
 };
 use crate::net::SignIn;
 use crate::{present, settings};
@@ -355,7 +355,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         .background({
             let (accent, hover) = (t.sidebar_accent, t.sidebar_accent.opacity(0.5));
             move || {
-                if focused_session(st).as_ref() == Some(&selected) {
+                if shown_session(st).as_ref() == Some(&selected) {
                     Some(accent)
                 } else {
                     hovered.get().then_some(hover)
@@ -365,7 +365,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         .border_color({
             let (line, none) = (t.sidebar_border, Color::TRANSPARENT);
             move || {
-                if focused_session(st).as_ref() == Some(&selected2) {
+                if shown_session(st).as_ref() == Some(&selected2) {
                     line
                 } else {
                     none

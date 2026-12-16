@@ -1,16 +1,14 @@
-//! Settings, in the main area: the hosts (on this Mac and found on the tailnet), how panes behave, and this
-//! Mac's Tailscale node.
+//! Settings, in the main area: the hosts (on this Mac and found on the tailnet) and this Mac's Tailscale node.
 use gui::component::{dynamic_view, show};
 use gui::events::{Key, KeyEvent, NamedKey};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, select, switch, theme};
+use shadcn::{ButtonSize, ButtonVariant, button, theme};
 
 use crate::app::{
     AMBER, App, GREEN, HostView, State, column, dot, host_label, open_url, row, send,
 };
 use crate::net::{Cmd, SignIn};
-use crate::panes::{FocusHighlight, PaneMotion, PanePrefs};
 use crate::present;
 
 pub(crate) fn settings(app: App) -> Element {
@@ -54,7 +52,6 @@ pub(crate) fn settings(app: App) -> Element {
                                     move |(hosts, unreached)| host_rows(hosts, unreached, page),
                                 )),
                             ))
-                            .child(section("Panes", "How panes move, open, close and take focus.", panes(&app)))
                             .child(section("Tailscale", "This Mac's own node on your tailnet, which reaches the other hosts.", tailscale(s)))
                             .into_element()
                     })),
@@ -170,119 +167,6 @@ fn models(app: &App, host: &str) -> Element {
         },
     )
     .into_element()
-}
-
-/// The pane settings, saved with the hosts.
-fn panes(app: &App) -> Div {
-    let a = app.clone();
-    let toggle = |label: &'static str,
-                  about: &'static str,
-                  get: fn(&PanePrefs) -> bool,
-                  set: fn(&mut PanePrefs, bool)| {
-        let (s, a) = (a.s, a.clone());
-        pref_row(
-            label,
-            about,
-            switch()
-                .checked(move || s.remembered.with(|r| get(&r.panes)))
-                .on_change(move |on: bool| save_pane_prefs(&a, |p| set(p, on)))
-                .into_element(),
-        )
-    };
-    column(0.0)
-        .radius(10.0)
-        .border(1.0)
-        .border_color(theme().border)
-        .child(pane_choice(
-            app,
-            "Pane motion",
-            "Snappy settles quickly without bouncing. Natural overshoots a little. Off moves panes at once.",
-            |p| match p.motion { PaneMotion::Snappy => "snappy", PaneMotion::Natural => "natural", PaneMotion::Off => "off" },
-            |p, v| p.motion = match v { "natural" => PaneMotion::Natural, "off" => PaneMotion::Off, _ => PaneMotion::Snappy },
-            &[("snappy", "Snappy"), ("natural", "Natural"), ("off", "Off")],
-        ))
-        .child(pane_choice(
-            app,
-            "Focus highlight",
-            "Snap marks the focused pane at once. Fade crossfades the mark. Off shows none.",
-            |p| match p.highlight { FocusHighlight::Snap => "snap", FocusHighlight::Fade => "fade", FocusHighlight::Off => "off" },
-            |p, v| p.highlight = match v { "fade" => FocusHighlight::Fade, "off" => FocusHighlight::Off, _ => FocusHighlight::Snap },
-            &[("snap", "Snap"), ("fade", "Fade"), ("off", "Off")],
-        ))
-        .child(toggle(
-            "Autobalance splits",
-            "Even out panes when one opens or closes. Dividers you dragged stay put.",
-            |p| p.autobalance,
-            |p, on| p.autobalance = on,
-        ))
-        .child(toggle("Dim inactive panes", "Fade the panes without focus.", |p| p.dim_inactive, |p, on| p.dim_inactive = on))
-        .child(toggle(
-            "Focus follows mouse",
-            "Focus a pane by moving the pointer over it, without clicking.",
-            |p| p.focus_follows_mouse,
-            |p, on| p.focus_follows_mouse = on,
-        ))
-}
-
-/// A setting picked from `options` (value, label): `value` reads it from the prefs, `set` writes it.
-fn pane_choice(
-    app: &App,
-    label: &'static str,
-    about: &'static str,
-    value: fn(&PanePrefs) -> &'static str,
-    set: fn(&mut PanePrefs, &str),
-    options: &'static [(&'static str, &'static str)],
-) -> Div {
-    let (s, a) = (app.s, app.clone());
-    pref_row(
-        label,
-        about,
-        select(
-            gui::Bind::value(move || Some(value(&s.remembered.with(|r| r.panes)).to_owned()))
-                .on_change(move |v: Option<String>| {
-                    if let Some(v) = v {
-                        save_pane_prefs(&a, |p| set(p, &v));
-                    }
-                }),
-            move |cx| {
-                vec![
-                    cx.value(label),
-                    cx.content(|c| {
-                        options
-                            .iter()
-                            .map(|(v, l)| c.item(*v, *l).finish())
-                            .collect()
-                    })
-                    .finish(),
-                ]
-            },
-        )
-        .size(SelectSize::Sm)
-        .into_element(),
-    )
-}
-
-fn pref_row(label: &str, about: &str, control: Element) -> Div {
-    row(16.0)
-        .padding_x(16.0)
-        .padding_y(12.0)
-        .child(
-            column(2.0)
-                .flex_grow(1.0)
-                .min_width(0.0)
-                .child(text(label.to_owned()).font_weight(500))
-                .child(
-                    text(about.to_owned())
-                        .text_size(12.0)
-                        .text_color(theme().muted_foreground),
-                ),
-        )
-        .child(div().flex_shrink(0.0).child(control))
-}
-
-fn save_pane_prefs(app: &App, f: impl FnOnce(&mut PanePrefs)) {
-    app.s.remembered.update(|r| f(&mut r.panes));
-    crate::app::save_remembered(app);
 }
 
 fn section(title: &str, about: &str, body: Div) -> Div {

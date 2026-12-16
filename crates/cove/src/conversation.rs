@@ -1,4 +1,4 @@
-//! What a pane shows: the start page when it has no session, else its session's chat.
+//! The page beside the sidebar: a title row, then the start page when no session is open, else the session's chat.
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -11,7 +11,8 @@ use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast};
 use crate::agent_pane::{agent_pane, is_forward};
 use crate::app::{
     App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older,
-    new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
+    new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
+    title_row_height,
 };
 use crate::attach_images::{self, Attached};
 use crate::chat::{self, ChatActions, ChatProps, Side, Slot};
@@ -23,6 +24,75 @@ use crate::present;
 use crate::queue::edit_queue;
 use crate::session_details::session_details;
 use crate::view::Item;
+
+// ── the page ─────────────────────────────────────────────────────────────────
+
+/// The title row over the start page or the open session's chat.
+pub(crate) fn page(app: App) -> Element {
+    let pane = app.s.pane;
+    column(0.0)
+        .named("page")
+        .size(pct(100.0))
+        .child(title_row(app.s, pane))
+        .child(
+            div()
+                .flex_grow(1.0)
+                .min_height(0.0)
+                .child(dynamic_view(
+                    move || pane.open.with(Option::is_some),
+                    move |open| {
+                        if *open {
+                            conversation(app.clone(), pane)
+                        } else {
+                            home(app.clone())
+                        }
+                    },
+                )),
+        )
+        .into_element()
+}
+
+/// The open session's status and title, on the window buttons' line; a press on it moves the window, like the
+/// sidebar's top row. Empty while no session is open.
+fn title_row(s: State, pane: Pane) -> Div {
+    let t = theme();
+    let title = move || match open_session_info(s, pane) {
+        Some((x, p)) if x.title.is_empty() => format!("New session · {}", p.name),
+        Some((x, p)) => format!("{} · {}", x.title, p.name),
+        None => "Session".to_owned(),
+    };
+    let status = move || status_of(s, pane).map_or(theme().muted_foreground, status_color);
+    row(8.0)
+        .named("page-title")
+        .window_drag(true)
+        .height(title_row_height)
+        .flex_shrink(0.0)
+        .padding_x(16.0)
+        .border_bottom(1.0)
+        .border_color(t.border)
+        .child(show(
+            move || pane.open.with(Option::is_some),
+            move || {
+                row(8.0)
+                    .min_width(0.0)
+                    .child(
+                        div()
+                            .background(status)
+                            .width(7.0)
+                            .height(7.0)
+                            .radius(3.5)
+                            .flex_shrink(0.0),
+                    )
+                    .child(
+                        text_bound(title)
+                            .text_size(13.0)
+                            .font_weight(600)
+                            .truncate(true)
+                            .min_width(0.0),
+                    )
+            },
+        ))
+}
 
 // ── start page ───────────────────────────────────────────────────────────────
 
@@ -185,7 +255,7 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
     list.into_element()
 }
 
-// ── a pane's session ─────────────────────────────────────────────────────────
+// ── the open session ─────────────────────────────────────────────────────────
 
 /// `pane`'s session as a chat: the thread, the composer with the host's queue, and the session's details (or one of
 /// its agents) in the side panel.
@@ -383,10 +453,9 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         settings,
         attachments,
         has_attachments: Rc::new(move || !pane.attached.with(Vec::is_empty)),
-        focused: Rc::new(move || st.layout.with(|w| w.focus() == Some(pane.id))),
         focus_request: pane.focus_composer,
         side_panel: side,
-        // An agent the user opened shows even in a narrow pane; the details wait for room beside the thread.
+        // An agent the user opened shows even in a narrow page; the details wait for room beside the thread.
         side: Rc::new(move || {
             if pane.agent_open.with(Option::is_some) {
                 Side::Always

@@ -1,6 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- cove Dev B's icon: the dev icon (icon-dev.svg) with a large "B" badge, so Dev A and Dev B differ at a glance. -->
+  <!-- cove Dev B's icon: the dev icon (icon-dev.svg) with a large "B" badge, so Dev A and Dev B differ at a glance.
+       The badge is clipped to the tile: macOS shrinks an icon into a gray tile when anything is drawn outside it. -->
+  <defs>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
   <image href="icon-dev.svg" xlink:href="icon-dev.svg" x="0" y="0" width="1024" height="1024"/>
-  <circle cx="350" cy="350" r="250" fill="#3D7BE8" stroke="#FFFFFF" stroke-width="28"/>
-  <text x="350" y="483" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="380" font-weight="800" fill="#FFFFFF">B</text>
+  <g clip-path="url(#tile)">
+    <circle cx="330" cy="330" r="230" fill="#3D7BE8" stroke="#FFFFFF" stroke-width="24"/>
+    <text x="345" y="460" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="350" font-weight="800" fill="#FFFFFF">B</text>
+  </g>
 </svg>

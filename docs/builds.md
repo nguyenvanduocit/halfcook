@@ -21,7 +21,7 @@ COVE_SHADCN_PATH=../shadcn-rs scripts/cargo check -p cove
 COVE_SHADCN_PATH=../shadcn-rs scripts/cargo build --profile dev-app -p cove
 ```
 
-The wrapper patches gui and shadcn together. Cargo follows their internal path dependencies. A disposable copy of Cargo.lock accepts the changed sources. Omit --locked and --frozen for this mode. Switching to local paths requires an initial compile. Subsequent edits can use incremental compilation. Omit COVE_SHADCN_PATH for the committed graph, including release builds. Keep the two Git revisions together when updating the pin.
+The wrapper patches gui and shadcn together. Cargo follows their internal path dependencies. A disposable copy of Cargo.lock accepts the changed sources. Omit --locked and --frozen for this mode. Switching to local paths requires an initial compile. Subsequent edits can use incremental compilation. `scripts/install-app.sh dev` (dev-a, dev-b) sets COVE_SHADCN_PATH=../shadcn-rs when it is unset; `release` clears it and builds the committed graph. Keep the two Git revisions together when updating the pin.
 
 ## Diagnose a slow build
 
