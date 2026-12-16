@@ -118,6 +118,7 @@ async fn reconnect_replays_from_last_seq() {
             session: session.clone(),
             text: "a".into(),
             images: vec![],
+            files: vec![],
         })
         .await
         .unwrap();
@@ -137,6 +138,7 @@ async fn reconnect_replays_from_last_seq() {
             session: session.clone(),
             text: "b".into(),
             images: vec![],
+            files: vec![],
         })
         .await
         .unwrap();
@@ -225,6 +227,7 @@ async fn attach_tail_then_load_before() {
                 session: session.clone(),
                 text: format!("p{i}"),
                 images: vec![],
+                files: vec![],
             })
             .await
             .unwrap();
@@ -297,6 +300,7 @@ async fn deliver_queues_a_prompt_with_from_line() {
             session: session.clone(),
             from: "other/01X".parse().unwrap(),
             text: "hi".into(),
+            files: vec![],
         })
         .await
         .unwrap();
@@ -312,6 +316,7 @@ async fn deliver_queues_a_prompt_with_from_line() {
             session: SessionId("nope".into()),
             from: "other/01X".parse().unwrap(),
             text: "hi".into(),
+            files: vec![],
         })
         .await;
     assert!(
@@ -368,6 +373,7 @@ async fn launched_with(mcp_addr: Option<std::net::SocketAddr>) -> (SessionId, Se
             session: session.clone(),
             text: "a".into(),
             images: vec![],
+            files: vec![],
         })
         .await
         .unwrap();

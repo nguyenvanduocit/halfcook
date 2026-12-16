@@ -7,6 +7,8 @@ use crate::msg::{EventKind, SessionEvent};
 
 /// Largest message either side sends or accepts.
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// Most raw bytes of files one message carries: [`MAX_MESSAGE`] less base64's growth and room for the rest.
+pub const FILE_BUDGET: usize = 12 * 1024 * 1024;
 /// Largest string or JSON field kept in an event; longer ones are cut.
 pub const MAX_FIELD: usize = 1024 * 1024;
 
@@ -131,6 +133,10 @@ mod tests {
                 text: "hi".into(),
                 images: vec![ImageInput {
                     media_type: "image/png".into(),
+                    data_base64: "AA==".into(),
+                }],
+                files: vec![FileInput {
+                    name: "a.log".into(),
                     data_base64: "AA==".into(),
                 }],
             },

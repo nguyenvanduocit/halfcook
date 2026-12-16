@@ -93,6 +93,7 @@ mod tests {
             session: SessionId("01JF".into()),
             from: "a/01X".parse().unwrap(),
             text: "hi".into(),
+            files: vec![],
         };
         let text = encode(&req).unwrap();
         assert!(text.contains(r#""from":"a/01X""#), "{text}");

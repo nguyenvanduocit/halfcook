@@ -106,6 +106,7 @@ fn fixture(sim: &Simulator, fail: Option<&str>, scan: Option<u32>, idle: Duratio
     let ctx = Arc::new(HostCtx {
         store: Arc::new(Mutex::new(store)),
         images: ImageStore::new(state.path()),
+        files: cove_host::files::FileStore::new(state.path()),
         accounts: cove_host::accounts::AccountPool::new(state.path()),
         launcher: launcher.clone(),
         procscan: Arc::new(Scan(scan)),
@@ -220,7 +221,7 @@ async fn prompt_streams_and_logs() {
     let f = fixture(&sim, None, None, LONG);
     let (id, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("hi".into(), vec![]).await.unwrap();
+    s.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, idle).await;
     assert_eq!(
         kinds.iter().map(tag).collect::<Vec<_>>(),
@@ -236,7 +237,8 @@ async fn prompt_streams_and_logs() {
         kinds[0],
         EventKind::UserPrompt {
             text: "hi".into(),
-            images: vec![]
+            images: vec![],
+            files: vec![],
         }
     );
     assert_eq!(
@@ -264,7 +266,7 @@ async fn first_answer_wins() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("go".into(), vec![]).await.unwrap();
+    s.prompt("go".into(), vec![], vec![]).await.unwrap();
     let seen = until(&mut rx, |k| {
         matches!(k, EventKind::PermissionRequested { .. })
     })
@@ -313,7 +315,7 @@ async fn ask_user_question_returns_answers() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("ask me".into(), vec![]).await.unwrap();
+    s.prompt("ask me".into(), vec![], vec![]).await.unwrap();
     let seen = until(&mut rx, |k| {
         matches!(k, EventKind::QuestionRequested { .. })
     })
@@ -347,7 +349,7 @@ async fn stopped_turn_ends_without_error() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("a".into(), vec![]).await.unwrap();
+    s.prompt("a".into(), vec![], vec![]).await.unwrap();
     until(&mut rx, |k| matches!(k, EventKind::UserPrompt { .. })).await;
     s.interrupt().await.unwrap();
     let tags: Vec<_> = until(&mut rx, idle).await.iter().map(tag).collect();
@@ -364,8 +366,8 @@ async fn queued_prompt_runs_after_turn() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("a".into(), vec![]).await.unwrap();
-    s.prompt("b".into(), vec![]).await.unwrap();
+    s.prompt("a".into(), vec![], vec![]).await.unwrap();
+    s.prompt("b".into(), vec![], vec![]).await.unwrap();
     // One `Idle`, after the queue is empty: the session stays `Running` between the two turns.
     let kinds = until(&mut rx, idle).await;
     let talk: Vec<_> = kinds
@@ -377,12 +379,14 @@ async fn queued_prompt_runs_after_turn() {
         [
             EventKind::UserPrompt {
                 text: "a".into(),
-                images: vec![]
+                images: vec![],
+                files: vec![],
             },
             EventKind::Text { text: "one".into() },
             EventKind::UserPrompt {
                 text: "b".into(),
-                images: vec![]
+                images: vec![],
+                files: vec![],
             },
             EventKind::Text { text: "two".into() },
         ]
@@ -396,7 +400,7 @@ async fn spawn_failure_is_reported() {
     let f = fixture(&sim, Some("claude: command not found"), None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("hi".into(), vec![]).await.unwrap();
+    s.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, |k| {
         matches!(
             k,
@@ -420,7 +424,7 @@ async fn restart_marks_stopped_and_resumes() {
     let s = f.start(record);
     assert_eq!(s.status().await.unwrap(), (SessionStatus::Stopped, false));
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("again".into(), vec![]).await.unwrap();
+    s.prompt("again".into(), vec![], vec![]).await.unwrap();
     until(&mut rx, idle).await;
     assert_eq!(sim.report().launches[0].resume.as_deref(), Some("prev-1"));
     let stored = f.ctx.store.lock().unwrap().session(&id).unwrap();
@@ -437,7 +441,7 @@ async fn stale_result_on_resume_does_not_end_the_turn() {
     let f = fixture(&sim, None, None, LONG);
     let s = f.start(f.record(None, Some("prev-1")));
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("again".into(), vec![]).await.unwrap();
+    s.prompt("again".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, idle).await;
     assert_eq!(
         kinds.iter().map(tag).collect::<Vec<_>>(),
@@ -465,7 +469,7 @@ async fn idle_stop_waits_for_background_tasks() {
     let f = fixture(&sim, None, None, Duration::from_millis(200));
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("build in background".into(), vec![])
+    s.prompt("build in background".into(), vec![], vec![])
         .await
         .unwrap();
     let kinds = until(&mut rx, idle).await;
@@ -481,7 +485,7 @@ async fn idle_stop_waits_for_background_tasks() {
         (SessionStatus::Idle, true),
         "a running task keeps claude alive"
     );
-    s.prompt("check".into(), vec![]).await.unwrap();
+    s.prompt("check".into(), vec![], vec![]).await.unwrap();
     until(&mut rx, idle).await;
     let mut closed = false;
     for _ in 0..40 {
@@ -506,7 +510,7 @@ async fn elicitation_round_trip() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("go".into(), vec![]).await.unwrap();
+    s.prompt("go".into(), vec![], vec![]).await.unwrap();
     let seen = until(&mut rx, |k| {
         matches!(k, EventKind::ElicitationRequested { .. })
     })
@@ -550,7 +554,7 @@ async fn auto_title_from_first_prompt() {
     let (b, sb) = f.session(Some("mine"));
     let mut ra = sa.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
     let mut rb = sb.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    sa.prompt("fix login redirect\nsecond line".into(), vec![])
+    sa.prompt("fix login redirect\nsecond line".into(), vec![], vec![])
         .await
         .unwrap();
     until(&mut ra, idle).await;
@@ -563,10 +567,10 @@ async fn auto_title_from_first_prompt() {
             };
     }
     assert!(pushed, "a title change is pushed");
-    sa.prompt("something else".into(), vec![]).await.unwrap();
+    sa.prompt("something else".into(), vec![], vec![]).await.unwrap();
     until(&mut ra, idle).await;
     assert_eq!(f.title(&a), "fix login redirect");
-    sb.prompt("anything".into(), vec![]).await.unwrap();
+    sb.prompt("anything".into(), vec![], vec![]).await.unwrap();
     until(&mut rb, idle).await;
     assert_eq!(f.title(&b), "mine");
 }
@@ -577,7 +581,7 @@ async fn open_elsewhere_refused() {
     let f = fixture(&sim, None, Some(4242), LONG);
     let s = f.start(f.record(None, Some("prev-1")));
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("hi".into(), vec![]).await.unwrap();
+    s.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, |k| matches!(k, EventKind::Error { .. })).await;
     let Some(EventKind::Error { kind, message }) = kinds.last() else {
         unreachable!()
@@ -605,7 +609,7 @@ async fn disk_full_stops_only_that_session() {
     let (_, sb) = f.session(None);
     let mut ra = sa.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
     let mut rb = sb.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    sa.prompt("hi".into(), vec![]).await.unwrap();
+    sa.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut ra, |k| matches!(k, EventKind::Error { .. })).await;
     assert!(
         matches!(
@@ -618,7 +622,7 @@ async fn disk_full_stops_only_that_session() {
         "{kinds:?}"
     );
     assert_eq!(sa.status().await.unwrap(), (SessionStatus::Stopped, false));
-    sb.prompt("hi".into(), vec![]).await.unwrap();
+    sb.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rb, idle).await;
     assert!(kinds.contains(&EventKind::Text { text: "ok".into() }));
     let mut stopped = false;
@@ -648,7 +652,7 @@ async fn rate_limited_account_hands_the_next_start_to_another() {
     cove_host::accounts::save(&path, &accounts).unwrap();
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("one".into(), vec![]).await.unwrap();
+    s.prompt("one".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, idle).await;
     assert!(
         kinds
@@ -656,7 +660,7 @@ async fn rate_limited_account_hands_the_next_start_to_another() {
             .any(|k| matches!(k, EventKind::RateLimited { .. })),
         "{kinds:?}"
     );
-    s.prompt("two".into(), vec![]).await.unwrap();
+    s.prompt("two".into(), vec![], vec![]).await.unwrap();
     until(&mut rx, idle).await;
     assert_eq!(
         *f.launcher.tokens.lock().unwrap(),
@@ -680,7 +684,7 @@ async fn a_turn_refused_for_its_rate_limit_ends_rate_limited() {
     let mut f = fixture(&sim, None, None, LONG);
     let (a, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("hi".into(), vec![]).await.unwrap();
+    s.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, idle).await;
     assert!(
         kinds.iter().any(|k| matches!(
@@ -720,7 +724,7 @@ async fn revoked_oauth_is_reported_on_the_assigned_seat() {
     cove_host::accounts::save(&cove_host::accounts::file_path(f.state.path()), &[account]).unwrap();
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("hi".into(), vec![]).await.unwrap();
+    s.prompt("hi".into(), vec![], vec![]).await.unwrap();
     let events = until(&mut rx, idle).await;
     assert!(events.iter().any(|e| matches!(e, EventKind::StatusChanged {
         status: SessionStatus::Running, account: Some(cove_proto::SessionAccount::Seat(id))
@@ -757,7 +761,7 @@ async fn rejected_account_resends_the_prompt_on_another_and_the_owner_can_switch
     cove_host::accounts::save(&cove_host::accounts::file_path(f.state.path()), &accounts).unwrap();
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("one".into(), vec![]).await.unwrap();
+    s.prompt("one".into(), vec![], vec![]).await.unwrap();
     let mut kinds = until(&mut rx, idle).await;
     if !kinds.contains(&EventKind::Text { text: "ok".into() }) {
         kinds.extend(until(&mut rx, idle).await);
@@ -824,7 +828,7 @@ async fn status_stays_running_while_a_subagent_runs() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("research in background".into(), vec![])
+    s.prompt("research in background".into(), vec![], vec![])
         .await
         .unwrap();
     let kinds = until(&mut rx, |k| matches!(k, EventKind::Done { .. })).await;
@@ -843,7 +847,7 @@ async fn status_stays_running_while_a_subagent_runs() {
         SessionStatus::Running,
         "the subagent still runs"
     );
-    s.prompt("check".into(), vec![]).await.unwrap();
+    s.prompt("check".into(), vec![], vec![]).await.unwrap();
     until(&mut rx, idle).await;
     assert_eq!(s.status().await.unwrap().0, SessionStatus::Idle);
 }
@@ -860,7 +864,7 @@ async fn a_shell_task_does_not_hold_running() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("run the dev server".into(), vec![]).await.unwrap();
+    s.prompt("run the dev server".into(), vec![], vec![]).await.unwrap();
     let kinds = until(&mut rx, idle).await;
     assert_eq!(last_status(&kinds), Some(SessionStatus::Idle));
     assert_eq!(
@@ -883,7 +887,7 @@ async fn interrupt_stops_running_subagents() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("research in background".into(), vec![])
+    s.prompt("research in background".into(), vec![], vec![])
         .await
         .unwrap();
     until(&mut rx, |k| matches!(k, EventKind::Done { .. })).await;
@@ -908,7 +912,7 @@ async fn stop_task_reaches_the_cli() {
     let f = fixture(&sim, None, None, LONG);
     let (_, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("research in background".into(), vec![])
+    s.prompt("research in background".into(), vec![], vec![])
         .await
         .unwrap();
     until(&mut rx, |k| matches!(k, EventKind::Done { .. })).await;
@@ -921,4 +925,55 @@ async fn stop_task_reaches_the_cli() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn prompt_with_files_stores_them_and_names_them_to_claude() {
+    use base64::Engine as _;
+    use cove_proto::FileInput;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let file = |name: &str, body: &str| FileInput {
+        name: name.into(),
+        data_base64: b64(body),
+    };
+    let sim = Simulator::new(Script::new().turn(Turn::reply("ok")));
+    let f = fixture(&sim, None, None, LONG);
+    let (id, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    let files = vec![
+        file("report.txt", "hello"),
+        file("../../evil.txt", "x"),
+        file("report.txt", "hello"),
+    ];
+    s.prompt("look".into(), vec![], files).await.unwrap();
+    let kinds = until(&mut rx, idle).await;
+    let EventKind::UserPrompt { text, files, .. } = &kinds[0] else {
+        panic!("{:?}", kinds[0]);
+    };
+    assert_eq!(text, "look", "the logged prompt keeps the user's own text");
+    let names: Vec<&str> = files.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["report.txt", "evil.txt", "report.txt"]);
+    assert_eq!(files[0].id, files[2].id, "the same file is stored once");
+    assert_eq!((files[0].size, files[1].size), (5, 1));
+
+    let dir = f.state.path().join("sessions").join(&id.0).join("files");
+    let path = |r: &cove_proto::FileRef| dir.join(&r.id.0).join(&r.name);
+    for r in files {
+        assert!(path(r).is_file(), "{}", path(r).display());
+    }
+    let sent = sim.report().prompts[0].to_string();
+    let block = format!(
+        "look\\n\\nAttached files:\\n- {} (5 B)\\n- {} (1 B)\\n- {} (5 B)",
+        path(&files[0]).display(),
+        path(&files[1]).display(),
+        path(&files[2]).display()
+    );
+    assert!(sent.contains(&block), "{sent}");
+
+    let (name, bytes) = f.ctx.files.get(&id, &files[0].id).unwrap();
+    assert_eq!((name.as_str(), bytes.as_slice()), ("report.txt", b"hello".as_slice()));
+
+    let many = (0..21).map(|i| file(&format!("f{i}"), "x")).collect();
+    let err = s.prompt("too many".into(), vec![], many).await.unwrap_err();
+    assert!(err.to_string().contains("at most 20"), "{err}");
 }

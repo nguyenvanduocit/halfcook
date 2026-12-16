@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use cove_net::{Caller, Control, Handler as _, NetError};
 use cove_proto::{
+    FileInput,
     AgentAddr, ControlPush, ErrorCode, PermissionMode, Project, ProjectId, Request, Response,
     SessionId, SessionInfo, SessionStatus,
 };
@@ -524,26 +525,27 @@ impl Agents {
         self.call(&target.host, req).await.map(drop)
     }
 
-    /// Queues `text` as a prompt of `to`, signed `from`. Returns once the target host accepted it.
+    /// Queues `text` with `files` as a prompt of `to`, signed `from`. Returns once the target host accepted it.
     /// With `watch`, `from` hears what happens to `to` until it next has nothing running.
     pub async fn send(
         &self,
         from: &AgentAddr,
         to: &AgentAddr,
         text: &str,
+        files: &[FileInput],
         watch: bool,
     ) -> Result<(), AgentError> {
         if !watch {
-            return self.deliver(from, to, text).await;
+            return self.deliver(from, to, text, files).await;
         }
         let key = (watcher(from)?, to.clone());
         if self.daemon()?.watches().open(&key) {
-            return self.deliver(from, to, text).await;
+            return self.deliver(from, to, text, files).await;
         }
         // Subscribed before the message goes out, so a turn that fails at once is still heard.
         let sub = self.subscribe(&to.host).await?;
         let before = self.status(to).await?;
-        self.deliver(from, to, text).await?;
+        self.deliver(from, to, text, files).await?;
         // The message starts an idle session; a busy one takes it after what it is doing.
         let prev = match before.status {
             SessionStatus::Idle => SessionStatus::Running,
@@ -561,11 +563,13 @@ impl Agents {
         from: &AgentAddr,
         to: &AgentAddr,
         text: &str,
+        files: &[FileInput],
     ) -> Result<(), AgentError> {
         let req = Request::Deliver {
             session: session_of(to)?,
             from: from.clone(),
             text: text.to_owned(),
+            files: files.to_vec(),
         };
         self.call(&to.host, req).await.map(drop)
     }
@@ -706,7 +710,7 @@ impl Agents {
             host: self.self_name().await?,
             session: None,
         };
-        self.deliver(&host, me, &n.text(target, outcome.as_deref()))
+        self.deliver(&host, me, &n.text(target, outcome.as_deref()), &[])
             .await
     }
 

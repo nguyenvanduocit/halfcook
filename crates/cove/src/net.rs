@@ -941,6 +941,7 @@ impl Net {
                         session: session.clone(),
                         text: text.clone(),
                         images: images.clone(),
+                        files: vec![],
                     };
                     if let Err(e) = r.call(req).await {
                         notify(Note::Undelivered {

@@ -297,7 +297,7 @@ impl Transcript {
 /// Adds one event's item to `items` (the top level, or a tool's children); `at` is the event's time.
 fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
     match kind {
-        EventKind::UserPrompt { text, images } => items.push(Item::User { text, images, at }),
+        EventKind::UserPrompt { text, images, .. } => items.push(Item::User { text, images, at }),
         EventKind::Text { text } => match items.last_mut() {
             Some(Item::Assistant { markdown }) => markdown.push_str(&text),
             _ => items.push(Item::Assistant { markdown: text }),
@@ -519,6 +519,7 @@ mod tests {
             EventKind::UserPrompt {
                 text: "hi".into(),
                 images: vec![],
+                files: vec![],
             },
         ));
         t.apply(ev(2, text("Hel")));
@@ -677,6 +678,7 @@ mod tests {
             EventKind::UserPrompt {
                 text: "two".into(),
                 images: vec![],
+                files: vec![],
             },
         ));
         t.apply(ev(4, text("B")));
@@ -686,6 +688,7 @@ mod tests {
                 EventKind::UserPrompt {
                     text: "one".into(),
                     images: vec![],
+                    files: vec![],
                 },
             ),
             ev(2, text("A")),

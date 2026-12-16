@@ -203,6 +203,7 @@ mod tests {
         EventKind::UserPrompt {
             text: format!("p{i}"),
             images: vec![],
+            files: vec![],
         }
     }
 

@@ -3,6 +3,7 @@
 //! Each session is an actor task. Commands arrive on a channel; SDK events, permission asks and the
 //! idle timer are selected beside them, so one task decides every state change of the session.
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use claude_code_agent::{
 };
 use cove_proto::{
     AttachFrom, ContextUse, ControlPush, DraftBlock, Effort, ElicitationAction, ErrorKind,
-    EventKind, ImageId, ImageInput, PermissionDecision, PermissionMode, ProjectId, QueuedPrompt,
+    EventKind, FileInput, FileRef, ImageId, ImageInput, PermissionDecision, PermissionMode, ProjectId, QueuedPrompt,
     RequestId, SessionEvent, SessionId, SessionLive, SessionStatus, TaskInfo, TitleSource,
     auto_title,
 };
@@ -29,6 +30,7 @@ const ACCOUNT_RETRIES: u32 = 3;
 
 use crate::accounts::{AccountPool, Checkout, Lease};
 use crate::eventlog::EventLog;
+use crate::files::MAX_FILES_PER_PROMPT;
 use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
 use crate::launcher::Launcher;
 use crate::mapping::{map_event, map_stopped_turn_end};
@@ -39,6 +41,7 @@ use crate::store::{SessionRecord, Store, StoreError};
 pub struct HostCtx {
     pub store: Arc<Mutex<Store>>,
     pub images: ImageStore,
+    pub files: crate::files::FileStore,
     /// Claude accounts `claude` processes are spread over.
     pub accounts: AccountPool,
     pub launcher: Arc<dyn Launcher>,
@@ -103,6 +106,8 @@ pub enum SessionError {
     WrongKind(RequestId, &'static str),
     #[error("{0}")]
     InvalidImage(String),
+    #[error("{0}")]
+    InvalidFile(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("Claude Code: {0}")]
@@ -131,6 +136,7 @@ enum Cmd {
     Prompt {
         text: String,
         images: Vec<ImageInput>,
+        files: Vec<FileInput>,
         reply: Reply<()>,
     },
     Interrupt(Reply<()>),
@@ -205,6 +211,9 @@ struct Queued {
     text: String,
     ids: Vec<ImageId>,
     images: Vec<ImageInput>,
+    files: Vec<FileRef>,
+    /// Where each image and file is stored, and its size: listed to Claude after the text.
+    attached: Vec<(PathBuf, u64)>,
     /// Resent after Claude rejected the account it ran on: already in the log, so not logged again.
     replay: bool,
 }
@@ -279,10 +288,16 @@ impl SessionHandle {
     }
 
     /// Queues a prompt; it is sent when the running turn (if any) ends.
-    pub async fn prompt(&self, text: String, images: Vec<ImageInput>) -> Result<(), SessionError> {
+    pub async fn prompt(
+        &self,
+        text: String,
+        images: Vec<ImageInput>,
+        files: Vec<FileInput>,
+    ) -> Result<(), SessionError> {
         self.call(|reply| Cmd::Prompt {
             text,
             images,
+            files,
             reply,
         })
         .await
@@ -575,9 +590,10 @@ impl Actor {
             Cmd::Prompt {
                 text,
                 images,
+                files,
                 reply,
             } => {
-                let queued = self.accept_prompt(text, images);
+                let queued = self.accept_prompt(text, images, &files);
                 let ok = queued.is_ok();
                 let _ = reply.send(queued);
                 if ok {
@@ -744,8 +760,19 @@ impl Actor {
         }
     }
 
-    /// Validates and stores the prompt's images, un-archives the session and queues the prompt.
-    fn accept_prompt(&mut self, text: String, images: Vec<ImageInput>) -> Result<(), SessionError> {
+    /// Validates and stores the prompt's images and files, un-archives the session and queues the prompt.
+    fn accept_prompt(
+        &mut self,
+        text: String,
+        images: Vec<ImageInput>,
+        files: &[FileInput],
+    ) -> Result<(), SessionError> {
+        if files.len() > MAX_FILES_PER_PROMPT {
+            return Err(SessionError::InvalidFile(format!(
+                "{} files; at most {MAX_FILES_PER_PROMPT} per prompt",
+                files.len()
+            )));
+        }
         if images.len() > MAX_IMAGES_PER_PROMPT {
             return Err(SessionError::InvalidImage(format!(
                 "{} images; at most {MAX_IMAGES_PER_PROMPT} per prompt",
@@ -753,12 +780,24 @@ impl Actor {
             )));
         }
         let mut ids = Vec::with_capacity(images.len());
+        let mut attached = Vec::with_capacity(images.len() + files.len());
         for image in &images {
-            let (id, _) = self.ctx.images.put(&self.id, image).map_err(|e| match e {
+            let (id, path) = self.ctx.images.put(&self.id, image).map_err(|e| match e {
                 StoreError::InvalidImage(m) => SessionError::InvalidImage(m),
                 e => SessionError::Store(e),
             })?;
             ids.push(id);
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            attached.push((path, size));
+        }
+        let mut refs = Vec::with_capacity(files.len());
+        for file in files {
+            let (r, path) = self.ctx.files.put(&self.id, file).map_err(|e| match e {
+                StoreError::InvalidFile(m) => SessionError::InvalidFile(m),
+                e => SessionError::Store(e),
+            })?;
+            attached.push((path, r.size));
+            refs.push(r);
         }
         let unarchived = {
             let mut store = self.ctx.store();
@@ -780,6 +819,8 @@ impl Actor {
             text,
             ids,
             images,
+            files: refs,
+            attached,
             replay: false,
         });
         Ok(())
@@ -801,6 +842,7 @@ impl Actor {
             if !self.emit(EventKind::UserPrompt {
                 text: q.text.clone(),
                 images: q.ids.clone(),
+                files: q.files.clone(),
             }) {
                 return;
             }
@@ -850,7 +892,7 @@ impl Actor {
             self.pump().await;
             return Ok(());
         };
-        let (text, images) = (q.text.clone(), q.ids.clone());
+        let (text, images, files) = (q.text.clone(), q.ids.clone(), q.files.clone());
         let message = user_message(q);
         claude
             .send_prompt(&message)
@@ -861,7 +903,11 @@ impl Actor {
             Some(Turn::Prompted(uuids)) => uuids.push(message.uuid),
             _ => self.turn = Some(Turn::Prompted(vec![message.uuid])),
         }
-        self.emit(EventKind::UserPrompt { text, images });
+        self.emit(EventKind::UserPrompt {
+            text,
+            images,
+            files,
+        });
         Ok(())
     }
 
@@ -1737,12 +1783,14 @@ impl Actor {
                     id: q.id.clone(),
                     text: q.text.clone(),
                     images: q.ids.clone(),
+                    files: q.files.clone(),
                 })
                 .collect(),
             model: self.model.clone(),
             branch: self.branch.clone(),
             context: self.context,
             can_steer: true,
+            can_attach_files: true,
         }
     }
 
@@ -1846,10 +1894,11 @@ fn answers(r: &TurnResult, uuid: &str) -> bool {
 }
 
 fn user_message(q: Queued) -> UserMessage {
+    let text = format!("{}{}", q.text, crate::files::attached_block(&q.attached));
     if q.images.is_empty() {
-        return UserMessage::text(q.text);
+        return UserMessage::text(text);
     }
-    let mut blocks = vec![ContentBlock::Text { text: q.text }];
+    let mut blocks = vec![ContentBlock::Text { text }];
     blocks.extend(q.images.into_iter().map(|i| ContentBlock::Image {
         source: ImageSource::Base64 {
             media_type: i.media_type,

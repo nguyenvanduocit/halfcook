@@ -1206,7 +1206,7 @@ mod tests {
         use cove_proto::{EventKind, SessionEvent};
         let session = SessionId("mock".into());
         let events = vec![
-            EventKind::UserPrompt { text: "spacing hơi lớn đó".into(), images: vec![cove_proto::ImageId("wide".into())] },
+            EventKind::UserPrompt { text: "spacing hơi lớn đó".into(), images: vec![cove_proto::ImageId("wide".into())], files: vec![] },
             EventKind::Thinking { text: "Looking at the rows.".into() },
             EventKind::Text { text: "Mình sẽ mở Todo, **chuẩn hóa tiêu chí nghiệm thu** và bổ sung ví dụ.".into() },
             EventKind::ToolUse { id: "t1".into(), name: "Bash".into(), input: serde_json::json!({"command": "cargo check"}), server: false },
@@ -1217,7 +1217,7 @@ mod tests {
             EventKind::ToolResult { tool_use_id: "t2".into(), content: serde_json::json!("ok"), is_error: false, structured: None },
             EventKind::Text { text: "The whole client compiles now:\n\n![the build](shots/wide.png)\n\nand ![a missing one](https://example.invalid/x.png) after.".into() },
             EventKind::Done { cost_usd: Some(10.8576) },
-            EventKind::UserPrompt { text: "dọn build rồi chạy lại".into(), images: vec![] },
+            EventKind::UserPrompt { text: "dọn build rồi chạy lại".into(), images: vec![], files: vec![] },
             EventKind::ToolUse { id: "t3".into(), name: "TodoWrite".into(), input: serde_json::json!({"todos": [
                 {"content": "Clean target", "activeForm": "Cleaning target", "status": "completed"},
                 {"content": "Rebuild cove", "activeForm": "Rebuilding cove", "status": "in_progress"},
@@ -1312,7 +1312,7 @@ mod tests {
             tool_use_id: Some("agent1".into()),
         };
         let mut events = vec![
-            EventKind::UserPrompt { text: "sửa 3 bug UI giúp tao".into(), images: vec![] },
+            EventKind::UserPrompt { text: "sửa 3 bug UI giúp tao".into(), images: vec![], files: vec![] },
             EventKind::ToolUse { id: "agent1".into(), name: "Agent".into(), server: false, input: serde_json::json!({
                 "description": "Fix cove UI bugs 1-3", "subagent_type": "general-purpose", "run_in_background": true, "model": "haiku",
                 "prompt": "Fix the three UI bugs in crates/cove: the empty-state title wraps, the session row count is off by one, and the side panel loses its width on reopen. Verify each in Dev A with devtools."})},
@@ -1336,7 +1336,7 @@ mod tests {
                 sub(EventKind::Text { text: "All three are fixed and checked in Dev A:\n\n1. Title wraps at word ends.\n2. The row count matches.\n3. The panel keeps its width.".into() }),
                 EventKind::BackgroundTasks { tasks: vec![] },
                 EventKind::Done { cost_usd: None },
-                EventKind::UserPrompt { text: "Send this message to background agent a3d79ab66f8040616 with the SendMessage tool, word for word, and do nothing else:\n\nAlso check the dark theme.".into(), images: vec![] },
+                EventKind::UserPrompt { text: "Send this message to background agent a3d79ab66f8040616 with the SendMessage tool, word for word, and do nothing else:\n\nAlso check the dark theme.".into(), images: vec![], files: vec![] },
                 EventKind::ToolUse { id: "send1".into(), name: "SendMessage".into(), server: false,
                     input: serde_json::json!({"to": "a3d79ab66f8040616", "message": "Also check the dark theme."}) },
                 EventKind::ToolResult { tool_use_id: "send1".into(), content: serde_json::json!("Resuming agent"), is_error: false, structured: None },

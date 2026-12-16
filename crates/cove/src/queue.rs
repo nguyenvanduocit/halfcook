@@ -72,6 +72,7 @@ mod tests {
             id: id.to_owned(),
             text: text.to_owned(),
             images: vec![],
+            files: vec![],
         }
     }
     fn n(id: &str, text: &str) -> (String, String) {

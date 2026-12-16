@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod deliver;
 pub mod envcap;
 pub mod eventlog;
+pub mod files;
 pub mod folders;
 pub mod gitstate;
 pub mod host_id;

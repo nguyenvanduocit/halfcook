@@ -148,6 +148,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     let ctx = Arc::new(HostCtx {
         store: Arc::new(Mutex::new(store)),
         images: ImageStore::new(&cfg.state_dir),
+        files: crate::files::FileStore::new(&cfg.state_dir),
         accounts: crate::accounts::AccountPool::new(&cfg.state_dir),
         launcher: cfg.launcher,
         procscan: cfg.procscan,
@@ -251,7 +252,8 @@ fn error(code: ErrorCode, message: impl Into<String>) -> Response {
 fn store_error(e: &StoreError) -> Response {
     let code = match e {
         StoreError::InvalidPath { .. } => ErrorCode::InvalidPath,
-        StoreError::InvalidImage(_) => ErrorCode::InvalidImage,
+        // Clients older than files know no code of their own for a bad attachment.
+        StoreError::InvalidImage(_) | StoreError::InvalidFile(_) => ErrorCode::InvalidImage,
         StoreError::NotFound(_) => ErrorCode::NotFound,
         _ => ErrorCode::Internal,
     };
@@ -263,7 +265,9 @@ fn session_error(e: &SessionError) -> Response {
         SessionError::NoSuchRequest(_)
         | SessionError::WrongKind(..)
         | SessionError::NoSuchQueued(_) => error(ErrorCode::NotFound, e.to_string()),
-        SessionError::InvalidImage(_) => error(ErrorCode::InvalidImage, e.to_string()),
+        SessionError::InvalidImage(_) | SessionError::InvalidFile(_) => {
+            error(ErrorCode::InvalidImage, e.to_string())
+        }
         SessionError::Store(s) => store_error(s),
         SessionError::Account(_) => error(ErrorCode::Forbidden, e.to_string()),
         SessionError::Claude(_) | SessionError::Closed => error(ErrorCode::Internal, e.to_string()),
@@ -327,11 +331,16 @@ impl Daemon {
     /// Queues a delivered prompt. When the session was idle, answers once its status has moved
     /// (the turn started, or failed to), so a status read right after `send` never sees the idle
     /// state from before the message. A busy session answers at once.
-    async fn deliver(&self, session: &SessionId, prompt: String) -> Result<Response, Response> {
+    async fn deliver(
+        &self,
+        session: &SessionId,
+        prompt: String,
+        files: Vec<cove_proto::FileInput>,
+    ) -> Result<Response, Response> {
         let handle = self.handle(session)?;
         let mut pushes = self.ctx.pushes.subscribe();
         handle
-            .prompt(prompt, vec![])
+            .prompt(prompt, vec![], files)
             .await
             .map_err(|e| session_error(&e))?;
         let moved = async {
@@ -685,6 +694,17 @@ impl Daemon {
                     data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
             }
+            Request::GetFile { session, file } => {
+                let (name, bytes) = self
+                    .ctx
+                    .files
+                    .get(&session, &file)
+                    .map_err(|e| store_error(&e))?;
+                Response::File {
+                    name,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                }
+            }
             Request::ReadImage { session, path } => {
                 let project = {
                     let store = self.ctx.store();
@@ -708,12 +728,14 @@ impl Daemon {
                 session,
                 text,
                 images,
-            } => done(self.handle(&session)?.prompt(text, images).await),
+                files,
+            } => done(self.handle(&session)?.prompt(text, images, files).await),
             Request::Interrupt { session } => done(self.handle(&session)?.interrupt().await),
             Request::Deliver {
                 session,
                 from,
                 text,
+                files,
             } => {
                 if !crate::deliver::allowed(caller, &from) {
                     return Err(error(
@@ -722,7 +744,7 @@ impl Daemon {
                     ));
                 }
                 let prompt = crate::deliver::prompt_text(&from, &text);
-                self.deliver(&session, prompt).await?
+                self.deliver(&session, prompt, files).await?
             }
             Request::StopTask { session, task_id } => {
                 done(self.handle(&session)?.stop_task(task_id).await)

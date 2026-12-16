@@ -15,6 +15,8 @@ pub enum StoreError {
     InvalidPath { path: String, reason: String },
     #[error("{0}")]
     InvalidImage(String),
+    #[error("{0}")]
+    InvalidFile(String),
     #[error("{0} not found")]
     NotFound(String),
     /// Writing the event log failed (disk full, permissions): the session cannot continue.

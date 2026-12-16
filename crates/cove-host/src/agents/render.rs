@@ -84,6 +84,7 @@ mod tests {
         EventKind::UserPrompt {
             text: t.into(),
             images: vec![],
+            files: vec![],
         }
     }
 

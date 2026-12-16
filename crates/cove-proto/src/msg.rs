@@ -15,7 +15,7 @@ macro_rules! id_type {
         }
     )*};
 }
-id_type!(ProjectId, SessionId, RequestId, Ticket, ImageId);
+id_type!(ProjectId, SessionId, RequestId, Ticket, ImageId, FileId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -144,6 +144,22 @@ pub struct ImageInput {
     pub data_base64: String,
 }
 
+/// A file a prompt carries: Claude gets the path the host stored it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileInput {
+    /// The file's name; the host keeps only its last component.
+    pub name: String,
+    pub data_base64: String,
+}
+
+/// A file stored with a prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRef {
+    pub id: FileId,
+    pub name: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ElicitationAction {
@@ -265,6 +281,14 @@ pub enum Request {
         session: SessionId,
         text: String,
         images: Vec<ImageInput>,
+        /// Only for a host whose live state says `can_attach_files`; an older one ignores them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileInput>,
+    },
+    /// A file a prompt carried. Answered with `File`.
+    GetFile {
+        session: SessionId,
+        file: FileId,
     },
     Interrupt {
         session: SessionId,
@@ -274,6 +298,8 @@ pub enum Request {
         session: SessionId,
         from: crate::AgentAddr,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileInput>,
     },
     /// Stops one background task of the session.
     StopTask {
@@ -463,6 +489,10 @@ pub enum Response {
         media_type: String,
         data_base64: String,
     },
+    File {
+        name: String,
+        data_base64: String,
+    },
     Node {
         node: NodeState,
     },
@@ -541,6 +571,9 @@ pub struct SessionLive {
     /// The host takes `SteerQueued`; an older one drops the connection on it.
     #[serde(default)]
     pub can_steer: bool,
+    /// The host stores a prompt's `files`; an older one ignores them.
+    #[serde(default)]
+    pub can_attach_files: bool,
 }
 
 /// A prompt waiting in a session's queue.
@@ -550,6 +583,8 @@ pub struct QueuedPrompt {
     pub text: String,
     #[serde(default)]
     pub images: Vec<ImageId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRef>,
 }
 
 /// How much of the context window the last answer used, in tokens.
@@ -646,6 +681,8 @@ pub enum EventKind {
     UserPrompt {
         text: String,
         images: Vec<ImageId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileRef>,
     },
     Text {
         text: String,

@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 
 use crate::agents::query::{Archived, LIMIT_MAX, PageRequest, ProjectQuery, SessionQuery};
 use crate::agents::{AgentError, Agents};
+use crate::files::read_attachments;
 
 /// MCP server name: Claude sees the tools as `mcp__cove__<tool>`.
 pub const SERVER: &str = "cove";
@@ -268,14 +269,18 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             def(
                 "send",
                 "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`: at once if the session is idle, after its current turn otherwise. Returns only that it was accepted. With `watch`, you get notices as prompts (from your own host) until the session next has nothing running: when it finishes (with its last turn's text), ends with an error, waits for an answer, stops, or its host's connection drops and comes back.",
-                json!({ "to": target, "text": { "type": "string" }, "watch": { "type": "boolean" } }),
+                json!({
+                    "to": target, "text": { "type": "string" }, "watch": { "type": "boolean" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Paths on your host to attach (absolute or ~/), at most 12 MB in total. They arrive as paths the receiver can read." }
+                }),
                 &["to", "text"],
             ),
             |a, me, args| async move {
                 let to = addr(&args, "to")?;
                 let text: String = arg(&args, "text")?;
                 let watch = opt(&args, "watch")?.unwrap_or(false);
-                a.send(&me, &to, &text, watch).await.map(|()| json!({ "accepted": true }))
+                let files = read_attachments(&opt::<Vec<String>>(&args, "files")?.unwrap_or_default())?;
+                a.send(&me, &to, &text, &files, watch).await.map(|()| json!({ "accepted": true }))
             },
         ))
         .tool(tool(

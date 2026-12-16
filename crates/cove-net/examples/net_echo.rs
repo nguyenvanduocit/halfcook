@@ -167,6 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         session: session.clone(),
                         text: format!("ping {i}"),
                         images: vec![],
+                        files: vec![],
                     })
                     .await?;
                 let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
