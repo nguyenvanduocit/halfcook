@@ -247,6 +247,7 @@ fn session_error(e: &SessionError) -> Response {
         }
         SessionError::InvalidImage(_) => error(ErrorCode::InvalidImage, e.to_string()),
         SessionError::Store(s) => store_error(s),
+        SessionError::Account(_) => error(ErrorCode::Forbidden, e.to_string()),
         SessionError::Claude(_) | SessionError::Closed => error(ErrorCode::Internal, e.to_string()),
     }
 }
@@ -503,6 +504,16 @@ impl Daemon {
                 .accounts
                 .sync(peers, group, seats)
                 .map_err(|e| error(ErrorCode::Internal, e))?,
+            Request::ExportAccounts { group } => self
+                .ctx
+                .accounts
+                .export(&group)
+                .map_err(|e| error(ErrorCode::Forbidden, e))?,
+            Request::ImportAccounts { group, accounts } => self
+                .ctx
+                .accounts
+                .import(&group, &accounts)
+                .map_err(|e| error(ErrorCode::Forbidden, e))?,
             Request::ListProjects => Response::Projects {
                 pool_sync: true,
                 projects: self.ctx.store().projects(),
@@ -643,6 +654,9 @@ impl Daemon {
                 let prompt = crate::deliver::prompt_text(&from, &text);
                 self.deliver(&session, prompt).await?
             }
+            Request::StopTask { session, task_id } => {
+                done(self.handle(&session)?.stop_task(task_id).await)
+            }
             Request::AnswerPermission {
                 session,
                 request_id,
@@ -685,6 +699,9 @@ impl Daemon {
             }
             Request::SetModel { session, model } => {
                 done(self.handle(&session)?.set_model(model).await)
+            }
+            Request::SetAccount { session, seat } => {
+                done(self.handle(&session)?.set_account(seat).await)
             }
             Request::ListFolders { path } => {
                 let home = crate::folders::home_dir();

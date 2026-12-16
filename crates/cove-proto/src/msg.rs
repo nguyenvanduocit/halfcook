@@ -108,6 +108,28 @@ pub enum ErrorKind {
     OpenElsewhere,
 }
 
+/// One account's token as it travels between the hosts of a pool. `Debug` hides the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedAccount {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    /// Unix seconds of the last `account add` for this id.
+    pub updated_at: u64,
+    /// The sending host has not seen the CLI reject this token.
+    pub valid: bool,
+}
+
+impl std::fmt::Debug for SharedAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedAccount")
+            .field("id", &self.id)
+            .field("updated_at", &self.updated_at)
+            .field("valid", &self.valid)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
@@ -119,6 +141,15 @@ pub enum Request {
         group: Option<String>,
         seats: Vec<String>,
         peers: BTreeMap<String, u32>,
+    },
+    /// The host's account tokens, for a caller that names the host's pool group.
+    ExportAccounts {
+        group: String,
+    },
+    /// Accounts from the other hosts of `group`; the host keeps the better token per id.
+    ImportAccounts {
+        group: String,
+        accounts: Vec<SharedAccount>,
     },
     CreateProject {
         name: String,
@@ -177,6 +208,11 @@ pub enum Request {
         from: crate::AgentAddr,
         text: String,
     },
+    /// Stops one background task of the session.
+    StopTask {
+        session: SessionId,
+        task_id: String,
+    },
     AnswerPermission {
         session: SessionId,
         request_id: RequestId,
@@ -206,6 +242,11 @@ pub enum Request {
     SetModel {
         session: SessionId,
         model: Option<String>,
+    },
+    /// Runs the session on `seat` from now on (`None`: the pool picks). Refused while a turn runs.
+    SetAccount {
+        session: SessionId,
+        seat: Option<String>,
     },
     /// Sub-folders of `path` on the host (its home folder when `None`), for the project picker.
     ListFolders {
@@ -273,6 +314,9 @@ pub enum Response {
         pending: usize,
         group: Option<String>,
         seats: Vec<String>,
+    },
+    Accounts {
+        accounts: Vec<SharedAccount>,
     },
     Projects {
         #[serde(default)]
@@ -349,6 +393,42 @@ pub struct TaskInfo {
     pub id: String,
     pub description: String,
     pub status: String,
+    #[serde(default)]
+    pub kind: TaskKind,
+    /// The `Agent`/`Task` tool call that launched it; its transcript nests under that call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+}
+
+/// What a background task runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Agent,
+    Workflow,
+    Shell,
+    #[default]
+    Other,
+}
+
+impl TaskKind {
+    /// The SDK's `task_type`.
+    #[must_use]
+    pub fn from_sdk(task_type: &str) -> TaskKind {
+        match task_type {
+            "local_agent" => TaskKind::Agent,
+            "local_workflow" => TaskKind::Workflow,
+            "local_bash" => TaskKind::Shell,
+            _ => TaskKind::Other,
+        }
+    }
+
+    /// Claude is still working for the user while it runs, so the session reads `Running`.
+    /// A shell (a dev server, a watcher) may run forever and does not.
+    #[must_use]
+    pub fn holds_turn(self) -> bool {
+        matches!(self, TaskKind::Agent | TaskKind::Workflow)
+    }
 }
 
 impl TaskInfo {

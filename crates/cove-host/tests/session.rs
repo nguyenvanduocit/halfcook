@@ -22,7 +22,7 @@ use cove_host::session::{HostCtx, SessionHandle};
 use cove_host::store::Store;
 use cove_proto::{
     AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, PermissionDecision,
-    PermissionMode, ProjectId, SessionEvent, SessionId, SessionStatus,
+    PermissionMode, ProjectId, SessionEvent, SessionId, SessionStatus, TaskKind,
 };
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
@@ -690,4 +690,123 @@ async fn revoked_oauth_is_reported_on_the_assigned_seat() {
             .unwrap()
             .contains("fixture-only")
     );
+}
+
+#[tokio::test]
+async fn rejected_account_resends_the_prompt_on_another_and_the_owner_can_switch() {
+    let failure = Turn::new().result(json!({
+        "subtype": "success", "is_error": true,
+        "result": "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."
+    }));
+    let sim = Simulator::new(Script::new().turn(failure).turn(Turn::reply("ok")));
+    let f = fixture(&sim, None, None, LONG);
+    let accounts = [("a", "token-a"), ("b", "token-b"), ("c", "token-c")]
+        .into_iter()
+        .map(|(id, t)| cove_host::accounts::Account::new(id, "", t).unwrap())
+        .collect::<Vec<_>>();
+    cove_host::accounts::save(&cove_host::accounts::file_path(f.state.path()), &accounts).unwrap();
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("one".into(), vec![]).await.unwrap();
+    let mut kinds = until(&mut rx, idle).await;
+    if !kinds.contains(&EventKind::Text { text: "ok".into() }) {
+        kinds.extend(until(&mut rx, idle).await);
+    }
+    assert!(kinds.contains(&EventKind::Text { text: "ok".into() }), "{kinds:?}");
+    let prompts = kinds.iter().filter(|k| matches!(k, EventKind::UserPrompt { .. })).count();
+    assert_eq!(prompts, 1, "the resent prompt is not logged twice: {kinds:?}");
+    assert_eq!(
+        *f.launcher.tokens.lock().unwrap(),
+        [Some("token-a".to_owned()), Some("token-b".to_owned())]
+    );
+    s.set_account(Some("c".into())).await.unwrap();
+    assert_eq!(f.launcher.tokens.lock().unwrap().len(), 2, "the running claude switches in place, no restart");
+    until(&mut rx, |k| matches!(k, EventKind::StatusChanged { account: Some(cove_proto::SessionAccount::Seat(id)), .. } if id == "c")).await;
+    assert!(s.set_account(Some("a".into())).await.is_err(), "a rejected seat is refused");
+}
+
+fn subagent_started() -> serde_json::Value {
+    json!({"type": "system", "subtype": "task_started", "session_id": "$session_id",
+        "task_id": "t1", "tool_use_id": "tu1", "task_type": "local_agent", "description": "research"})
+}
+
+fn tasks_changed(task_type: &str) -> serde_json::Value {
+    json!({"type": "system", "subtype": "background_tasks_changed", "session_id": "$session_id",
+        "tasks": [{"task_id": "t1", "task_type": task_type, "description": "research"}]})
+}
+
+fn last_status(kinds: &[EventKind]) -> Option<SessionStatus> {
+    kinds.iter().rev().find_map(|k| match k {
+        EventKind::StatusChanged { status, .. } => Some(*status),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn status_stays_running_while_a_subagent_runs() {
+    let finished = json!({"type": "system", "subtype": "background_tasks_changed", "session_id": "$session_id", "tasks": []});
+    let sim = Simulator::new(
+        Script::new()
+            .turn(Turn::new().emit(subagent_started()).emit(tasks_changed("local_agent")).text("launched"))
+            .turn(Turn::new().emit(finished).text("ok")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("research in background".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, |k| matches!(k, EventKind::Done { .. })).await;
+    let task = kinds
+        .iter()
+        .find_map(|k| match k {
+            EventKind::BackgroundTasks { tasks } => tasks.first().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(task.kind, TaskKind::Agent);
+    assert_eq!(task.tool_use_id.as_deref(), Some("tu1"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.status().await.unwrap().0, SessionStatus::Running, "the subagent still runs");
+    s.prompt("check".into(), vec![]).await.unwrap();
+    until(&mut rx, idle).await;
+    assert_eq!(s.status().await.unwrap().0, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn a_shell_task_does_not_hold_running() {
+    let sim = Simulator::new(Script::new().turn(Turn::new().emit(tasks_changed("local_bash")).text("serving")));
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("run the dev server".into(), vec![]).await.unwrap();
+    let kinds = until(&mut rx, idle).await;
+    assert_eq!(last_status(&kinds), Some(SessionStatus::Idle));
+    assert_eq!(s.status().await.unwrap(), (SessionStatus::Idle, true), "the shell keeps claude alive");
+}
+
+#[tokio::test]
+async fn interrupt_stops_running_subagents() {
+    let sim = Simulator::new(
+        Script::new().turn(Turn::new().emit(subagent_started()).emit(tasks_changed("local_agent")).text("launched")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("research in background".into(), vec![]).await.unwrap();
+    until(&mut rx, |k| matches!(k, EventKind::Done { .. })).await;
+    s.interrupt().await.unwrap();
+    assert!(sim.report().requests.iter().any(|r| r == "stop_task"), "{:?}", sim.report().requests);
+}
+
+#[tokio::test]
+async fn stop_task_reaches_the_cli() {
+    let sim = Simulator::new(
+        Script::new().turn(Turn::new().emit(subagent_started()).emit(tasks_changed("local_agent")).text("launched")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("research in background".into(), vec![]).await.unwrap();
+    until(&mut rx, |k| matches!(k, EventKind::Done { .. })).await;
+    s.stop_task("t1".into()).await.unwrap();
+    assert_eq!(sim.report().requests.iter().filter(|r| *r == "stop_task").count(), 1);
 }

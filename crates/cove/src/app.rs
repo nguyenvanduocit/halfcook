@@ -71,6 +71,8 @@ pub(crate) struct State {
     pub(crate) loaded: Signal<bool>,
     /// The folded-open tool cards and thinking blocks of the open session, by item key.
     pub(crate) expanded: Signal<std::collections::BTreeSet<String>>,
+    /// The background agent shown in the right pane, by the `Agent`/`Task` tool call that launched it.
+    pub(crate) agent_open: Signal<Option<String>>,
     pub(crate) loading_older: Signal<bool>,
     pub(crate) composer: Signal<String>,
     /// Folded sidebar sections: `h:<host>` and `p:<host>/<project id>`.
@@ -166,6 +168,7 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
         older_done: Signal::new(false),
         loaded: Signal::new(false),
         expanded: Signal::new(std::collections::BTreeSet::new()),
+        agent_open: Signal::new(None),
         loading_older: Signal::new(false),
         composer: Signal::new(String::new()),
         folded: Signal::new(BTreeSet::new()),
@@ -381,6 +384,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             s.discovered.set(hosts.into_iter().collect());
         }),
         Note::Failed(message) => fail(message),
+        Note::Synced(message) => { toast(Toast::new(ToastKind::Success, message)); }
     }
 }
 
@@ -509,6 +513,7 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     gui::batch(|| {
         s.loaded.set(cached.is_some());
         s.expanded.update(std::collections::BTreeSet::clear);
+        s.agent_open.set(None);
         s.transcript.update(|t| *t = cached.unwrap_or_default());
         s.older_done.set(false);
         s.loading_older.set(false);

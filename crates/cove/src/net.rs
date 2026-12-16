@@ -41,6 +41,8 @@ pub enum Cmd {
     DeleteProject { host: String, project: ProjectId },
     /// A request answered by `Ok` or an error: interrupt, answers, mode.
     Send { host: String, req: Request },
+    /// Copy account tokens between the connected hosts of each pool group now, and tell the outcome.
+    SyncAccounts,
 }
 
 /// The client node's sign-in state.
@@ -87,6 +89,8 @@ pub enum Note {
     Discovered { hosts: Vec<String> },
     /// A request failed; the text says which and why.
     Failed(String),
+    /// The outcome of a manual account sync.
+    Synced(String),
 }
 
 /// A folder on a host and what the picker shows of it.
@@ -140,11 +144,13 @@ struct Net {
     hosts: HashMap<String, Resilient>,
     /// The open session's event stream.
     attached: Option<JoinHandle<()>>,
+    /// The account token sync in progress, if any.
+    account_sync: Option<JoinHandle<()>>,
 }
 
 async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut rx: mpsc::UnboundedReceiver<Cmd>, notify: Notify) {
     let production = local.is_none();
-    let mut net = Net { production, pools: Pools::default(), listeners: HashMap::new(), notify: notify.clone(), hosts: HashMap::new(), attached: None };
+    let mut net = Net { production, pools: Pools::default(), listeners: HashMap::new(), notify: notify.clone(), hosts: HashMap::new(), attached: None, account_sync: None };
     // Tailnet hosts wait here until this Mac's node is signed in; the host on this Mac does not.
     let mut waiting: Vec<String> = hosts.into_iter().filter(|h| h != THIS_MAC).collect();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
@@ -167,8 +173,11 @@ async fn run(local: Option<PathBuf>, channel: Channel, hosts: Vec<String>, mut r
         }
     }
     let mut node: Option<Arc<Node>> = None;
+    let mut account_tick = tokio::time::interval(ACCOUNT_SYNC_EVERY);
     loop {
         tokio::select! {
+            _ = account_tick.tick() => net.sync_accounts(false),
+            Some(Cmd::SyncAccounts) = async { None }, if false => {}
             cmd = rx.recv() => match cmd {
                 None => return,
                 Some(Cmd::AddHost(h)) => add(&mut net, &mut waiting, node.as_ref(), h),
@@ -328,6 +337,7 @@ impl Net {
             | Cmd::DeleteProject { host, .. }
             | Cmd::Refresh { host }
             | Cmd::Send { host, .. } => host,
+            Cmd::SyncAccounts => return,
         }
         .clone();
         let Some(r) = self.hosts.get(&host).cloned() else {
@@ -336,7 +346,7 @@ impl Net {
         };
         let notify = self.notify.clone();
         match cmd {
-            Cmd::AddHost(_) | Cmd::RemoveHost(_) => {}
+            Cmd::AddHost(_) | Cmd::RemoveHost(_) | Cmd::SyncAccounts => {}
             Cmd::CreateProject { name, path, create_dir, .. } => {
                 tokio::spawn(async move {
                     let error = r.call(Request::CreateProject { name, path, create_dir }).await.err().map(|e| e.to_string());
@@ -452,6 +462,77 @@ impl Net {
                 });
             }
         }
+    }
+}
+
+/// How often the hosts of a pool group exchange account tokens on their own.
+const ACCOUNT_SYNC_EVERY: Duration = Duration::from_secs(60);
+
+impl Net {
+    /// Starts an account token sync over the hosts whose pool status is fresh; one runs at a time.
+    fn sync_accounts(&mut self, manual: bool) {
+        if self.account_sync.as_ref().is_some_and(|t| !t.is_finished()) {
+            if manual {
+                (self.notify)(Note::Synced("Account sync is already running.".to_owned()));
+            }
+            return;
+        }
+        let members: Vec<_> = {
+            let pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+            self.hosts
+                .iter()
+                .filter_map(|(name, r)| {
+                    let pool = pools.get(name).filter(|p| p.at.elapsed() < Duration::from_secs(20))?;
+                    Some((name.clone(), r.clone(), pool.group.clone()?))
+                })
+                .collect()
+        };
+        self.account_sync = Some(tokio::spawn(sync_accounts(members, self.notify.clone(), manual)));
+    }
+}
+
+/// Sends every host of a group the tokens of the group's other hosts; each host keeps the better token per
+/// id, so hosts converge whichever side a token was added on. The client only relays: tokens stay in memory.
+async fn sync_accounts(members: Vec<(String, Resilient, String)>, notify: Notify, manual: bool) {
+    let report = |message: String| {
+        if manual {
+            notify(Note::Failed(message));
+        } else {
+            tracing::warn!("{message}");
+        }
+    };
+    let mut groups: BTreeMap<String, Vec<(String, Resilient)>> = BTreeMap::new();
+    for (name, r, group) in members {
+        groups.entry(group).or_default().push((name, r));
+    }
+    let mut synced = 0;
+    for (group, hosts) in groups.into_iter().filter(|(_, hosts)| hosts.len() > 1) {
+        let mut exported = Vec::new();
+        for (name, r) in &hosts {
+            match r.call(Request::ExportAccounts { group: group.clone() }).await {
+                Ok(Response::Accounts { accounts }) => exported.push((name.clone(), accounts)),
+                Ok(_) => report(format!("{name}: unexpected reply to account sync")),
+                Err(e) => report(format!("{name}: account sync: {e}")),
+            }
+        }
+        for (name, r) in &hosts {
+            let accounts: Vec<_> =
+                exported.iter().filter(|(from, _)| from != name).flat_map(|(_, a)| a.iter().cloned()).collect();
+            if accounts.is_empty() {
+                continue;
+            }
+            match r.call(Request::ImportAccounts { group: group.clone(), accounts }).await {
+                Ok(_) => synced += 1,
+                Err(e) => report(format!("{name}: account sync: {e}")),
+            }
+        }
+    }
+    if manual {
+        notify(Note::Synced(if synced == 0 {
+            "No other connected host shares this pool.".to_owned()
+        } else {
+            format!("Account tokens synced to {synced} hosts. Seat status updates in a few seconds.")
+        }));
     }
 }
 

@@ -8,17 +8,20 @@ use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::events::{Key, KeyEvent};
 use gui::prelude::*;
-use gui::{Color, Div, Element, Icon, ScrollHandle, Signal, div, icon, text, text_bound};
+use gui::{Div, Element, Icon, ScrollHandle, Signal, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, button, select, theme, toast, tooltip};
 
 use crate::app::{
-    AMBER, App, BLUE, HostView, State, Undelivered, column, default_host, dot, fail, find_session, load_older, new_project,
-    new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
+    App, HostView, State, Undelivered, column, default_host, fail, find_session, load_older, new_project,
+    new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
 };
 use crate::attach_images::{self, Attached};
 use crate::items::{Cx, Shown, item_view, picture};
+use crate::message_actions;
 use crate::net::Cmd;
 use crate::present;
+use crate::agent_pane::agent_pane;
+use crate::session_details::session_details;
 
 /// Widest the transcript and the composer grow.
 const COLUMN: f32 = 760.0;
@@ -174,10 +177,11 @@ pub(crate) fn conversation(app: App) -> Element {
     });
     let more = app.clone();
     let items_cx = cx;
-    column(0.0)
-        .size(pct(100.0))
-        .background(t.background)
-        .child(header(&app))
+    let main = column(0.0)
+        .flex_grow(1.0)
+        .min_width(0.0)
+        .height(pct(100.0))
+        .child(header(s))
         .child(
             div().flex_grow(1.0).min_height(0.0).overflow_y(Overflow::Scroll).track_scroll(&scroll).child(centred(
                 column(0.0)
@@ -209,165 +213,60 @@ pub(crate) fn conversation(app: App) -> Element {
                         },
                     ))
                     .child(each(
-                        move || s.transcript.with(|t| t.items().iter().cloned().map(Shown).enumerate().collect()),
+                        move || {
+                            s.transcript.with(|t| {
+                                let items = t.items();
+                                items.iter().cloned().zip(message_actions::plan(items)).map(|(i, a)| Shown(i, a)).enumerate().collect()
+                            })
+                        },
                         |(i, _): &(usize, Shown)| *i,
                         move |r| {
                             let cx = items_cx.clone();
                             let key = r.key();
-                            dynamic_view(move || r.item().1, move |shown: &Shown| item_view(&cx, &format!("{key}"), &shown.0))
+                            dynamic_view(move || r.item().1, move |shown: &Shown| {
+                                message_actions::with_actions(&cx.app, item_view(&cx, &format!("{key}"), &shown.0), shown.1.as_ref())
+                            })
                         },
                     )),
             )),
         )
-        .child(centred(column(8.0).padding_x(28.0).padding_bottom(18.0).child(composer(app.clone()))))
-        .into_element()
+        .child(centred(column(8.0).padding_x(28.0).padding_bottom(18.0).child(composer(app.clone()))));
+    // The right pane: the session's details, or one of its background agents.
+    let right = dynamic_view(move || s.agent_open.get(), move |open: &Option<String>| match open {
+        Some(tool_id) => agent_pane(app.clone(), tool_id.clone()),
+        None => session_details(app.clone()),
+    });
+    row(0.0).size(pct(100.0)).align_items(Align::Stretch).background(t.background).child(main).child(right).into_element()
 }
 
 /// The open session's status: the transcript's, else the session list's. Tracks both.
-fn status_of(s: State) -> Option<SessionStatus> {
+pub(crate) fn status_of(s: State) -> Option<SessionStatus> {
     s.transcript.with(|t| t.header().status).or_else(|| open_session_info(s).map(|(x, _)| x.status))
 }
 
 /// The open session's entry in the host lists, and its project. Tracks both.
-fn open_session_info(s: State) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
+pub(crate) fn open_session_info(s: State) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
     let (host, id) = s.open.get()?;
     s.hosts.with(|hs| find_session(hs, &host, &id))
 }
 
-/// A seat belongs to a specific CLI process. Never infer it from the pool's current load.
-fn account_caption(s: State) -> String {
-    let account = s.transcript.with(|t| t.header().account.clone());
-    let active = matches!(status_of(s), Some(SessionStatus::Running | SessionStatus::WaitingForUser));
-    let prefix = if active { "Account" } else { "Last account" };
-    let label = match account {
-        Some(cove_proto::SessionAccount::HostLogin) => "Host login".to_owned(),
-        Some(cove_proto::SessionAccount::Seat(id)) => {
-            let host = s.open.with(|o| o.as_ref().map(|(h, _)| h.clone()));
-            s.hosts.with(|hosts| hosts.iter().find(|h| Some(&h.name) == host.as_ref())
-                .map_or_else(|| id.clone(), |h| crate::account_pool::display_name(&h.accounts, &id)))
-        }
-        None => return "Account · Not recorded".to_owned(),
-    };
-    format!("{prefix} · {label}")
-}
-
-fn header(app: &App) -> Div {
+/// The session's title, on the line of the window's buttons; its details are in the panel on the right.
+fn header(s: State) -> Div {
     let t = theme();
-    let s = app.s;
-    let stop_app = app.clone();
-    column(4.0)
+    row(0.0)
+        .min_height(crate::app::title_row_height)
         .padding_x(20.0)
-        .padding_bottom(8.0)
         .border_bottom(1.0)
         .border_color(t.border)
         .child(
-            // One line: the title, then where it runs, muted; the path gives way first. It shares the window's
-            // top strip, on the line of its buttons.
-            row(10.0)
-                .min_height(crate::app::title_row_height)
-                .child(
-                    row(10.0)
-                        .flex_grow(1.0)
-                        .min_width(0.0)
-                        .child(
-                            text_bound(move || {
-                                open_session_info(s)
-                                    .map(|(x, _)| x.title)
-                                    .filter(|t| !t.is_empty())
-                                    .unwrap_or_else(|| "New session".to_owned())
-                            })
-                            .font_weight(600)
-                            .text_size(13.0)
-                            .flex_shrink(0.0)
-                            .max_width(pct(60.0))
-                            .truncate(true),
-                        )
-                        .child(
-                            text_bound(move || {
-                                let path = open_session_info(s).map(|(_, p)| p.path).unwrap_or_default();
-                                let host = s.open.with(|o| o.as_ref().map(|(h, _)| present::host_label(h).to_owned())).unwrap_or_default();
-                                format!("{host} · {path}")
-                            })
-                            .text_size(12.0)
-                            .text_color(t.muted_foreground)
-                            .truncate(true),
-                        ),
-                )
-                .child(div().flex_shrink(0.0).max_width(pct(40.0)).child(tooltip(
-                    div().min_width(0.0).child(
-                        text_bound(move || account_caption(s)).text_size(12.0).text_color(t.muted_foreground).truncate(true),
-                    ),
-                    text_bound(move || account_caption(s)),
-                )))
-                // Only a session doing something, or waiting for the user, gets a badge: idle is the normal state.
-                .child(dynamic_view(move || status_of(s), |st: &Option<SessionStatus>| match st {
-                    Some(st @ (SessionStatus::Running | SessionStatus::WaitingForUser)) => status_badge(*st).into_element(),
-                    _ => Element::Empty,
-                }))
-                .child(show(
-                    move || status_of(s) == Some(SessionStatus::Running),
-                    move || {
-                        let a = stop_app.clone();
-                        button(ButtonVariant::Outline, ButtonSize::Sm)
-                            .icon_start(icon(Icon::Square).size(12.0))
-                            .child("Stop")
-                            .on_click(move |_| send_open(&a, |session| Request::Interrupt { session }))
-                    },
-                )),
+            text_bound(move || {
+                open_session_info(s).map(|(x, _)| x.title).filter(|t| !t.is_empty()).unwrap_or_else(|| "New session".to_owned())
+            })
+            .font_weight(600)
+            .text_size(13.0)
+            .min_width(0.0)
+            .truncate(true),
         )
-        .child(show(
-            move || s.transcript.with(|t| !t.header().running_tasks.is_empty()),
-            move || {
-                text_bound(move || {
-                    s.transcript.with(|t| {
-                        let tasks = &t.header().running_tasks;
-                        let names: Vec<&str> = tasks.iter().map(|x| x.description.as_str()).collect();
-                        format!("{} background task{} running: {}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }, names.join(", "))
-                    })
-                })
-                .text_size(12.0)
-                .text_color(Color::hex(BLUE))
-            },
-        ))
-        .child(show(
-            move || s.transcript.with(|t| t.header().rate_limit_until.is_some()),
-            move || {
-                text_bound(move || {
-                    s.transcript.with(|t| format!("Rate limited until {}", t.header().rate_limit_until.clone().unwrap_or_default()))
-                })
-                .text_size(12.0)
-                .text_color(Color::hex(AMBER))
-            },
-        ))
-        .child(show(
-            move || s.transcript.with(|t| t.header().last_error.is_some()),
-            move || {
-                text_bound(move || {
-                    let h = s.open.with(|o| o.as_ref().map(|(h, _)| h.clone())).unwrap_or_default();
-                    s.transcript.with(|t| match &t.header().last_error {
-                        Some((kind, msg)) => match present::error_action(*kind, &h) {
-                            Some(action) => action,
-                            None => present::cut(msg, 160),
-                        },
-                        None => String::new(),
-                    })
-                })
-                .text_size(12.0)
-                .text_color(theme().destructive)
-            },
-        ))
-}
-
-/// A pill with the status's dot and word.
-fn status_badge(st: SessionStatus) -> Div {
-    let c = status_color(st);
-    row(6.0)
-        .padding_x(10.0)
-        .padding_y(3.0)
-        .radius(999.0)
-        .background(c.opacity(0.1))
-        .child(dot(c, 6.0))
-        .child(text(present::status_word(st)).text_size(12.0).font_weight(500).text_color(c))
 }
 
 // ── composer ─────────────────────────────────────────────────────────────────
@@ -441,6 +340,7 @@ fn attachment_tray(s: State) -> Element {
 fn composer(app: App) -> Element {
     let s = app.s;
     let stop = app.clone();
+    let stop_button = app.clone();
     let paste = app.clone();
     let retry = app.clone();
     let attach = app.clone();
@@ -453,7 +353,7 @@ fn composer(app: App) -> Element {
             prompt_input(
                 PromptInputProps::default()
                     // Prompts sent during a running turn queue on the host, so the composer always sends; Stop is
-                    // in the header.
+                    // its own button beside Send.
                     .status(SendStatus::Idle)
                     .placeholder("Message Claude…".to_owned())
                     .has_content(move || !s.attached.with(Vec::is_empty))
@@ -510,7 +410,25 @@ fn composer(app: App) -> Element {
                         .background(None::<gui::Color>),
                     )
             })
-            .actions(|| div().cursor(Cursor::Pointer).child(prompt_input_submit()))
+            .actions(move || {
+                let a = stop_button.clone();
+                row(4.0)
+                    .cursor(Cursor::Pointer)
+                    .child(show(
+                        move || status_of(s) == Some(SessionStatus::Running),
+                        move || {
+                            let a = a.clone();
+                            tooltip(
+                                button(ButtonVariant::Outline, ButtonSize::IconSm)
+                                    .named("stop")
+                                    .child(icon(Icon::Square).size(12.0))
+                                    .on_click(move |_| send_open(&a, |session| Request::Interrupt { session })),
+                                text("Stop"),
+                            )
+                        },
+                    ))
+                    .child(prompt_input_submit())
+            })
             .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste))),
         )
         .into_element()
@@ -518,7 +436,7 @@ fn composer(app: App) -> Element {
 
 /// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with
 /// nothing on screen, so it stays undelivered at once, offered for a retry.
-fn send_prompt(app: &App, p: Undelivered) {
+pub(crate) fn send_prompt(app: &App, p: Undelivered) {
     let s = app.s;
     let up = s.hosts.with_untracked(|hs| hs.iter().any(|h| h.name == p.host && h.up));
     if up {

@@ -34,7 +34,7 @@ pub(crate) fn settings(app: App) -> Element {
                     .padding_bottom(48.0)
                     .child(dynamic_view(move || page.get(), move |current| {
                         if let Some(host) = current {
-                            return host_page(s, host, page, app.local);
+                            return host_page(&app, host, page);
                         }
                         let list = app.clone();
                         column(28.0)
@@ -62,7 +62,8 @@ pub(crate) fn settings(app: App) -> Element {
         .into_element()
 }
 
-fn host_page(s: State, host: &str, page: gui::Signal<Option<String>>, isolated: bool) -> Element {
+fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Element {
+    let s = app.s;
     let name = host.to_owned();
     let label = present::host_label(host).to_owned();
     column(20.0)
@@ -80,7 +81,7 @@ fn host_page(s: State, host: &str, page: gui::Signal<Option<String>>, isolated: 
                 let session_unit = if sessions == 1 { "session" } else { "sessions" };
                 format!("Connected · {os} · {} {project_unit} · {sessions} {session_unit}", h.projects.len())
             })).text_size(13.0).text_color(theme().muted_foreground)))
-        .child(crate::account_pool::panel(s, host.to_owned(), isolated))
+        .child(crate::account_pool::panel(app.clone(), host.to_owned()))
         .into_element()
 }
 

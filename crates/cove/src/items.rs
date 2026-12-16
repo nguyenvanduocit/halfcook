@@ -8,10 +8,11 @@ use gui::component::{dynamic_view, show};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, ImageSource, Signal, div, icon, image, text, text_bound};
 use serde_json::Value;
-use shadcn::{BadgeVariant, ButtonSize, ButtonVariant, badge, button, input, native_select, native_select_option, theme};
+use shadcn::{BadgeVariant, ButtonSize, ButtonVariant, badge, button, input, native_select, native_select_option, theme, tooltip};
 
 use crate::app::{AMBER, App, BLUE, GREEN, RED, Shot, State, VIOLET, column, mono, open_url, row, send_open};
 use crate::diff::{FileDiff, Line, ToolBody};
+use crate::message_actions::Actions;
 use crate::present::{self, Picked};
 use crate::view::{Item, PendingCard, ToolResult};
 
@@ -20,9 +21,9 @@ const MAX_TOOL_TEXT: usize = 6000;
 /// Most diff or listing lines shown per tool call.
 const MAX_LINES: usize = 400;
 
-/// A transcript item as a list row. Its only floats are costs, never NaN, so equality is total.
+/// A transcript item as a list row, with its action row. Its only floats are costs, never NaN, so equality is total.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Shown(pub(crate) Item);
+pub(crate) struct Shown(pub(crate) Item, pub(crate) Option<Actions>);
 
 impl Eq for Shown {}
 
@@ -190,11 +191,25 @@ fn tool_card(
                 .min_width(0.0),
         )
         .when(!children.is_empty(), |r| r.child(text(format!("{} steps", children.len())).text_size(11.0).text_color(t.muted_foreground)))
-        .when_some(mark, |r, (m, color)| r.child(text(m).text_size(12.0).text_color(color)));
+        .when_some(mark, |r, (m, color)| r.child(text(m).text_size(12.0).text_color(color)))
+        .when(matches!(name, "Task" | "Agent"), |r| r.child(open_agent(cx.app.s, id)));
     let (inner, body, result, children) = (cx.clone(), body.clone(), result.cloned(), children.to_vec());
     let key = format!("tool/{id}");
     let fold_key = key.clone();
     fold(cx, &fold_key, title, move || tool_body(&inner, &key, &body, result.as_ref(), &children))
+}
+
+/// Opens the agent of tool call `id` in the right pane, where it can be watched beside the conversation.
+fn open_agent(s: State, id: &str) -> Element {
+    let id = id.to_owned();
+    tooltip(
+        button(ButtonVariant::Ghost, ButtonSize::IconSm)
+            .named("open-agent")
+            .child(icon(Icon::ExternalLink).size(12.0))
+            .on_click(move |_| s.agent_open.set(Some(id.clone()))),
+        text("Open agent"),
+    )
+    .into_element()
 }
 
 fn tool_body(cx: &Cx, key: &str, body: &ToolBody, result: Option<&ToolResult>, children: &[Item]) -> Div {

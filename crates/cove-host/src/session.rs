@@ -15,7 +15,7 @@ use claude_code_agent::{
 use cove_proto::{
     AttachFrom, ControlPush, ElicitationAction, ErrorKind, EventKind, ImageId, ImageInput,
     PermissionDecision, PermissionMode, ProjectId, RequestId, SessionEvent, SessionId,
-    SessionStatus, TitleSource, auto_title,
+    SessionStatus, TaskInfo, TitleSource, auto_title,
 };
 use futures_util::StreamExt as _;
 use serde_json::Value;
@@ -24,6 +24,9 @@ use tokio::time::Instant;
 
 /// Clock slack when comparing a result's own duration with the turn's.
 const STALE_SLACK: Duration = Duration::from_secs(2);
+/// How many times one prompt is resent on another account after Claude rejects the account it ran on.
+/// Each rejection disables that token, so this only bounds a token that keeps changing under the session.
+const ACCOUNT_RETRIES: u32 = 3;
 
 use crate::accounts::{AccountPool, Checkout, Lease};
 use crate::eventlog::EventLog;
@@ -70,6 +73,8 @@ pub enum SessionError {
     Store(#[from] StoreError),
     #[error("Claude Code: {0}")]
     Claude(String),
+    #[error("{0}")]
+    Account(String),
     #[error("the session has shut down")]
     Closed,
 }
@@ -93,6 +98,7 @@ enum Cmd {
         reply: Reply<()>,
     },
     Interrupt(Reply<()>),
+    StopTask(String, Reply<()>),
     Answer {
         request_id: RequestId,
         answer: Answer,
@@ -101,6 +107,7 @@ enum Cmd {
     },
     SetPermissionMode(PermissionMode, Reply<()>),
     SetModel(Option<String>, Reply<()>),
+    SetAccount(Option<String>, Reply<()>),
     Subscribe(AttachFrom, Reply<mpsc::Receiver<SessionEvent>>),
     LoadBefore {
         before_seq: u64,
@@ -145,10 +152,13 @@ enum Pending {
     Elicit(oneshot::Sender<ElicitationResponse>),
 }
 
+#[derive(Clone)]
 struct Queued {
     text: String,
     ids: Vec<ImageId>,
     images: Vec<ImageInput>,
+    /// Resent after Claude rejected the account it ran on: already in the log, so not logged again.
+    replay: bool,
 }
 
 /// Cheap to clone; every clone talks to the same session task.
@@ -186,10 +196,14 @@ impl SessionHandle {
             turn_started: None,
             interrupted: false,
             pending: BTreeMap::new(),
-            tasks_running: false,
+            tasks: Vec::new(),
+            task_tools: BTreeMap::new(),
             idle_since: None,
             mode: record.info.mode,
             model: None,
+            seat: None,
+            inflight: None,
+            account_retries: 0,
             disk_failure: None,
         };
         tokio::spawn(async move {
@@ -223,6 +237,11 @@ impl SessionHandle {
     /// Stops the running turn and drops queued prompts.
     pub async fn interrupt(&self) -> Result<(), SessionError> {
         self.call(Cmd::Interrupt).await
+    }
+
+    /// Stops background task `task_id`; its end comes as a `BackgroundTasks` event.
+    pub async fn stop_task(&self, task_id: String) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::StopTask(task_id, reply)).await
     }
 
     pub async fn answer_permission(
@@ -320,6 +339,11 @@ impl SessionHandle {
         .await
     }
 
+    /// Runs the session on `seat` (`None`: the least loaded account) from now on; an idle process restarts on it.
+    pub async fn set_account(&self, seat: Option<String>) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::SetAccount(seat, reply)).await
+    }
+
     /// Hides or shows the session; archiving stops its process.
     pub async fn archive(&self, archived: bool) -> Result<(), SessionError> {
         self.call(|reply| Cmd::Archive(archived, reply)).await
@@ -363,11 +387,19 @@ struct Actor {
     /// The owner stopped the running turn.
     interrupted: bool,
     pending: BTreeMap<RequestId, Pending>,
-    /// The last `BackgroundTasks` event listed a task.
-    tasks_running: bool,
+    /// The live background tasks of the last `BackgroundTasks` event, ambient ones left out.
+    tasks: Vec<TaskInfo>,
+    /// Task id → the `Agent`/`Task` tool call that launched it, from `task_started`.
+    task_tools: BTreeMap<String, String>,
     idle_since: Option<Instant>,
     mode: PermissionMode,
     model: Option<String>,
+    /// The seat the owner picked; `None` lets the pool choose. Used when it is usable.
+    seat: Option<String>,
+    /// The running turn's prompt, kept to resend it on another account after a rejection.
+    inflight: Option<Queued>,
+    /// How many times `inflight` was resent.
+    account_retries: u32,
     /// Set when appending to the log failed; handled after the current step.
     disk_failure: Option<String>,
 }
@@ -428,7 +460,7 @@ impl Actor {
         let idle = self.claude.is_some()
             && !self.turn_running
             && self.pending.is_empty()
-            && !self.tasks_running
+            && self.tasks.is_empty()
             && self.queue.is_empty();
         self.idle_since = if idle {
             self.idle_since.or_else(|| Some(Instant::now()))
@@ -463,6 +495,18 @@ impl Actor {
                     _ => Ok(()),
                 };
                 self.withdraw_pending("interrupt");
+                // Stop means the whole session's work, so the subagents the turn launched stop too.
+                let agents: Vec<String> =
+                    self.tasks.iter().filter(|t| t.kind.holds_turn()).map(|t| t.id.clone()).collect();
+                let mut r = r;
+                for id in agents {
+                    let stopped = self.stop_task(&id).await;
+                    r = r.and(stopped);
+                }
+                let _ = reply.send(r);
+            }
+            Cmd::StopTask(task_id, reply) => {
+                let r = self.stop_task(&task_id).await;
                 let _ = reply.send(r);
             }
             Cmd::Answer {
@@ -494,6 +538,10 @@ impl Actor {
                         .map_err(|e| SessionError::Claude(e.to_string())),
                     None => Ok(()),
                 };
+                let _ = reply.send(r);
+            }
+            Cmd::SetAccount(seat, reply) => {
+                let r = self.set_account(seat).await;
                 let _ = reply.send(r);
             }
             Cmd::Subscribe(from, reply) => {
@@ -565,7 +613,12 @@ impl Actor {
                 project: self.project.clone(),
             });
         }
-        self.queue.push_back(Queued { text, ids, images });
+        self.queue.push_back(Queued {
+            text,
+            ids,
+            images,
+            replay: false,
+        });
         Ok(())
     }
 
@@ -580,16 +633,20 @@ impl Actor {
     }
 
     async fn start_turn(&mut self, q: Queued) {
-        let first = self.log.turns() == 0;
-        if !self.emit(EventKind::UserPrompt {
-            text: q.text.clone(),
-            images: q.ids,
-        }) {
-            return;
+        if !q.replay {
+            let first = self.log.turns() == 0;
+            if !self.emit(EventKind::UserPrompt {
+                text: q.text.clone(),
+                images: q.ids.clone(),
+            }) {
+                return;
+            }
+            if first {
+                self.auto_title(&q.text);
+            }
+            self.account_retries = 0;
         }
-        if first {
-            self.auto_title(&q.text);
-        }
+        self.inflight = Some(q.clone());
         if self.claude.is_none() && !self.spawn_claude().await {
             self.queue.clear();
             return;
@@ -660,7 +717,7 @@ impl Actor {
                 ),
             );
         }
-        let account = match self.ctx.accounts.checkout() {
+        let account = match self.ctx.accounts.checkout(self.seat.as_deref()) {
             Ok(Checkout::HostLogin) => None,
             Ok(Checkout::Account(lease)) => Some(lease),
             Ok(Checkout::Exhausted { retry_at }) => {
@@ -746,7 +803,7 @@ impl Actor {
                 self.account = account;
                 self.events = Some(Agent::new(session.clone()).watch());
                 self.claude = Some(session);
-                self.tasks_running = false;
+                self.clear_tasks();
                 true
             }
             Err(e) => self.fail_start(
@@ -948,8 +1005,10 @@ impl Actor {
             return;
         }
         match &ev {
-            AgentEvent::BackgroundTasks(tasks) => {
-                self.tasks_running = tasks.iter().any(|t| t.ambient != Some(true))
+            AgentEvent::System { subtype, data } if subtype == "task_started" => {
+                if let (Some(task), Some(tool)) = (data["task_id"].as_str(), data["tool_use_id"].as_str()) {
+                    self.task_started(task, tool);
+                }
             }
             AgentEvent::Done(r) => self.remember_claude_id(r.session_id.clone()),
             AgentEvent::Error(e) => {
@@ -965,6 +1024,7 @@ impl Actor {
             Some(done) => Some(done),
             None => map_event(&ev, &self.ctx.host_name),
         };
+        let mut rejected = false;
         if let Some(lease) = &self.account {
             match (&ev, &mut mapped) {
                 (AgentEvent::Other { data, .. }, Some(EventKind::RateLimited { .. })) => {
@@ -978,10 +1038,18 @@ impl Actor {
                     }),
                 ) => {
                     lease.rejected();
-                    *message = format!(
-                        "Claude rejected account `{}` on {}. Reconnect it in Settings → Hosts → Manage.",
-                        lease.id, self.ctx.host_name
-                    );
+                    rejected = true;
+                    *message = if self.account_retries < ACCOUNT_RETRIES {
+                        format!(
+                            "Claude rejected account `{}` on {}; resending the prompt on another account. Reconnect it in Settings → Hosts → Manage.",
+                            lease.id, self.ctx.host_name
+                        )
+                    } else {
+                        format!(
+                            "Claude rejected account `{}` on {}. Reconnect it in Settings → Hosts → Manage.",
+                            lease.id, self.ctx.host_name
+                        )
+                    };
                 }
                 _ => {}
             }
@@ -990,16 +1058,37 @@ impl Actor {
             Some(EventKind::Error { kind, .. }) => Some(*kind),
             _ => None,
         };
+        let tasks_changed = matches!(mapped, Some(EventKind::BackgroundTasks { .. }));
+        if let Some(EventKind::BackgroundTasks { tasks }) = &mut mapped {
+            for t in tasks.iter_mut() {
+                t.tool_use_id = self.task_tools.get(&t.id).cloned();
+            }
+            self.tasks.clone_from(tasks);
+        }
         if let Some(kind) = mapped {
             self.emit(kind);
+        }
+        if tasks_changed {
+            self.settle_status();
         }
         if matches!(ev, AgentEvent::Done(_) | AgentEvent::Error(_)) && self.turn_running {
             self.turn_running = false;
             self.withdraw_pending("turn ended");
-            self.set_status(SessionStatus::Idle, reason);
+            // Subagents the turn launched keep working: the session stays `Running` until they end.
+            if !self.subagents_running() {
+                self.set_status(SessionStatus::Idle, reason);
+            }
             if self.account.as_ref().is_some_and(Lease::unusable) {
                 // The next prompt resumes this conversation on another account.
                 self.stop_claude().await;
+            }
+            let inflight = self.inflight.take();
+            if rejected
+                && self.account_retries < ACCOUNT_RETRIES
+                && let Some(q) = inflight
+            {
+                self.account_retries += 1;
+                self.queue.push_front(Queued { replay: true, ..q });
             }
             self.pump().await;
         }
@@ -1052,8 +1141,8 @@ impl Actor {
             c.close().await;
         }
         self.account = None;
-        self.tasks_running = false;
-        if self.turn_running {
+        self.clear_tasks();
+        if self.turn_running || self.status == SessionStatus::Running {
             self.turn_running = false;
             self.set_status(SessionStatus::Idle, None);
         }
@@ -1142,6 +1231,52 @@ impl Actor {
         }
     }
 
+    /// A subagent or workflow task is running: Claude still works for the user after the turn.
+    fn subagents_running(&self) -> bool {
+        self.tasks.iter().any(|t| t.kind.holds_turn())
+    }
+
+    /// Between turns, the status follows the subagents: `Running` while one runs, else `Idle`.
+    fn settle_status(&mut self) {
+        if self.turn_running || !self.pending.is_empty() || self.claude.is_none() {
+            return;
+        }
+        let status = if self.subagents_running() {
+            SessionStatus::Running
+        } else {
+            SessionStatus::Idle
+        };
+        self.set_status(status, None);
+    }
+
+    /// Links task `task` to the tool call `tool` that launched it; a listed task gets its link at once.
+    fn task_started(&mut self, task: &str, tool: &str) {
+        self.task_tools.insert(task.to_owned(), tool.to_owned());
+        let Some(t) = self.tasks.iter_mut().find(|t| t.id == task && t.tool_use_id.is_none()) else {
+            return;
+        };
+        t.tool_use_id = Some(tool.to_owned());
+        let tasks = self.tasks.clone();
+        self.emit(EventKind::BackgroundTasks { tasks });
+    }
+
+    /// Forgets the tasks of a `claude` process that is gone; readers see the list empty.
+    fn clear_tasks(&mut self) {
+        self.task_tools.clear();
+        if !std::mem::take(&mut self.tasks).is_empty() {
+            self.emit(EventKind::BackgroundTasks { tasks: Vec::new() });
+        }
+    }
+
+    async fn stop_task(&mut self, task_id: &str) -> Result<(), SessionError> {
+        let Some(c) = self.claude.clone() else {
+            return Ok(());
+        };
+        c.stop_task(task_id)
+            .await
+            .map_err(|e| SessionError::Claude(e.to_string()))
+    }
+
     fn refresh_status(&mut self) {
         let status = if !self.pending.is_empty() {
             SessionStatus::WaitingForUser
@@ -1158,16 +1293,97 @@ impl Actor {
             return;
         }
         self.status = status;
-        let account = self.claude.as_ref().map(|_| match &self.account {
-            Some(lease) => cove_proto::SessionAccount::Seat(lease.id.clone()),
-            None => cove_proto::SessionAccount::HostLogin,
+        self.emit(EventKind::StatusChanged {
+            status,
+            account: self.current_account(),
         });
-        self.emit(EventKind::StatusChanged { status, account });
         let _ = self
             .ctx
             .store()
             .update_session(&self.id, |r| r.info.status = status);
         self.push_status(reason);
+    }
+
+    /// The account the running `claude` uses; `None` when none runs.
+    fn current_account(&self) -> Option<cove_proto::SessionAccount> {
+        self.claude.as_ref().map(|_| match &self.account {
+            Some(lease) => cove_proto::SessionAccount::Seat(lease.id.clone()),
+            None => cove_proto::SessionAccount::HostLogin,
+        })
+    }
+
+    /// Keeps `seat` for every later `claude` start, and moves the session onto it now, so the recorded
+    /// account is the one the next prompt runs on: in place when the CLI can switch, else by a restart.
+    async fn set_account(&mut self, seat: Option<String>) -> Result<(), SessionError> {
+        if self.turn_running {
+            return Err(SessionError::Account(
+                "wait for the turn to finish, or stop it, before switching accounts".into(),
+            ));
+        }
+        self.seat = seat;
+        let Some(want) = self.seat.clone() else {
+            return Ok(());
+        };
+        if self.account.as_ref().is_some_and(|l| l.id == want) {
+            return Ok(());
+        }
+        if let Some(switched) = self.switch_in_place(&want).await {
+            return switched;
+        }
+        self.stop_claude().await;
+        if !self.spawn_claude().await {
+            return Err(SessionError::Account(format!(
+                "could not start Claude Code on {}",
+                self.ctx.host_name
+            )));
+        }
+        let status = SessionStatus::Idle;
+        self.status = status;
+        self.emit(EventKind::StatusChanged {
+            status,
+            account: self.current_account(),
+        });
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.status = status);
+        self.push_status(None);
+        match &self.account {
+            Some(lease) if lease.id == want => Ok(()),
+            other => Err(SessionError::Account(format!(
+                "account `{want}` is rejected, rate limited or not set up on {}; the session uses {} instead",
+                self.ctx.host_name,
+                other.as_ref().map_or("the host login", |l| l.id.as_str())
+            ))),
+        }
+    }
+
+    /// Moves the running `claude` to `want` without restarting it. Only a process already on a seat:
+    /// its environment holds no competing login. `None` when that does not apply, or the CLI did not
+    /// acknowledge the switch and a restart must do it.
+    async fn switch_in_place(&mut self, want: &str) -> Option<Result<(), SessionError>> {
+        let claude = self.claude.clone()?;
+        let current = self.account.as_ref()?.id.clone();
+        let lease = match self.ctx.accounts.checkout(Some(want)) {
+            Ok(Checkout::Account(lease)) if lease.id == want => lease,
+            _ => {
+                return Some(Err(SessionError::Account(format!(
+                    "account `{want}` is rejected, rate limited or not set up on {}; the session stays on {current}",
+                    self.ctx.host_name
+                ))));
+            }
+        };
+        if let Err(e) = lease.switch(&claude).await {
+            tracing::warn!(session = %self.id.0, account = %want, error = %e, "claude did not switch accounts in place; restarting it");
+            return None;
+        }
+        tracing::info!(session = %self.id.0, account = %want, "claude switched account in place");
+        self.account = Some(lease);
+        self.emit(EventKind::StatusChanged {
+            status: self.status,
+            account: self.current_account(),
+        });
+        Some(Ok(()))
     }
 
     /// Keeps `mode` for the next `claude` start and the host's restart, and tells every client.

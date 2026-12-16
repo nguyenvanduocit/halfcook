@@ -966,8 +966,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "claude-code-agent"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0ed7d2964c171b88167c1aa0af9f141025273584aa07ba21988024ca7d4417f"
+source = "git+https://github.com/nguyenvanduocit/claude-code-agent?rev=248abbf52abcc32bf159e5ddcf382e2b134fa9a7#248abbf52abcc32bf159e5ddcf382e2b134fa9a7"
 dependencies = [
  "async-stream",
  "chrono",
