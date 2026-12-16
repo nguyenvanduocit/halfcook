@@ -14,7 +14,9 @@ pub fn post(note: &Note, clicked: impl FnOnce() + Send + 'static) -> Result<(), 
         .spawn(move || {
             match blocking::request_auth() {
                 Ok(true) => {}
-                Ok(false) => return tracing::warn!("notifications are off for cove in System Settings"),
+                Ok(false) => {
+                    return tracing::warn!("notifications are off for cove in System Settings");
+                }
                 Err(e) => return tracing::warn!(%e, "notification permission"),
             }
             tracing::info!(%title, %body, "posting notification");

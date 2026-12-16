@@ -119,7 +119,8 @@ impl Account {
 }
 
 fn unix_secs(t: SystemTime) -> u64 {
-    t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Inserts `account`, replacing the one with the same id (how a token is rotated).
@@ -318,7 +319,11 @@ impl Registry {
     }
 
     /// Load from memory, health from the SDK's admission state and the file.
-    fn snapshot(&self, accounts: &[Account], usage: &BTreeMap<String, Usage>) -> BTreeMap<String, Usage> {
+    fn snapshot(
+        &self,
+        accounts: &[Account],
+        usage: &BTreeMap<String, Usage>,
+    ) -> BTreeMap<String, Usage> {
         let mut copy = usage.clone();
         for status in self.manager.list() {
             if !status.enabled {
@@ -371,7 +376,10 @@ impl Lease {
     }
 
     /// Moves a running `claude` to this account's token in place; returns once the CLI acknowledges it.
-    pub async fn switch(&self, claude: &claude_code_agent::Session) -> Result<(), claude_code_agent::SessionError> {
+    pub async fn switch(
+        &self,
+        claude: &claude_code_agent::Session,
+    ) -> Result<(), claude_code_agent::SessionError> {
         claude.switch_account(&self.token).await
     }
 
@@ -387,7 +395,10 @@ impl Lease {
     pub fn rejected(&self) {
         tracing::warn!(account = %self.id, "account token rejected");
         let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        if registry.versions.get(&self.id).is_some_and(|v| v.0 == self.fingerprint)
+        if registry
+            .versions
+            .get(&self.id)
+            .is_some_and(|v| v.0 == self.fingerprint)
             && registry.manager.disable(&self.id).is_err()
         {
             tracing::warn!("SDK could not disable the rejected account");
@@ -399,7 +410,10 @@ impl Lease {
     /// holds the registry lock, which serializes the daemon's writes to the file.
     fn record(&self, change: impl FnOnce(&mut Account)) {
         let saved = load(&self.path).and_then(|mut accounts| {
-            match accounts.iter_mut().find(|a| a.id == self.id && a.fingerprint() == self.fingerprint) {
+            match accounts
+                .iter_mut()
+                .find(|a| a.id == self.id && a.fingerprint() == self.fingerprint)
+            {
                 Some(account) => {
                     change(account);
                     save(&self.path, &accounts)
@@ -419,7 +433,9 @@ impl Lease {
         let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         let now = unix_secs(SystemTime::now());
         let current = load(&self.path).ok().and_then(|accounts| {
-            accounts.into_iter().find(|a| a.id == self.id && a.fingerprint() == self.fingerprint)
+            accounts
+                .into_iter()
+                .find(|a| a.id == self.id && a.fingerprint() == self.fingerprint)
         });
         current.is_none_or(|a| a.rejected || a.rate_limited_until.is_some_and(|t| t > now))
             || !registry
@@ -642,14 +658,21 @@ mod tests {
         let file = file_path(dir.path());
         let pool = AccountPool::new(dir.path());
         save(&file, &[acct("a", "old")?])?;
-        let Checkout::Account(old) = pool.checkout(None)? else { return Err("missing seat".into()) };
+        let Checkout::Account(old) = pool.checkout(None)? else {
+            return Err("missing seat".into());
+        };
         old.rejected();
         assert!(old.unusable());
         assert!(matches!(pool.checkout(None)?, Checkout::Exhausted { .. }));
         // A restarted daemon reads the rejection back from the file.
-        assert!(matches!(AccountPool::new(dir.path()).checkout(None)?, Checkout::Exhausted { .. }));
+        assert!(matches!(
+            AccountPool::new(dir.path()).checkout(None)?,
+            Checkout::Exhausted { .. }
+        ));
         save(&file, &[acct("a", "new")?])?;
-        let Checkout::Account(new) = pool.checkout(None)? else { return Err("replacement disabled".into()) };
+        let Checkout::Account(new) = pool.checkout(None)? else {
+            return Err("replacement disabled".into());
+        };
         old.rejected();
         assert!(!new.unusable());
         Ok(())
@@ -658,7 +681,10 @@ mod tests {
     #[test]
     fn a_rate_limit_outlives_a_daemon_restart() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        save(&file_path(dir.path()), &[acct("a", "ta")?, acct("b", "tb")?])?;
+        save(
+            &file_path(dir.path()),
+            &[acct("a", "ta")?, acct("b", "tb")?],
+        )?;
         let Checkout::Account(a) = AccountPool::new(dir.path()).checkout(Some("a"))? else {
             return Err("missing seat".into());
         };
@@ -667,10 +693,17 @@ mod tests {
         let restarted = AccountPool::new(dir.path());
         assert!(matches!(restarted.checkout(Some("a"))?, Checkout::Account(l) if l.id == "b"));
         let stored = load(&file_path(dir.path()))?;
-        assert!(stored.iter().any(|x| x.id == "a" && x.rate_limited_until.is_some()));
+        assert!(
+            stored
+                .iter()
+                .any(|x| x.id == "a" && x.rate_limited_until.is_some())
+        );
         let shared: Vec<_> = stored.iter().map(|x| x.shared(true)).collect();
         let shared = serde_json::to_string(&shared)?;
-        assert!(!shared.contains("rate_limited"), "health stays on this host: {shared}");
+        assert!(
+            !shared.contains("rate_limited"),
+            "health stays on this host: {shared}"
+        );
         Ok(())
     }
 
@@ -725,7 +758,10 @@ mod tests {
     fn hosts_converge_on_the_working_then_newest_token() -> Result<(), Box<dyn std::error::Error>> {
         let a = tempfile::tempdir()?;
         let b = tempfile::tempdir()?;
-        let roster = crate::roster::Roster { group: Some("team".into()), ..Default::default() };
+        let roster = crate::roster::Roster {
+            group: Some("team".into()),
+            ..Default::default()
+        };
         let group = format!("{:x}", Sha256::digest("team"));
         let stamp = |id: &str, token: &str, at: u64| -> Result<Account, AccountError> {
             let mut acct = acct(id, token)?;
@@ -735,25 +771,48 @@ mod tests {
         roster.save(a.path())?;
         roster.save(b.path())?;
         // a: x is newer on a, y is older on a and rejected there. b: y newer, z only on b.
-        save(&file_path(a.path()), &[stamp("x", "x-new", 20)?, stamp("y", "y-bad", 5)?])?;
-        save(&file_path(b.path()), &[stamp("x", "x-old", 10)?, stamp("y", "y-ok", 1)?, stamp("z", "z", 1)?])?;
+        save(
+            &file_path(a.path()),
+            &[stamp("x", "x-new", 20)?, stamp("y", "y-bad", 5)?],
+        )?;
+        save(
+            &file_path(b.path()),
+            &[
+                stamp("x", "x-old", 10)?,
+                stamp("y", "y-ok", 1)?,
+                stamp("z", "z", 1)?,
+            ],
+        )?;
         let (first, second) = (AccountPool::new(a.path()), AccountPool::new(b.path()));
         // The CLI rejected y's token on a: register a's accounts, then disable y as `Lease::rejected` does.
         drop(first.checkout(None)?);
-        first.registry.lock().unwrap_or_else(PoisonError::into_inner).manager.disable("y")?;
-        let relay = |from: &AccountPool, to: &AccountPool| -> Result<(), Box<dyn std::error::Error>> {
-            let cove_proto::Response::Accounts { accounts } = from.export(&group)? else {
-                return Err("export reply".into());
+        first
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .manager
+            .disable("y")?;
+        let relay =
+            |from: &AccountPool, to: &AccountPool| -> Result<(), Box<dyn std::error::Error>> {
+                let cove_proto::Response::Accounts { accounts } = from.export(&group)? else {
+                    return Err("export reply".into());
+                };
+                to.import(&group, &accounts)?;
+                Ok(())
             };
-            to.import(&group, &accounts)?;
-            Ok(())
-        };
         relay(&first, &second)?;
         relay(&second, &first)?;
         let tokens = |dir: &Path| -> Result<Vec<(String, String)>, AccountError> {
-            Ok(load(&file_path(dir))?.into_iter().map(|a| (a.id, a.token)).collect())
+            Ok(load(&file_path(dir))?
+                .into_iter()
+                .map(|a| (a.id, a.token))
+                .collect())
         };
-        let want = vec![("x".into(), "x-new".into()), ("y".into(), "y-ok".into()), ("z".into(), "z".into())];
+        let want = vec![
+            ("x".into(), "x-new".into()),
+            ("y".into(), "y-ok".into()),
+            ("z".into(), "z".into()),
+        ];
         assert_eq!(tokens(a.path())?, want);
         assert_eq!(tokens(b.path())?, want);
         let json = serde_json::to_string(&first.sync(BTreeMap::new(), None, vec![])?)?;

@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use shadcn::{ButtonSize, ButtonVariant, button, input, theme};
 
 use crate::app::{AMBER, App, GREEN, column, dot, fail, row, send};
-use crate::net::Cmd;
 use crate::hosts::THIS_MAC;
+use crate::net::Cmd;
 use crate::present::host_label;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +91,9 @@ pub(crate) fn describe(
 }
 
 pub(crate) fn display_name(seats: &[Seat], id: &str) -> String {
-    seats.iter().find(|seat| seat.id == id && !seat.label.is_empty())
+    seats
+        .iter()
+        .find(|seat| seat.id == id && !seat.label.is_empty())
         .map_or_else(|| id.to_owned(), |seat| seat.label.clone())
 }
 
@@ -111,7 +113,11 @@ pub(crate) fn choices(seats: &[Seat], current: Option<&str>) -> Vec<Choice> {
         .filter(|seat| (seat.configured && !seat.unavailable) || Some(seat.id.as_str()) == current)
         .map(|seat| Choice {
             id: seat.id.clone(),
-            label: if seat.label.is_empty() { seat.id.clone() } else { seat.label.clone() },
+            label: if seat.label.is_empty() {
+                seat.id.clone()
+            } else {
+                seat.label.clone()
+            },
             status: seat.status.clone(),
         })
         .collect()
@@ -228,9 +234,19 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
         ))
 }
 
-fn setup(host: &str, seat: &Seat, platform: &str, isolated: bool, selected: Signal<Option<(String, String)>>) -> Element {
+fn setup(
+    host: &str,
+    seat: &Seat,
+    platform: &str,
+    isolated: bool,
+    selected: Signal<Option<(String, String)>>,
+) -> Element {
     let id = seat.id.as_str();
-    let title = if seat.label.is_empty() { id } else { seat.label.as_str() };
+    let title = if seat.label.is_empty() {
+        id
+    } else {
+        seat.label.as_str()
+    };
     let mut box_view = column(10.0)
         .padding(14.0)
         .border(1.0)
@@ -314,7 +330,10 @@ fn setup(host: &str, seat: &Seat, platform: &str, isolated: bool, selected: Sign
                 "PowerShell",
                 format!(r#"& "$HOME\cove-bin\cove-host.exe" account add -- {id}"#),
             ),
-            "macos" => ("Terminal", format!(r#""$HOME/cove-bin/cove-host" account add -- {id}"#)),
+            "macos" => (
+                "Terminal",
+                format!(r#""$HOME/cove-bin/cove-host" account add -- {id}"#),
+            ),
             _ => {
                 return box_view
                     .child(text("Update cove-host on this machine to enable setup."))

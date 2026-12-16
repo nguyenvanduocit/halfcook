@@ -6,18 +6,20 @@ mod agent_pane;
 mod app;
 mod attach_images;
 mod chat_text;
+mod chat_parts;
 mod conversation;
 mod dialogs;
 mod diff;
 mod discover;
 mod hosts;
 mod items;
-mod message_actions;
 mod net;
 mod notify;
 mod notify_rules;
 mod panes;
 mod present;
+mod queue;
+mod renderers;
 mod session_details;
 mod settings;
 mod sidebar;
@@ -26,7 +28,8 @@ mod view;
 fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -45,9 +48,11 @@ fn main() -> std::process::ExitCode {
     };
     // shadcn-rs telemetry to Datadog; `GUI_TELEMETRY=off` switches it off. Dropped after the window closes so the
     // last logs are sent.
-    let telemetry = shadcn::telemetry::Telemetry::start(shadcn::telemetry::Config::for_app(gui::field::app!()));
+    let telemetry =
+        shadcn::telemetry::Telemetry::start(shadcn::telemetry::Config::for_app(gui::field::app!()));
     let options = telemetry.attach(gui::RunOptions::default());
-    let result = gui::run_until_closed_with("cove", move || app::setup(local, channel), options, hooks);
+    let result =
+        gui::run_until_closed_with("cove", move || app::setup(local, channel), options, hooks);
     drop(telemetry);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

@@ -1,37 +1,34 @@
-//! What a pane shows: the start page when it has no session, else its session: the transcript in a centred
-//! column, the composer under it, and the session's details (or one of its agents) on the right.
+//! What a pane shows: the start page when it has no session, else its session in chatcn's coding-agent block.
 use std::cell::Cell;
 use std::rc::Rc;
 
-use chatcn::composer::{PromptEditor, PromptInputProps, PromptSubmit, SendStatus, prompt_input, prompt_input_submit};
-use cove_proto::{Request, SessionStatus};
+use chatcn::StreamStatus;
+use chatcn::blocks::{
+    BlockChatActions, BlockPrompt, BlockSlot, CodingAgentProps, CodingWorkspace, coding_agent,
+};
+use chatcn::code::parse_patch;
+use chatcn::contract::ApprovalScope;
+use chatcn::planning::{ContextMeterProps, QueuedMessage};
+use chatcn::runs::PermissionModeOption;
+use cove_proto::{PermissionDecision, Request, RequestId, SessionStatus};
 use gui::component::{dynamic_view, each, show};
-use gui::events::{Key, KeyEvent};
 use gui::prelude::*;
-use gui::{Div, Element, Icon, ScrollHandle, Signal, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, button, select, theme, toast, tooltip};
+use gui::{Callback, Div, Element, Icon, Signal, div, icon, text, text_bound};
+use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, SelectSize, select, button, theme, toast, tooltip};
 
+use crate::agent_pane::agent_pane;
 use crate::app::{
-    App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older, new_project,
-    new_session, now_unix, open_info, row, send, send_open, set_open_effort, set_open_mode, set_open_model,
+    App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older,
+    new_project, new_session, now_unix, open_info, set_open_model, set_open_effort, open_mode, row, send, send_open, set_open_mode,
 };
 use crate::attach_images::{self, Attached};
-use crate::items::{Cx, Row, item_view, picture, rows, steps_view};
-use crate::message_actions;
+use crate::chat_parts;
+use crate::items::picture;
 use crate::net::Cmd;
 use crate::present;
-use crate::agent_pane::agent_pane;
+use crate::queue::edit_queue;
+use crate::renderers;
 use crate::session_details::session_details;
-
-/// Widest the transcript and the composer grow.
-const COLUMN: f32 = 760.0;
-/// The narrowest the conversation gets before the details panel gives up its room.
-const MAIN_MIN: f32 = 380.0;
-
-/// A column `COLUMN` wide at most, centred in the width it has.
-fn centred(inner: Div) -> Div {
-    row(0.0).justify_content(Justify::Center).align_items(Align::Start).width(pct(100.0)).child(inner.width(pct(100.0)).max_width(COLUMN))
-}
 
 // ── start page ───────────────────────────────────────────────────────────────
 
@@ -54,9 +51,15 @@ pub(crate) fn home(app: App) -> Element {
                 .child(
                     column(6.0)
                         .child(text("Start a session").text_size(26.0).font_weight(600))
-                        .child(text("Pick a project: a new Claude Code session starts in its folder.").text_color(theme().muted_foreground)),
+                        .child(
+                            text("Pick a project: a new Claude Code session starts in its folder.")
+                                .text_color(theme().muted_foreground),
+                        ),
                 )
-                .child(dynamic_view(move || s.hosts.get(), move |hosts| recent_projects(&a, hosts)))
+                .child(dynamic_view(
+                    move || s.hosts.get(),
+                    move |hosts| recent_projects(&a, hosts),
+                ))
                 .child(
                     row(0.0).child(
                         button(ButtonVariant::Outline, ButtonSize::Default)
@@ -77,7 +80,12 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
         .filter(|h| h.up)
         .flat_map(|h| h.projects.iter().map(move |p| (h.name.clone(), p)))
         .map(|(h, p)| {
-            let newest = p.sessions.iter().filter_map(|x| present::unix_seconds(&x.created_at)).max().unwrap_or(i64::MIN);
+            let newest = p
+                .sessions
+                .iter()
+                .filter_map(|x| present::unix_seconds(&x.created_at))
+                .max()
+                .unwrap_or(i64::MIN);
             (newest, h, p.project.clone(), p.sessions.len())
         })
         .collect();
@@ -89,16 +97,31 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
             .radius(12.0)
             .border(1.0)
             .border_color(t.border)
-            .child(text(if connected { "No projects yet" } else { "Connecting to your hosts…" }).font_weight(500))
             .child(
-                text(if connected { "Create a project to point cove at a folder on a host." } else { "Projects show here once a host answers." })
-                    .text_size(13.0)
-                    .text_color(t.muted_foreground),
+                text(if connected {
+                    "No projects yet"
+                } else {
+                    "Connecting to your hosts…"
+                })
+                .font_weight(500),
+            )
+            .child(
+                text(if connected {
+                    "Create a project to point cove at a folder on a host."
+                } else {
+                    "Projects show here once a host answers."
+                })
+                .text_size(13.0)
+                .text_color(t.muted_foreground),
             )
             .into_element();
     }
     let now = now_unix();
-    let mut list = column(0.0).radius(12.0).border(1.0).border_color(t.border).overflow(Overflow::Hidden);
+    let mut list = column(0.0)
+        .radius(12.0)
+        .border(1.0)
+        .border_color(t.border)
+        .overflow(Overflow::Hidden);
     for (i, (newest, host, p, count)) in all.into_iter().take(8).enumerate() {
         let a = app.clone();
         let (h, id) = (host.clone(), p.id.clone());
@@ -106,7 +129,11 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
         let when = if newest == i64::MIN {
             "no sessions".to_owned()
         } else {
-            format!("{count} session{} · {}", if count == 1 { "" } else { "s" }, present::ago_secs(now.saturating_sub(newest)))
+            format!(
+                "{count} session{} · {}",
+                if count == 1 { "" } else { "s" },
+                present::ago_secs(now.saturating_sub(newest))
+            )
         };
         list = list.child(
             row(12.0)
@@ -132,9 +159,19 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
                         .flex_grow(1.0)
                         .min_width(0.0)
                         .child(text(p.name.clone()).font_weight(500).truncate(true))
-                        .child(text(format!("{} · {}", present::host_label(&host), p.path)).text_size(12.0).text_color(t.muted_foreground).truncate(true)),
+                        .child(
+                            text(format!("{} · {}", present::host_label(&host), p.path))
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground)
+                                .truncate(true),
+                        ),
                 )
-                .child(text(when).text_size(12.0).text_color(t.muted_foreground).flex_shrink(0.0))
+                .child(
+                    text(when)
+                        .text_size(12.0)
+                        .text_color(t.muted_foreground)
+                        .flex_shrink(0.0),
+                )
                 .child(
                     icon(Icon::ArrowRight)
                         .size(16.0)
@@ -148,257 +185,210 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
 
 // ── a pane's session ─────────────────────────────────────────────────────────
 
-/// `pane`'s session: mounted once while the pane shows a session; its parts follow `pane.open`.
+/// `pane`'s session as chatcn's coding-agent block: the thread, the composer with the host's queue, the changes the
+/// session made, and the session's details (or one of its agents) in the side panel.
 pub(crate) fn conversation(app: App, pane: Pane) -> Element {
-    let t = theme();
-    let s = pane;
-    let cx = Cx { app: app.clone(), pane };
-    let scroll = ScrollHandle::new();
-    // Offset and range at the last layout: follow new output while the reader is at the bottom, and load
-    // earlier turns when they scroll up to the top.
-    let last = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
-    let hook = app.clone();
-    scroll.on_layout(move |l| {
-        let (prev_off, prev_max) = last.get();
-        let (off, max) = (l.offset.1, l.max.1);
-        last.set((off, max));
-        if s.jump.get_untracked() {
-            s.jump.set(false);
-            scroll.scroll_to((0.0, max));
-            last.set((max, max));
-            return true;
+    let st = app.s;
+    let messages = move || {
+        let running = status_of(st, pane) == Some(SessionStatus::Running);
+        pane.transcript
+            .with(|t| chat_parts::display_messages(t.items(), running))
+    };
+    let status = move || {
+        if pane.transcript.with(|t| t.header().last_error.is_some()) {
+            StreamStatus::Error
+        } else if status_of(st, pane) == Some(SessionStatus::Running) {
+            StreamStatus::Streaming
+        } else {
+            StreamStatus::Ready
         }
-        if max > prev_max + 0.5 && prev_off >= prev_max - 8.0 && off < max - 0.5 {
-            scroll.scroll_to((0.0, max));
-            last.set((max, max));
-            return true;
-        }
-        if off <= 0.0 && prev_off > 0.0 {
-            load_older(&hook, pane);
-        }
-        false
-    });
-    let more = app.clone();
-    let items_cx = cx;
-    let main = column(0.0)
-        .flex_grow(1.0)
-        .min_width(0.0)
-        .height(pct(100.0))
-        .child(
-            div().flex_grow(1.0).min_height(0.0).overflow_y(Overflow::Scroll).track_scroll(&scroll).child(centred(
-                column(0.0)
-                    .padding_x(20.0)
-                    .padding_top(16.0)
-                    .padding_bottom(24.0)
-                    .child(show(
-                        move || !s.older_done.get() && s.transcript.with(|t| t.first_seq().is_some_and(|f| f > 1)),
-                        move || {
-                            let a = more.clone();
-                            row(8.0).justify_content(Justify::Center).child(
-                                button(ButtonVariant::Ghost, ButtonSize::Sm)
-                                    .child(text_bound(move || {
-                                        if s.loading_older.get() { "Loading…" } else { "Load earlier messages" }.to_owned()
-                                    }))
-                                    .on_click(move |_| load_older(&a, pane)),
-                            )
-                        },
-                    ))
-                    .child(show(
-                        move || s.loaded.get() && s.transcript.with(|t| t.items().is_empty()),
-                        move || {
-                            column(6.0)
-                                .align_items(Align::Center)
-                                .padding_top(80.0)
-                                .child(icon(Icon::MessageCircleDashed).size(28.0).text_color(theme().muted_foreground))
-                                .child(text("No messages yet").font_weight(500))
-                                .child(text("Ask Claude something below.").text_size(13.0).text_color(theme().muted_foreground))
-                        },
-                    ))
-                    .child(each(
-                        move || {
-                            s.transcript.with(|t| {
-                                let items = t.items();
-                                rows(message_actions::plan(items), t.header().status == Some(SessionStatus::Running)).into_iter().enumerate().collect()
-                            })
-                        },
-                        |(i, _): &(usize, Row)| *i,
-                        move |r| {
-                            let cx = items_cx.clone();
-                            let key = r.key();
-                            dynamic_view(move || r.item().1, move |row: &Row| match row {
-                                Row::One(shown) => message_actions::with_actions(&cx.app, cx.pane, item_view(&cx, &format!("{key}"), &shown.0, false), shown.1.as_ref()),
-                                Row::Steps { items, live, latest_thought } => steps_view(&cx, &format!("{key}"), items, *live, *latest_thought),
-                            })
-                        },
-                    )),
-            )),
-        )
-        .child(centred(column(8.0).padding_x(20.0).padding_bottom(14.0).child(composer(app.clone(), pane))));
-    // Room for the details beside a readable conversation: a narrow pane keeps the conversation.
-    let roomy = Signal::new(true);
-    // The right panel, when open: the session's details (when there is room), or one of its background agents.
-    let right = dynamic_view(
-        move || ((s.details.get() && roomy.get()) || s.agent_open.with(Option::is_some)).then(|| s.agent_open.get()),
-        move |open: &Option<Option<String>>| match open {
-            Some(Some(tool_id)) => agent_pane(app.clone(), pane, tool_id.clone()),
-            Some(None) => session_details(app.clone(), pane),
-            None => div().into_element(),
-        },
+    };
+    let error = move || {
+        pane.transcript
+            .with(|t| t.header().last_error.as_ref().map(|(_, m)| m.clone()))
+    };
+    let title = move || open_session_info(st, pane).map(|(x, _)| x.title);
+    let host = move || {
+        pane.open
+            .with(|o| o.as_ref().map(|(h, _)| h.clone()).unwrap_or_default())
+    };
+    let (
+        send_app,
+        queue_app,
+        stop_app,
+        allow_app,
+        deny_app,
+        mode_app,
+        pick_app,
+        side_app,
+        older_app,
+        banner_app,
+    ) = (
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
     );
-    row(0.0)
-        .size(pct(100.0))
-        .align_items(Align::Stretch)
-        .background(t.background)
-        .on_measured(move |p| {
-            let fits = p.bounds.width >= crate::session_details::WIDTH + MAIN_MIN;
-            if roomy.get_untracked() != fits {
-                roomy.set(fits);
+    let send = move |p: BlockPrompt| {
+        let text = p.text.trim().to_owned();
+        let images: Vec<_> = pane
+            .attached
+            .get_untracked()
+            .into_iter()
+            .map(|a| a.input)
+            .collect();
+        let Some((host, session)) = pane.open.get_untracked() else {
+            return false;
+        };
+        if text.is_empty() && images.is_empty() {
+            return false;
+        }
+        send_prompt(
+            &send_app,
+            Undelivered {
+                host,
+                session,
+                text,
+                images,
+                error: String::new(),
+            },
+        );
+        pane.attached.set(Vec::new());
+        true
+    };
+    let enqueue = send.clone();
+    let retry_app = app.clone();
+    let actions = BlockChatActions::default()
+        .on_send(send)
+        // The host queues a prompt sent during a turn and shows it in the live queue.
+        .on_enqueue(enqueue)
+        .regenerate(Some(Callback::new(move |answer: Option<String>| {
+            let Some((host, session)) = pane.open.get_untracked() else { return };
+            let thread = messages();
+            let prompt = match answer {
+                Some(id) => thread.windows(2).find_map(|pair| match pair {
+                    [prompt, reply] if reply.id == id => Some(prompt),
+                    _ => None,
+                }),
+                None => thread.iter().rev().find(|m| m.role == chatcn::Role::User),
+            };
+            // Retry only text prompts. A transcript image ID is not an upload.
+            if let Some(prompt) = prompt.filter(|m| m.role == chatcn::Role::User && m.parts.len() == 1) {
+                send_prompt(&retry_app, Undelivered {
+                    host, session, text: chat_parts::display_text(prompt), images: Vec::new(), error: String::new(),
+                });
+            }
+        })))
+        .on_edit(move |(id, _): (String, String)| {
+            if let Some(prompt) = messages().iter().find(|m| m.id == id && m.role == chatcn::Role::User) {
+                pane.composer.set(chat_parts::display_text(prompt));
             }
         })
-        .child(main)
-        .child(right)
-        .into_element()
-}
-
-/// `pane`'s session's status: the transcript's, else the session list's. Tracks both.
-pub(crate) fn status_of(s: State, pane: Pane) -> Option<SessionStatus> {
-    pane.transcript.with(|t| t.header().status).or_else(|| open_session_info(s, pane).map(|(x, _)| x.status))
-}
-
-/// `pane`'s session's entry in the host lists, and its project. Tracks both.
-pub(crate) fn open_session_info(s: State, pane: Pane) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
-    let (host, id) = pane.open.get()?;
-    s.hosts.with(|hs| find_session(hs, &host, &id))
-}
-
-// ── composer ─────────────────────────────────────────────────────────────────
-
-/// ⌘V.
-fn is_paste(e: &KeyEvent) -> bool {
-    e.modifiers.command && !e.modifiers.shift && matches!(&e.key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
-}
-
-/// Attaches the clipboard's image, if it holds one; `true` when it did (the paste is then taken).
-fn paste_image(app: &App, pane: Pane) -> bool {
-    match attach_images::clipboard_png() {
-        Ok(Some(png)) => {
-            add_image(pane, &app.next_image, &png);
-            true
-        }
-        Ok(None) => false,
-        Err(e) => {
-            fail(e);
-            false
-        }
-    }
-}
-
-/// Adds image `bytes` to the composer, or says why not.
-pub(crate) fn add_image(s: Pane, next: &Cell<u64>, bytes: &[u8]) {
-    let id = next.get();
-    next.set(id.wrapping_add(1));
-    match attach_images::attach(bytes, s.attached.with_untracked(Vec::len), id) {
-        Ok(a) => s.attached.update(|v| v.push(a)),
-        Err(e) => {
-            toast(Toast::new(ToastKind::Warning, "Image not attached").description(e));
-        }
-    }
-}
-
-/// Opens the file chooser on its own thread; what it reads comes back through `app.picked`.
-fn pick_images(app: &App) {
-    let picked = app.picked.clone();
-    let spawned = std::thread::Builder::new().name("image-picker".to_owned()).spawn(move || {
-        // The window closed: nothing to attach to.
-        let _ = picked.send(attach_images::pick_files());
-    });
-    if let Err(e) = spawned {
-        fail(format!("Could not open the file chooser: {e}"));
-    }
-}
-
-/// The composer's images, each with a remove button.
-fn attachment_tray(s: Pane) -> Element {
-    row(8.0)
-        .flex_wrap(true)
-        .child(each(
-            move || s.attached.get(),
-            |a: &Attached| a.id,
-            move |r| {
-                dynamic_view(move || r.item(), move |a: &Attached| {
-                    let id = a.id;
-                    row(2.0)
-                        .align_items(Align::Start)
-                        .child(picture(&a.thumb, 64.0))
-                        .child(button(ButtonVariant::Ghost, ButtonSize::IconXs).child(icon(Icon::CircleX).size(14.0)).on_click(move |_| {
-                            s.attached.update(|v| v.retain(|x| x.id != id));
-                        }))
-                })
+        .stop(Some(Callback::new(move |()| {
+            send_open(&stop_app, pane, |session| Request::Interrupt { session })
+        })))
+        .approve(Some(Callback::new(
+            move |(id, scope): (String, ApprovalScope)| {
+                let decision = if scope == ApprovalScope::Always {
+                    PermissionDecision::AllowAlways
+                } else {
+                    PermissionDecision::Allow
+                };
+                send_open(&allow_app, pane, |session| Request::AnswerPermission {
+                    session,
+                    request_id: RequestId(id),
+                    decision,
+                });
             },
-        ))
+        )))
+        .deny(Some(Callback::new(
+            move |(id, why): (String, Option<String>)| {
+                let message = why.unwrap_or_else(|| "The user denied this in cove.".to_owned());
+                send_open(&deny_app, pane, |session| Request::AnswerPermission {
+                    session,
+                    request_id: RequestId(id),
+                    decision: PermissionDecision::Deny { message },
+                });
+            },
+        )));
+    let modes: Vec<PermissionModeOption> = present::MODES
+        .iter()
+        .map(|(_, v, label)| PermissionModeOption::new(*v, *label, mode_icon(v)))
+        .collect();
+    let mode = gui::Bind::value(move || present::mode_value(open_mode(st, pane)).to_owned())
+        .on_change(move |v: String| {
+            if let Some(mode) = present::mode_of(&v) {
+                set_open_mode(&mode_app, pane, mode);
+            }
+        });
+    let queue = gui::Bind::value(move || {
+        pane.live.with(|l| {
+            l.queue
+                .iter()
+                .map(|q| QueuedMessage::new(q.id.clone(), q.text.clone()))
+                .collect::<Vec<_>>()
+        })
+    })
+    .on_change(move |next: Vec<QueuedMessage>| edit_queue(&queue_app, pane, &next));
+    let side_open =
+        gui::Bind::value(move || pane.details.get() || pane.agent_open.with(Option::is_some))
+            .on_change(move |open: bool| {
+                gui::batch(|| {
+                    if !open {
+                        pane.agent_open.set(None);
+                    }
+                    pane.details.set(open);
+                });
+            });
+    let side: BlockSlot = Rc::new(move || {
+        let a = side_app.clone();
+        dynamic_view(
+            move || pane.agent_open.get(),
+            move |open: &Option<String>| match open {
+                Some(tool_id) => agent_pane(a.clone(), pane, tool_id.clone()),
+                None => session_details(a.clone(), pane),
+            },
+        )
         .into_element()
-}
-
-fn composer(app: App, pane: Pane) -> Element {
-    let (st, s) = (app.s, pane);
-    let stop = app.clone();
-    let stop_button = app.clone();
-    let paste = app.clone();
-    let retry = app.clone();
-    let attach = app.clone();
-    column(8.0)
-        .child(show(
-            move || st.undelivered.with(|u| u.as_ref().is_some_and(|u| s.open.with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone()))))),
-            move || undelivered_banner(&retry),
-        ))
-        .child(
-            prompt_input(
-                PromptInputProps::default()
-                    // Prompts sent during a running turn queue on the host, so the composer always sends; Stop is
-                    // its own button beside Send.
-                    .status(SendStatus::Idle)
-                    .placeholder("Message Claude…".to_owned())
-                    .has_content(move || !s.attached.with(Vec::is_empty))
-                    .on_submit(move |p: PromptSubmit| {
-                        let text = p.text.trim().to_owned();
-                        let images: Vec<_> = s.attached.get_untracked().into_iter().map(|a| a.input).collect();
-                        if text.is_empty() && images.is_empty() {
-                            return;
-                        }
-                        let Some((host, session)) = s.open.get_untracked() else { return };
-                        send_prompt(&app, Undelivered { host, session, text, images, error: String::new() });
-                        gui::batch(|| {
-                            s.composer.set(String::new());
-                            s.attached.set(Vec::new());
-                        });
-                    })
-                    .on_stop(move || send_open(&stop, pane, |session| Request::Interrupt { session })),
-            )
-            .model(s.composer)
-            .attachments(move || !s.attached.with(Vec::is_empty), move || attachment_tray(s))
-            .tools(move || {
-                let a = attach.clone();
-                let (mode_app, model_app, effort_app) = (attach.clone(), attach.clone(), attach.clone());
-                // The composer sets a text cursor that its children inherit; its controls point.
-                row(2.0)
-                    .cursor(Cursor::Pointer)
-                    .child(tooltip(
-                        button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                            .named("attach-images")
-                            .child(icon(Icon::Paperclip).size(16.0))
-                            .on_click(move |_| pick_images(&a)),
-                        text("Attach images (or paste one with ⌘V)"),
-                    ))
-                    .child(setting_select(
-                        "Permission mode",
-                        present::MODES.iter().map(|(_, v, label)| (*v, *label)).collect(),
-                        move || present::mode_value(open_info(st, pane).map(|x| x.mode).unwrap_or_default()).to_owned(),
-                        move |v| {
-                            if let Some(mode) = present::mode_of(v) {
-                                set_open_mode(&mode_app, pane, mode);
+    });
+    let older: BlockSlot = Rc::new(move || {
+        let a = older_app.clone();
+        show(
+            move || {
+                !pane.older_done.get()
+                    && pane
+                        .transcript
+                        .with(|t| t.first_seq().is_some_and(|f| f > 1))
+            },
+            move || {
+                let a = a.clone();
+                row(8.0).justify_content(Justify::Center).child(
+                    button(ButtonVariant::Ghost, ButtonSize::Sm)
+                        .child(text_bound(move || {
+                            if pane.loading_older.get() {
+                                "Loading…"
+                            } else {
+                                "Load earlier messages"
                             }
-                        },
-                    ))
+                            .to_owned()
+                        }))
+                        .on_click(move |_| load_older(&a, pane)),
+                )
+            },
+        )
+        .into_element()
+    });
+    let banner: BlockSlot = Rc::new(move || {
+        let retry = banner_app.clone();
+        let (model_app, effort_app) = (banner_app.clone(), banner_app.clone());
+        column(8.0)
+            .child(row(6.0)
                     .child(setting_select(
                         "Model",
                         present::MODELS.to_vec(),
@@ -415,32 +405,252 @@ fn composer(app: App, pane: Pane) -> Element {
                             }
                         },
                     ))
-            })
-            .actions(move || {
-                let a = stop_button.clone();
-                row(4.0)
-                    .cursor(Cursor::Pointer)
-                    .child(show(
-                        move || status_of(st, pane) == Some(SessionStatus::Running),
-                        move || {
-                            let a = a.clone();
-                            tooltip(
-                                button(ButtonVariant::Outline, ButtonSize::IconSm)
-                                    .named("stop")
-                                    .child(icon(Icon::Square).size(12.0))
-                                    .on_click(move |_| send_open(&a, pane, |session| Request::Interrupt { session })),
-                                text("Stop"),
-                            )
-                        },
-                    ))
-                    .child(prompt_input_submit())
-            })
-            .editor(PromptEditor::default().keys(move |_, e| is_paste(e) && paste_image(&paste, pane))),
+            )
+            .child(show(
+                move || {
+                    st.undelivered.with(|u| {
+                        u.as_ref().is_some_and(|u| {
+                            pane.open
+                                .with(|o| o.as_ref() == Some(&(u.host.clone(), u.session.clone())))
+                        })
+                    })
+                },
+                move || undelivered_banner(&retry),
+            ))
+            .child(show(
+                move || !pane.attached.with(Vec::is_empty),
+                move || attachment_tray(pane),
+            ))
+            .into_element()
+    });
+    let details: BlockSlot = Rc::new(move || {
+        tooltip(
+            button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                .named("session-details")
+                .child(icon(Icon::PanelLeft).size(16.0))
+                .on_click(move |_| pane.details.update(|d| *d = !*d)),
+            text("Session details"),
         )
+        .into_element()
+    });
+    coding_agent(
+        CodingAgentProps::default()
+            .messages(messages)
+            .status(status)
+            .error(error)
+            .title(title)
+            .branch(move || pane.live.with(|l| l.branch.clone().unwrap_or_default()))
+            .model(move || pane.live.with(|l| l.model.clone().unwrap_or_default()))
+            .context(move || {
+                pane.live.with(|l| {
+                    let c = l.context?;
+                    let mut meter = ContextMeterProps::new(c.window?, Vec::new());
+                    meter.used = Some(c.used);
+                    Some(meter)
+                })
+            })
+            .workspace(move || CodingWorkspace {
+                files: pane.live.with(|l| {
+                    l.changes.as_ref().map(|files| {
+                        files
+                            .iter()
+                            .flat_map(|f| parse_patch(&f.patch, false))
+                            .map(|d| (d.changed(), d))
+                            .collect()
+                    })
+                }),
+                ..CodingWorkspace::default()
+            })
+            .queue(queue)
+            .steer(false)
+            .mode_while_busy(true)
+            .permission_modes(modes)
+            .permission_mode(mode)
+            .attachments(true)
+            .on_pick_files(move |_| pick_images(&pick_app))
+            .draft(pane.composer)
+            .message_parts(renderers::data_parts(host, actions.regenerate.clone()))
+            .actions(actions)
+            .header_actions(Some(details))
+            .before_thread(Some(older))
+            .banner(Some(banner))
+            .side_panel(Some(side))
+            .side_panel_open(side_open)
+            .tool_renderers(Some(renderers::renderers(&app, pane)))
+            .placeholder("Message Claude…".to_owned())
+            .queue_placeholder("Queue a message for after this turn…".to_owned())
+            .empty_title("No messages yet".to_owned())
+            .empty_description("Ask Claude something below.".to_owned())
+            .full_height(true),
+    )
+}
+
+/// The glyph of a permission mode in the picker.
+fn mode_icon(mode: &str) -> Icon {
+    match mode {
+        "plan" => Icon::ListChecks,
+        "acceptEdits" => Icon::Pencil,
+        "bypassPermissions" => Icon::ShieldAlert,
+        _ => Icon::Eye,
+    }
+}
+
+/// `pane`'s session's status: the transcript's, else the session list's. Tracks both.
+pub(crate) fn status_of(s: State, pane: Pane) -> Option<SessionStatus> {
+    pane.transcript
+        .with(|t| t.header().status)
+        .or_else(|| open_session_info(s, pane).map(|(x, _)| x.status))
+}
+
+/// `pane`'s session's entry in the host lists, and its project. Tracks both.
+pub(crate) fn open_session_info(
+    s: State,
+    pane: Pane,
+) -> Option<(cove_proto::SessionInfo, cove_proto::Project)> {
+    let (host, id) = pane.open.get()?;
+    s.hosts.with(|hs| find_session(hs, &host, &id))
+}
+
+// ── composer ─────────────────────────────────────────────────────────────────
+
+/// Adds image `bytes` to the composer, or says why not.
+pub(crate) fn add_image(s: Pane, next: &Cell<u64>, bytes: &[u8]) {
+    let id = next.get();
+    next.set(id.wrapping_add(1));
+    match attach_images::attach(bytes, s.attached.with_untracked(Vec::len), id) {
+        Ok(a) => s.attached.update(|v| v.push(a)),
+        Err(e) => {
+            toast(Toast::new(ToastKind::Warning, "Image not attached").description(e));
+        }
+    }
+}
+
+/// Opens the file chooser on its own thread; what it reads comes back through `app.picked`.
+fn pick_images(app: &App) {
+    let picked = app.picked.clone();
+    let spawned = std::thread::Builder::new()
+        .name("image-picker".to_owned())
+        .spawn(move || {
+            // The window closed: nothing to attach to.
+            let _ = picked.send(attach_images::pick_files());
+        });
+    if let Err(e) = spawned {
+        fail(format!("Could not open the file chooser: {e}"));
+    }
+}
+
+/// The composer's images, each with a remove button.
+fn attachment_tray(s: Pane) -> Element {
+    row(8.0)
+        .flex_wrap(true)
+        .child(each(
+            move || s.attached.get(),
+            |a: &Attached| a.id,
+            move |r| {
+                dynamic_view(
+                    move || r.item(),
+                    move |a: &Attached| {
+                        let id = a.id;
+                        row(2.0)
+                            .align_items(Align::Start)
+                            .child(picture(&a.thumb, 64.0))
+                            .child(
+                                button(ButtonVariant::Ghost, ButtonSize::IconXs)
+                                    .child(icon(Icon::CircleX).size(14.0))
+                                    .on_click(move |_| {
+                                        s.attached.update(|v| v.retain(|x| x.id != id));
+                                    }),
+                            )
+                    },
+                )
+            },
+        ))
         .into_element()
 }
 
-/// A borderless composer select over `items` (value, label): shows `value()`, calls `on_change` with the pick.
+/// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with
+/// nothing on screen, so it stays undelivered at once, offered for a retry.
+pub(crate) fn send_prompt(app: &App, p: Undelivered) {
+    let s = app.s;
+    let up = s
+        .hosts
+        .with_untracked(|hs| hs.iter().any(|h| h.name == p.host && h.up));
+    if up {
+        s.undelivered.set(None);
+        send(
+            app,
+            Cmd::Prompt {
+                host: p.host,
+                session: p.session,
+                text: p.text,
+                images: p.images,
+            },
+        );
+    } else {
+        let error = format!("{} is not connected", present::host_label(&p.host));
+        s.undelivered.set(Some(Undelivered { error, ..p }));
+    }
+}
+
+/// The prompt that did not reach its host: its text, why, and a retry that sends it again as it was.
+fn undelivered_banner(app: &App) -> Div {
+    let t = theme();
+    let s = app.s;
+    let a = app.clone();
+    row(10.0)
+        .padding_x(12.0)
+        .padding_y(10.0)
+        .radius(10.0)
+        .border(1.0)
+        .border_color(t.destructive.opacity(0.4))
+        .background(t.destructive.opacity(0.05))
+        .child(
+            icon(Icon::TriangleAlert)
+                .size(16.0)
+                .text_color(t.destructive),
+        )
+        .child(
+            column(2.0)
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .child(
+                    text_bound(move || {
+                        s.undelivered.with(|u| {
+                            u.as_ref()
+                                .map(|u| format!("Not delivered: {}", u.error))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .text_size(13.0)
+                    .font_weight(500)
+                    .text_color(t.destructive),
+                )
+                .child(
+                    text_bound(move || {
+                        s.undelivered
+                            .with(|u| u.as_ref().map(|u| u.text.clone()).unwrap_or_default())
+                    })
+                    .text_size(12.0)
+                    .text_color(t.muted_foreground)
+                    .truncate(true),
+                ),
+        )
+        .child(
+            button(ButtonVariant::Outline, ButtonSize::Xs)
+                .child("Retry")
+                .on_click(move |_| {
+                    if let Some(u) = s.undelivered.get_untracked() {
+                        send_prompt(&a, u);
+                    }
+                }),
+        )
+        .child(
+            button(ButtonVariant::Ghost, ButtonSize::Xs)
+                .child("Dismiss")
+                .on_click(move |_| s.undelivered.set(None)),
+        )
+}
+
 fn setting_select(
     placeholder: &'static str,
     items: Vec<(&'static str, &'static str)>,
@@ -465,56 +675,4 @@ fn setting_select(
     .border(0.0)
     .background(None::<gui::Color>)
     .into_element()
-}
-
-/// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with
-/// nothing on screen, so it stays undelivered at once, offered for a retry.
-pub(crate) fn send_prompt(app: &App, p: Undelivered) {
-    let s = app.s;
-    let up = s.hosts.with_untracked(|hs| hs.iter().any(|h| h.name == p.host && h.up));
-    if up {
-        s.undelivered.set(None);
-        send(app, Cmd::Prompt { host: p.host, session: p.session, text: p.text, images: p.images });
-    } else {
-        let error = format!("{} is not connected", present::host_label(&p.host));
-        s.undelivered.set(Some(Undelivered { error, ..p }));
-    }
-}
-
-/// The prompt that did not reach its host: its text, why, and a retry that sends it again as it was.
-fn undelivered_banner(app: &App) -> Div {
-    let t = theme();
-    let s = app.s;
-    let a = app.clone();
-    row(10.0)
-        .padding_x(12.0)
-        .padding_y(10.0)
-        .radius(10.0)
-        .border(1.0)
-        .border_color(t.destructive.opacity(0.4))
-        .background(t.destructive.opacity(0.05))
-        .child(icon(Icon::TriangleAlert).size(16.0).text_color(t.destructive))
-        .child(
-            column(2.0)
-                .flex_grow(1.0)
-                .min_width(0.0)
-                .child(
-                    text_bound(move || s.undelivered.with(|u| u.as_ref().map(|u| format!("Not delivered: {}", u.error)).unwrap_or_default()))
-                        .text_size(13.0)
-                        .font_weight(500)
-                        .text_color(t.destructive),
-                )
-                .child(
-                    text_bound(move || s.undelivered.with(|u| u.as_ref().map(|u| u.text.clone()).unwrap_or_default()))
-                        .text_size(12.0)
-                        .text_color(t.muted_foreground)
-                        .truncate(true),
-                ),
-        )
-        .child(button(ButtonVariant::Outline, ButtonSize::Xs).child("Retry").on_click(move |_| {
-            if let Some(u) = s.undelivered.get_untracked() {
-                send_prompt(&a, u);
-            }
-        }))
-        .child(button(ButtonVariant::Ghost, ButtonSize::Xs).child("Dismiss").on_click(move |_| s.undelivered.set(None)))
 }

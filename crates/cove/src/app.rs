@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use cove_proto::{
-    ControlPush, Effort, EventKind, ImageInput, PermissionMode, Project, ProjectId, Request, SessionEvent, SessionId, SessionInfo,
-    SessionStatus,
+    ControlPush, Effort, EventKind, ImageInput, PermissionMode, Project, ProjectId, Request, SessionEvent,
+    SessionId, SessionInfo, SessionLive, SessionStatus,
 };
 use gui::component::dynamic_view;
 use gui::mailbox::Sender;
@@ -132,9 +132,8 @@ pub(crate) struct Pane {
     pub(crate) older_done: Signal<bool>,
     /// The session's history has arrived (or came from `App::seen`): until then the transcript shows nothing.
     pub(crate) loaded: Signal<bool>,
-    /// The folds (tool cards, thinking blocks, step groups) the user opened or closed, by item key: `true` is open.
-    /// A fold the user never touched shows its default.
-    pub(crate) expanded: Signal<BTreeMap<String, bool>>,
+    /// Keys of open folds in the agent panel.
+    pub(crate) expanded: Signal<BTreeSet<String>>,
     /// The background agent shown in the right panel, by the `Agent`/`Task` tool call that launched it.
     pub(crate) agent_open: Signal<Option<String>>,
     /// The right panel (the session's details, or the agent `agent_open` names) shows.
@@ -145,6 +144,8 @@ pub(crate) struct Pane {
     pub(crate) attached: Signal<Vec<Attached>>,
     /// Another session opened here: the transcript's next layout scrolls to its end.
     pub(crate) jump: Signal<bool>,
+    /// The open session's live state on its host: queue, model, branch, context use, changes.
+    pub(crate) live: Signal<SessionLive>,
 }
 
 impl Pane {
@@ -157,13 +158,14 @@ impl Pane {
             transcript: Signal::new(Transcript::default()),
             older_done: Signal::new(false),
             loaded: Signal::new(false),
-            expanded: Signal::new(BTreeMap::new()),
+            expanded: Signal::new(BTreeSet::new()),
             agent_open: Signal::new(None),
             details: Signal::new(details),
             loading_older: Signal::new(false),
             composer: Signal::new(String::new()),
             attached: Signal::new(Vec::new()),
             jump: Signal::new(false),
+            live: Signal::new(SessionLive::default()),
         })
     }
 
@@ -179,10 +181,12 @@ impl Pane {
         self.composer.dispose();
         self.attached.dispose();
         self.jump.dispose();
+        self.live.dispose();
     }
 
     fn shows(self, host: &str, session: &SessionId) -> bool {
-        self.open.with_untracked(|o| o.as_ref().is_some_and(|(h, id)| h == host && id == session))
+        self.open
+            .with_untracked(|o| o.as_ref().is_some_and(|(h, id)| h == host && id == session))
     }
 }
 
@@ -193,8 +197,6 @@ pub(crate) struct App {
     remembered_path: Rc<PathBuf>,
     /// Talking to a host on this machine through `COVE_HOST_SOCKET` (no Tailscale).
     pub(crate) local: bool,
-    /// The next composer image's id.
-    pub(crate) next_image: Rc<Cell<u64>>,
     /// Where the image picker, on its own thread, hands the files it read.
     pub(crate) picked: Sender<Result<Vec<Vec<u8>>, String>>,
     /// The transcripts of sessions opened before, by (host, session id): shown at once when one is opened again,
@@ -204,7 +206,10 @@ pub(crate) struct App {
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
 /// `local`: a host's unix socket to use instead of Tailscale; `channel`: which installed app this is.
-pub fn setup(local: Option<PathBuf>, channel: Channel) -> impl FnOnce() -> Element + Clone + 'static {
+pub fn setup(
+    local: Option<PathBuf>,
+    channel: Channel,
+) -> impl FnOnce() -> Element + Clone + 'static {
     move || {
         gui::component::once::component(move || {
             let mut theme = shadcn::Theme::default();
@@ -219,16 +224,41 @@ pub fn setup(local: Option<PathBuf>, channel: Channel) -> impl FnOnce() -> Eleme
 
 /// The state, the mailbox the network thread reports to, and the network thread; reopens the last session.
 fn start(local: Option<PathBuf>, channel: Channel) -> App {
-    let path = state_dir().join(if local.is_some() { "dev-hosts.json" } else { "hosts.json" });
+    let path = state_dir().join(if local.is_some() {
+        "dev-hosts.json"
+    } else {
+        "hosts.json"
+    });
     let remembered = Remembered::load(&path);
-    let tailnet = if local.is_some() { &[][..] } else { &remembered.hosts[..] };
-    let names: Vec<String> = std::iter::once(THIS_MAC.to_owned()).chain(tailnet.iter().cloned()).collect();
-    let last = remembered.last_session.clone().filter(|(h, _)| names.contains(h));
+    let tailnet = if local.is_some() {
+        &[][..]
+    } else {
+        &remembered.hosts[..]
+    };
+    let names: Vec<String> = std::iter::once(THIS_MAC.to_owned())
+        .chain(tailnet.iter().cloned())
+        .collect();
+    let last = remembered
+        .last_session
+        .clone()
+        .filter(|(h, _)| names.contains(h));
     let (layout, first) = Workspace::single();
     let s = State {
         remembered: Signal::new(remembered),
         sign_in: Signal::new(SignIn::Starting(String::new())),
-        hosts: Signal::new(names.iter().map(|n| HostView { name: n.clone(), up: false, pool: String::new(), platform: String::new(), accounts: vec![], projects: vec![] }).collect()),
+        hosts: Signal::new(
+            names
+                .iter()
+                .map(|n| HostView {
+                    name: n.clone(),
+                    up: false,
+                    pool: String::new(),
+                    platform: String::new(),
+                    accounts: vec![],
+                    projects: vec![],
+                })
+                .collect(),
+        ),
         layout: Signal::new(layout),
         panes: Signal::new(BTreeMap::from([(first, Pane::new(first, true))])),
         folded: Signal::new(BTreeSet::new()),
@@ -254,7 +284,9 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
     // Each run sets the next minute's timer; a run made by that timer disposes the previous one with it.
     gui::Effect::new(move || {
         let _ = s.now.get();
-        gui::clock::after(std::time::Duration::from_secs(60), move || s.now.set(now_unix()));
+        gui::clock::after(std::time::Duration::from_secs(60), move || {
+            s.now.set(now_unix())
+        });
     });
     let (tx, rx): (UnboundedSender<Cmd>, UnboundedReceiver<Cmd>) = unbounded_channel();
     let next_image = Rc::new(Cell::new(0));
@@ -271,9 +303,18 @@ fn start(local: Option<PathBuf>, channel: Channel) -> App {
             Err(e) => fail(e),
         })
     };
-    let app = App { s, net: tx, remembered_path: Rc::new(path), local: local.is_some(), next_image, picked, seen: Rc::default() };
+    let app = App {
+        s,
+        net: tx,
+        remembered_path: Rc::new(path),
+        local: local.is_some(),
+        picked,
+        seen: Rc::default(),
+    };
     let opener = app.clone();
-    let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| open_session(&opener, host, session));
+    let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| {
+        open_session(&opener, host, session)
+    });
     let handler = app.clone();
     let mail = gui::mailbox(move |n: Note| on_note(&handler, &clicks, n));
     crate::net::start(local, channel, names, rx, move |n| {
@@ -301,7 +342,12 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             h.pool.clear();
             h.accounts.clear();
         }),
-        Note::Pool { host, label, platform, accounts } => with_host(s, &host, |h| {
+        Note::Pool {
+            host,
+            label,
+            platform,
+            accounts,
+        } => with_host(s, &host, |h| {
             h.pool = label;
             h.platform = platform;
             h.accounts = accounts;
@@ -311,19 +357,33 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             h.projects = projects
                 .into_iter()
                 .map(|p| {
-                    let sessions = old.iter().find(|o| o.project.id == p.id).map(|o| o.sessions.clone()).unwrap_or_default();
-                    ProjectView { project: p, sessions }
+                    let sessions = old
+                        .iter()
+                        .find(|o| o.project.id == p.id)
+                        .map(|o| o.sessions.clone())
+                        .unwrap_or_default();
+                    ProjectView {
+                        project: p,
+                        sessions,
+                    }
                 })
                 .collect();
         }),
-        Note::Sessions { host, project, sessions } => {
+        Note::Sessions {
+            host,
+            project,
+            sessions,
+        } => {
             relist_if_unknown(app, &host, &project);
             s.statuses.update(|m| {
                 for x in &sessions {
                     m.entry((host.clone(), x.id.0.clone())).or_insert(x.status);
                 }
             });
-            let wanted = s.reopen.get_untracked().filter(|(h, id)| *h == host && sessions.iter().any(|x| x.id == *id));
+            let wanted = s
+                .reopen
+                .get_untracked()
+                .filter(|(h, id)| *h == host && sessions.iter().any(|x| x.id == *id));
             with_host(s, &host, |h| {
                 if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
                     p.sessions = sessions;
@@ -340,14 +400,32 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 forget_last(app);
             }
         }
-        Note::Undelivered { host, session, text, images, error } => {
-            s.undelivered.set(Some(Undelivered { host, session, text, images, error }));
+        Note::Undelivered {
+            host,
+            session,
+            text,
+            images,
+            error,
+        } => {
+            s.undelivered.set(Some(Undelivered {
+                host,
+                session,
+                text,
+                images,
+                error,
+            }));
         }
         Note::ProjectDeleted { host, project } => {
             let mut gone = Vec::new();
             with_host(s, &host, |h| {
                 if let Some(i) = h.projects.iter().position(|p| p.project.id == project) {
-                    gone = h.projects.remove(i).sessions.into_iter().map(|x| x.id).collect();
+                    gone = h
+                        .projects
+                        .remove(i)
+                        .sessions
+                        .into_iter()
+                        .map(|x| x.id)
+                        .collect();
                 }
             });
             for id in &gone {
@@ -355,7 +433,11 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                     clear_pane(app, pane);
                 }
             }
-            if s.remembered.with_untracked(|r| r.last_session.as_ref().is_some_and(|(h, id)| *h == host && gone.contains(id))) {
+            if s.remembered.with_untracked(|r| {
+                r.last_session
+                    .as_ref()
+                    .is_some_and(|(h, id)| *h == host && gone.contains(id))
+            }) {
                 forget_last(app);
             }
         }
@@ -366,7 +448,8 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             status_changed(app, clicks, &host, &push);
         }
         Note::ProjectCreated { host, .. }
-            if !s.pf_open.get_untracked() || s.form_host.get_untracked().as_deref() != Some(host.as_str()) => {}
+            if !s.pf_open.get_untracked()
+                || s.form_host.get_untracked().as_deref() != Some(host.as_str()) => {}
         Note::ProjectCreated { error: Some(e), .. } => s.pf_error.set(Some(e)),
         Note::ProjectCreated { error: None, .. } => gui::batch(|| {
             s.pf_open.set(false);
@@ -377,7 +460,10 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         Note::SessionCreated { host, session } => {
             let id = session.id.clone();
             with_host(s, &host, |h| {
-                if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == session.project_id)
+                if let Some(p) = h
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.project.id == session.project_id)
                     && !p.sessions.iter().any(|x| x.id == session.id)
                 {
                     p.sessions.insert(0, session);
@@ -388,13 +474,26 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         Note::Mode { host, session, mode } => store_info(s, &host, &session, |x| x.mode = mode),
         Note::Model { host, session, model } => store_info(s, &host, &session, |x| x.model = model),
         Note::Effort { host, session, effort } => store_info(s, &host, &session, |x| x.effort = effort),
+        Note::Live {
+            host,
+            session,
+            live,
+        } => {
+            if let Some(pane) = pane_showing(s, &host, &session) {
+                pane.live.set(live);
+            }
+        }
         Note::Event { host, ev } => {
             if let Some(pane) = pane_showing(s, &host, &ev.session) {
                 fetch_images(app, &host, std::slice::from_ref(&ev));
                 pane.transcript.update(|t| t.apply(ev));
             }
         }
-        Note::Opened { host, session, events } => {
+        Note::Opened {
+            host,
+            session,
+            events,
+        } => {
             if let Some(pane) = pane_showing(s, &host, &session) {
                 fetch_images(app, &host, &events);
                 let mut t = Transcript::default();
@@ -407,7 +506,11 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 });
             }
         }
-        Note::Older { host, session, events } => {
+        Note::Older {
+            host,
+            session,
+            events,
+        } => {
             if let Some(pane) = pane_showing(s, &host, &session) {
                 fetch_images(app, &host, &events);
                 gui::batch(|| {
@@ -445,14 +548,23 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             s.hosts.update(|hs| {
                 for name in &hosts {
                     if !hs.iter().any(|h| h.name == *name) {
-                        hs.push(HostView { name: name.clone(), up: false, pool: String::new(), platform: String::new(), accounts: vec![], projects: vec![] });
+                        hs.push(HostView {
+                            name: name.clone(),
+                            up: false,
+                            pool: String::new(),
+                            platform: String::new(),
+                            accounts: vec![],
+                            projects: vec![],
+                        });
                     }
                 }
             });
             s.discovered.set(hosts.into_iter().collect());
         }),
         Note::Failed(message) => fail(message),
-        Note::Synced(message) => { toast(Toast::new(ToastKind::Success, message)); }
+        Note::Synced(message) => {
+            toast(Toast::new(ToastKind::Success, message));
+        }
     }
 }
 
@@ -465,29 +577,52 @@ pub(crate) fn fail(message: impl Into<String>) {
 /// brings the project and its sessions.
 fn relist_if_unknown(app: &App, host: &str, project: &ProjectId) {
     let known = app.s.hosts.with_untracked(|hs| {
-        hs.iter().filter(|h| h.name == host).flat_map(|h| &h.projects).any(|p| p.project.id == *project)
+        hs.iter()
+            .filter(|h| h.name == host)
+            .flat_map(|h| &h.projects)
+            .any(|p| p.project.id == *project)
     });
     if !known {
-        send(app, Cmd::Refresh { host: host.to_owned() });
+        send(
+            app,
+            Cmd::Refresh {
+                host: host.to_owned(),
+            },
+        );
     }
 }
 
 /// A session's status changed: the sidebar shows it, and a notification tells of it when the rules say so.
 fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
     let s = app.s;
-    let ControlPush::StatusChanged { session, title, status, .. } = push else { return };
+    let ControlPush::StatusChanged {
+        session,
+        title,
+        status,
+        ..
+    } = push
+    else {
+        return;
+    };
     with_host(s, host, |h| {
-        if let Some(x) = h.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|x| x.id == *session) {
+        if let Some(x) = h
+            .projects
+            .iter_mut()
+            .flat_map(|p| p.sessions.iter_mut())
+            .find(|x| x.id == *session)
+        {
             x.title.clone_from(title);
             x.status = *status;
         }
     });
     let mut prev = None;
-    s.statuses.update(|m| prev = m.insert((host.to_owned(), session.0.clone()), *status));
+    s.statuses
+        .update(|m| prev = m.insert((host.to_owned(), session.0.clone()), *status));
     tracing::debug!(%host, session = %session.0, ?prev, ?status, "session status changed");
     let visible = pane_showing(s, host, session).map(|_| session.clone());
-    let Some(note) = prev.and_then(|p| notify_rules::decide(p, push, visible.as_ref(), gui::interact::window_active()))
-    else {
+    let Some(note) = prev.and_then(|p| {
+        notify_rules::decide(p, push, visible.as_ref(), gui::interact::window_active())
+    }) else {
         return;
     };
     let (clicks, host, session) = (clicks.clone(), host.to_owned(), note.session.clone());
@@ -503,7 +638,9 @@ fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
 /// Asks for the images of user messages among `events` that are not loaded or loading.
 fn fetch_images(app: &App, host: &str, events: &[SessionEvent]) {
     for ev in events {
-        let EventKind::UserPrompt { images, .. } = &ev.kind else { continue };
+        let EventKind::UserPrompt { images, .. } = &ev.kind else {
+            continue;
+        };
         for id in images {
             let mut wanted = false;
             app.s.images.update(|m| {
@@ -513,7 +650,14 @@ fn fetch_images(app: &App, host: &str, events: &[SessionEvent]) {
                 }
             });
             if wanted {
-                send(app, Cmd::GetImage { host: host.to_owned(), session: ev.session.clone(), image: id.clone() });
+                send(
+                    app,
+                    Cmd::GetImage {
+                        host: host.to_owned(),
+                        session: ev.session.clone(),
+                        image: id.clone(),
+                    },
+                );
             }
         }
     }
@@ -530,7 +674,12 @@ fn with_host(s: State, host: &str, f: impl FnOnce(&mut HostView)) {
 /// The open pane that shows `session` of `host`; a session shows in one pane at most.
 fn pane_showing(s: State, host: &str, session: &SessionId) -> Option<Pane> {
     let open = s.layout.with_untracked(Workspace::panes);
-    s.panes.with_untracked(|m| open.iter().filter_map(|id| m.get(id)).copied().find(|p| p.shows(host, session)))
+    s.panes.with_untracked(|m| {
+        open.iter()
+            .filter_map(|id| m.get(id))
+            .copied()
+            .find(|p| p.shows(host, session))
+    })
 }
 
 /// The focused pane. Tracks `layout` and `panes`.
@@ -550,7 +699,9 @@ pub(crate) fn focused_session(s: State) -> Option<(String, SessionId)> {
 
 /// How layout changes size the panes, as Settings says.
 fn options(s: State) -> Options {
-    Options { autobalance: s.remembered.with_untracked(|r| r.panes.autobalance) }
+    Options {
+        autobalance: s.remembered.with_untracked(|r| r.panes.autobalance),
+    }
 }
 
 /// Changes the layout with `f`, then lets go of the closed panes that can no longer come back.
@@ -560,10 +711,14 @@ pub(crate) fn change_layout(app: &App, f: impl FnOnce(&mut Workspace, Options)) 
     s.layout.update(|w| f(w, o));
     let (open, closed) = s.layout.with_untracked(|w| (w.panes(), w.closed()));
     let gone: Vec<Pane> = s.panes.with_untracked(|m| {
-        m.values().filter(|p| !open.contains(&p.id) && !closed.contains(&p.id)).copied().collect()
+        m.values()
+            .filter(|p| !open.contains(&p.id) && !closed.contains(&p.id))
+            .copied()
+            .collect()
     });
     if !gone.is_empty() {
-        s.panes.update(|m| m.retain(|id, _| open.contains(id) || closed.contains(id)));
+        s.panes
+            .update(|m| m.retain(|id, _| open.contains(id) || closed.contains(id)));
         for p in gone {
             p.dispose();
         }
@@ -598,7 +753,8 @@ pub(crate) fn reopen_pane(app: &App) {
     let mut id = None;
     change_layout(app, |w, o| id = w.reopen(o));
     let pane = id.and_then(|id| app.s.panes.with_untracked(|m| m.get(&id).copied()));
-    if let Some((pane, (host, session))) = pane.and_then(|p| p.open.get_untracked().map(|o| (p, o))) {
+    if let Some((pane, (host, session))) = pane.and_then(|p| p.open.get_untracked().map(|o| (p, o)))
+    {
         pane.jump.set(true);
         send(app, Cmd::Open { host, session });
     }
@@ -606,7 +762,10 @@ pub(crate) fn reopen_pane(app: &App) {
 
 fn stop_streaming(app: &App, pane: Pane) {
     if let Some((host, session)) = pane.open.get_untracked() {
-        app.seen.borrow_mut().insert((host.clone(), session.0.clone()), pane.transcript.get_untracked());
+        app.seen.borrow_mut().insert(
+            (host.clone(), session.0.clone()),
+            pane.transcript.get_untracked(),
+        );
         send(app, Cmd::Close { host, session });
     }
 }
@@ -630,14 +789,26 @@ pub(crate) fn send(app: &App, cmd: Cmd) {
 /// Sends a request about `pane`'s session, built from its id.
 pub(crate) fn send_open(app: &App, pane: Pane, req: impl FnOnce(SessionId) -> Request) {
     if let Some((host, session)) = pane.open.get_untracked() {
-        send(app, Cmd::Send { host, req: req(session) });
+        send(
+            app,
+            Cmd::Send {
+                host,
+                req: req(session),
+            },
+        );
     }
 }
 
 pub(crate) fn save_remembered(app: &App) {
-    let saved = app.s.remembered.with_untracked(|r| r.save(&app.remembered_path));
+    let saved = app
+        .s
+        .remembered
+        .with_untracked(|r| r.save(&app.remembered_path));
     if let Err(e) = saved {
-        fail(format!("Could not save {}: {e}", app.remembered_path.display()));
+        fail(format!(
+            "Could not save {}: {e}",
+            app.remembered_path.display()
+        ));
     }
 }
 
@@ -648,10 +819,21 @@ pub(crate) fn archive_session(app: &App, host: String, session: SessionId) {
     if let Some(pane) = pane_showing(s, &host, &session) {
         clear_pane(app, pane);
     }
-    if s.remembered.with_untracked(|r| r.last_session.as_ref() == Some(&key)) {
+    if s.remembered
+        .with_untracked(|r| r.last_session.as_ref() == Some(&key))
+    {
         forget_last(app);
     }
-    send(app, Cmd::Send { host, req: Request::ArchiveSession { session, archived: true } });
+    send(
+        app,
+        Cmd::Send {
+            host,
+            req: Request::ArchiveSession {
+                session,
+                archived: true,
+            },
+        },
+    );
 }
 
 /// Shows `session` of `host`: focuses the pane that already shows it, else opens it in the focused pane (a new
@@ -667,7 +849,9 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
         Some(p) => p,
         None => {
             split_pane(app, None, cove_layout::Side::Right);
-            let Some(p) = focused_untracked(s) else { return };
+            let Some(p) = focused_untracked(s) else {
+                return;
+            };
             p.details.set(true);
             p
         }
@@ -680,18 +864,24 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
     let s = app.s;
     // Keep the session being left, and show the one being opened as it was last seen.
     stop_streaming(app, pane);
-    let cached = app.seen.borrow().get(&(host.clone(), session.0.clone())).cloned();
+    let cached = app
+        .seen
+        .borrow()
+        .get(&(host.clone(), session.0.clone()))
+        .cloned();
     gui::batch(|| {
         pane.loaded.set(cached.is_some());
-        pane.expanded.update(BTreeMap::clear);
+        pane.expanded.update(BTreeSet::clear);
         pane.agent_open.set(None);
         pane.transcript.update(|t| *t = cached.unwrap_or_default());
         pane.older_done.set(false);
         pane.loading_older.set(false);
         pane.attached.set(Vec::new());
+        pane.live.set(SessionLive::default());
         pane.open.set(Some((host.clone(), session.clone())));
     });
-    s.remembered.update(|r| r.last_session = Some((host.clone(), session.clone())));
+    s.remembered
+        .update(|r| r.last_session = Some((host.clone(), session.clone())));
     save_remembered(app);
     pane.jump.set(true);
     send(app, Cmd::Open { host, session });
@@ -709,6 +899,17 @@ pub(crate) fn open_info(s: State, pane: Pane) -> Option<SessionInfo> {
     s.hosts.with(|hs| find_session(hs, &host, &id)).map(|(x, _)| x)
 }
 
+/// `pane`'s session's permission mode, as its host last told. Tracks the pane's session and `hosts`.
+pub(crate) fn open_mode(s: State, pane: Pane) -> PermissionMode {
+    let Some((host, id)) = pane.open.get() else {
+        return PermissionMode::default();
+    };
+    s.hosts
+        .with(|hs| find_session(hs, &host, &id))
+        .map(|(x, _)| x.mode)
+        .unwrap_or_default()
+}
+
 /// Switches `pane`'s session to `mode`, and remembers it for new sessions.
 pub(crate) fn set_open_mode(app: &App, pane: Pane, mode: PermissionMode) {
     let s = app.s;
@@ -716,7 +917,13 @@ pub(crate) fn set_open_mode(app: &App, pane: Pane, mode: PermissionMode) {
     store_info(s, &host, &session, |x| x.mode = mode);
     s.remembered.update(|r| r.last_mode = mode);
     save_remembered(app);
-    send(app, Cmd::Send { host, req: Request::SetPermissionMode { session, mode } });
+    send(
+        app,
+        Cmd::Send {
+            host,
+            req: Request::SetPermissionMode { session, mode },
+        },
+    );
 }
 
 /// Switches `pane`'s session to `model` (`None`: Claude's default), and remembers it for new sessions.
@@ -752,7 +959,12 @@ fn store_info(s: State, host: &str, session: &SessionId, f: impl FnOnce(&mut Ses
 /// Adds the host Settings' "Add host by name" names; `false` when the name cannot be added.
 pub(crate) fn add_host(app: &App) -> bool {
     let s = app.s;
-    let Ok(name) = s.remembered.with_untracked(|r| r.check_name(&s.new_host.get_untracked())) else { return false };
+    let Ok(name) = s
+        .remembered
+        .with_untracked(|r| r.check_name(&s.new_host.get_untracked()))
+    else {
+        return false;
+    };
     s.remembered.update(|r| {
         r.add_host(&name);
     });
@@ -760,13 +972,23 @@ pub(crate) fn add_host(app: &App) -> bool {
     gui::batch(|| {
         s.hosts.update(|hs| {
             if !hs.iter().any(|h| h.name == name) {
-                hs.push(HostView { name: name.clone(), up: false, pool: String::new(), platform: String::new(), accounts: vec![], projects: vec![] });
+                hs.push(HostView {
+                    name: name.clone(),
+                    up: false,
+                    pool: String::new(),
+                    platform: String::new(),
+                    accounts: vec![],
+                    projects: vec![],
+                });
             }
         });
         s.new_host.set(String::new());
     });
     let label = crate::present::host_label(&name).to_owned();
-    toast(Toast::new(ToastKind::Success, format!("Added {label}")).description("It connects once cove-host runs there."));
+    toast(
+        Toast::new(ToastKind::Success, format!("Added {label}"))
+            .description("It connects once cove-host runs there."),
+    );
     send(app, Cmd::AddHost(name));
     true
 }
@@ -784,12 +1006,21 @@ pub(crate) fn remove_host(app: &App, name: &str) {
     });
     let open = s.layout.with_untracked(Workspace::panes);
     let shown: Vec<Pane> = s.panes.with_untracked(|m| {
-        open.iter().filter_map(|id| m.get(id)).copied().filter(|p| p.open.with_untracked(|o| o.as_ref().is_some_and(|(h, _)| h == name))).collect()
+        open.iter()
+            .filter_map(|id| m.get(id))
+            .copied()
+            .filter(|p| {
+                p.open
+                    .with_untracked(|o| o.as_ref().is_some_and(|(h, _)| h == name))
+            })
+            .collect()
     });
     for pane in shown {
         clear_pane(app, pane);
     }
-    if s.remembered.with_untracked(|r| r.last_session.as_ref().is_some_and(|(h, _)| h == name)) {
+    if s.remembered
+        .with_untracked(|r| r.last_session.as_ref().is_some_and(|(h, _)| h == name))
+    {
         forget_last(app);
     }
     send(app, Cmd::RemoveHost(name.to_owned()));
@@ -809,19 +1040,38 @@ pub(crate) fn new_project(app: &App, host: &str) {
         s.pf_listings.set(BTreeMap::new());
         s.pf_open.set(true);
     });
-    send(app, Cmd::ListFolders { host: host.to_owned(), path: None });
+    send(
+        app,
+        Cmd::ListFolders {
+            host: host.to_owned(),
+            path: None,
+        },
+    );
 }
 
 pub(crate) fn load_older(app: &App, pane: Pane) {
     if pane.loading_older.get_untracked() || pane.older_done.get_untracked() {
         return;
     }
-    let Some(before_seq) = pane.transcript.with_untracked(Transcript::first_seq).filter(|f| *f > 1) else {
+    let Some(before_seq) = pane
+        .transcript
+        .with_untracked(Transcript::first_seq)
+        .filter(|f| *f > 1)
+    else {
         return;
     };
-    let Some((host, session)) = pane.open.get_untracked() else { return };
+    let Some((host, session)) = pane.open.get_untracked() else {
+        return;
+    };
     pane.loading_older.set(true);
-    send(app, Cmd::LoadBefore { host, session, before_seq });
+    send(
+        app,
+        Cmd::LoadBefore {
+            host,
+            session,
+            before_seq,
+        },
+    );
 }
 
 pub(crate) fn open_url(url: &str) {
@@ -830,22 +1080,38 @@ pub(crate) fn open_url(url: &str) {
     }
 }
 
-pub(crate) fn find_session(hosts: &[HostView], host: &str, id: &SessionId) -> Option<(SessionInfo, Project)> {
-    hosts.iter().filter(|h| h.name == host).flat_map(|h| h.projects.iter()).find_map(|p| {
-        p.sessions.iter().find(|x| x.id == *id).map(|x| (x.clone(), p.project.clone()))
-    })
+pub(crate) fn find_session(
+    hosts: &[HostView],
+    host: &str,
+    id: &SessionId,
+) -> Option<(SessionInfo, Project)> {
+    hosts
+        .iter()
+        .filter(|h| h.name == host)
+        .flat_map(|h| h.projects.iter())
+        .find_map(|p| {
+            p.sessions
+                .iter()
+                .find(|x| x.id == *id)
+                .map(|x| (x.clone(), p.project.clone()))
+        })
 }
 
 /// The project a new session goes to: the focused pane's session's, else the one last open; `None` when neither
 /// is listed. Tracks `hosts`, the focused pane and `remembered`.
 pub(crate) fn current_project(s: State) -> Option<(String, ProjectId)> {
-    let (host, id) = focused_session(s).or_else(|| s.remembered.with(|r| r.last_session.clone()))?;
-    s.hosts.with(|hs| find_session(hs, &host, &id)).map(|(_, p)| (host, p.id))
+    let (host, id) =
+        focused_session(s).or_else(|| s.remembered.with(|r| r.last_session.clone()))?;
+    s.hosts
+        .with(|hs| find_session(hs, &host, &id))
+        .map(|(_, p)| (host, p.id))
 }
 
 /// The host a "New project" without one goes to: the first connected, else this Mac.
 pub(crate) fn default_host(s: State) -> String {
-    s.hosts.with_untracked(|hs| hs.iter().find(|h| h.up).map(|h| h.name.clone())).unwrap_or_else(|| THIS_MAC.to_owned())
+    s.hosts
+        .with_untracked(|hs| hs.iter().find(|h| h.up).map(|h| h.name.clone()))
+        .unwrap_or_else(|| THIS_MAC.to_owned())
 }
 
 /// Seconds since the Unix epoch, now.
@@ -858,15 +1124,26 @@ pub(crate) fn now_unix() -> i64 {
 // ── views ────────────────────────────────────────────────────────────────────
 
 pub(crate) fn column(gap: f32) -> Div {
-    div().display(Display::Flex).flex_direction(FlexDirection::Column).gap(gap)
+    div()
+        .display(Display::Flex)
+        .flex_direction(FlexDirection::Column)
+        .gap(gap)
 }
 
 pub(crate) fn row(gap: f32) -> Div {
-    div().display(Display::Flex).flex_direction(FlexDirection::Row).align_items(Align::Center).gap(gap)
+    div()
+        .display(Display::Flex)
+        .flex_direction(FlexDirection::Row)
+        .align_items(Align::Center)
+        .gap(gap)
 }
 
 pub(crate) fn mono(s: impl Into<String>) -> Div {
-    div().font_family(FontFamily::GEIST_MONO).text_size(12.0).line_height(18.0).child(text(s.into()))
+    div()
+        .font_family(FontFamily::GEIST_MONO)
+        .text_size(12.0)
+        .line_height(18.0)
+        .child(text(s.into()))
 }
 
 pub(crate) fn status_color(status: SessionStatus) -> Color {
@@ -881,7 +1158,12 @@ pub(crate) fn status_color(status: SessionStatus) -> Color {
 
 /// A small round dot of `color`.
 pub(crate) fn dot(color: Color, size: f32) -> Div {
-    div().width(size).height(size).radius(size / 2.0).background(color).flex_shrink(0.0)
+    div()
+        .width(size)
+        .height(size)
+        .radius(size / 2.0)
+        .background(color)
+        .flex_shrink(0.0)
 }
 
 /// The window's title bar is transparent and toolbar-tall (`main.rs`): the app runs up to the top edge and macOS
@@ -911,10 +1193,20 @@ fn root(app: App) -> Element {
         .text_size(14.0)
         .child(sidebar::sidebar(app.clone()))
         .child(
-            column(0.0).flex_grow(1.0).min_width(0.0).height(pct(100.0)).child(dynamic_view(
-                move || settings_open.get(),
-                move |settings| if *settings { settings::settings(main.clone()) } else { panes::stage(main.clone()) },
-            )),
+            column(0.0)
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .height(pct(100.0))
+                .child(dynamic_view(
+                    move || settings_open.get(),
+                    move |settings| {
+                        if *settings {
+                            settings::settings(main.clone())
+                        } else {
+                            panes::stage(main.clone())
+                        }
+                    },
+                )),
         )
         .child(dialogs::new_project(app.clone()))
         .child(dialogs::delete_project(app))
@@ -941,7 +1233,8 @@ mod tests {
             .try_init();
         let socket = std::env::var_os("COVE_HOST_SOCKET").map(PathBuf::from);
         let path = std::env::var("COVE_SCRIPT").unwrap();
-        let mut scenario = gui::app::Scenario::measuring(setup(socket, Channel::Release), 1280, 852, 1.0).unwrap();
+        let mut scenario =
+            gui::app::Scenario::measuring(setup(socket, Channel::Release), 1280, 852, 1.0).unwrap();
         // COVE_WINDOW_INACTIVE: the window starts without the keyboard focus, as cove.app opened in the background.
         if std::env::var_os("COVE_WINDOW_INACTIVE").is_some() {
             scenario.set_window_active(false);
@@ -950,7 +1243,11 @@ mod tests {
         let mut done = 0;
         loop {
             let script = std::fs::read_to_string(&path).unwrap();
-            let lines: Vec<&str> = script.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let lines: Vec<&str> = script
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
             let Some(line) = lines.get(done).copied() else {
                 std::thread::sleep(Duration::from_millis(300));
                 let _ = session.run("frame");
@@ -966,7 +1263,10 @@ mod tests {
                 continue;
             }
             let answer = session.run(line).unwrap_or_else(|e| format!("error: {e}"));
-            println!("> {line}\n{}", answer.lines().take(12).collect::<Vec<_>>().join("\n"));
+            println!(
+                "> {line}\n{}",
+                answer.lines().take(12).collect::<Vec<_>>().join("\n")
+            );
         }
     }
 

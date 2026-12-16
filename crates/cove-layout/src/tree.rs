@@ -52,7 +52,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub const UNIT: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+    pub const UNIT: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
 
     #[must_use]
     pub fn contains(self, x: f32, y: f32) -> bool {
@@ -66,9 +71,17 @@ impl Rect {
         match zone {
             DropZone::Swap => self,
             DropZone::Edge(Side::Left) => Rect { w: hw, ..self },
-            DropZone::Edge(Side::Right) => Rect { x: self.x + hw, w: hw, ..self },
+            DropZone::Edge(Side::Right) => Rect {
+                x: self.x + hw,
+                w: hw,
+                ..self
+            },
             DropZone::Edge(Side::Top) => Rect { h: hh, ..self },
-            DropZone::Edge(Side::Bottom) => Rect { y: self.y + hh, h: hh, ..self },
+            DropZone::Edge(Side::Bottom) => Rect {
+                y: self.y + hh,
+                h: hh,
+                ..self
+            },
         }
     }
 
@@ -76,11 +89,25 @@ impl Rect {
         match axis {
             Axis::Row => {
                 let wa = self.w * ratio;
-                (Rect { w: wa, ..self }, Rect { x: self.x + wa, w: self.w - wa, ..self })
+                (
+                    Rect { w: wa, ..self },
+                    Rect {
+                        x: self.x + wa,
+                        w: self.w - wa,
+                        ..self
+                    },
+                )
             }
             Axis::Column => {
                 let ha = self.h * ratio;
-                (Rect { h: ha, ..self }, Rect { y: self.y + ha, h: self.h - ha, ..self })
+                (
+                    Rect { h: ha, ..self },
+                    Rect {
+                        y: self.y + ha,
+                        h: self.h - ha,
+                        ..self
+                    },
+                )
             }
         }
     }
@@ -93,8 +120,16 @@ pub fn drop_zone(u: f32, v: f32) -> DropZone {
     if (0.3..0.7).contains(&u) && (0.3..0.7).contains(&v) {
         return DropZone::Swap;
     }
-    let edges = [(u, Side::Left), (1.0 - u, Side::Right), (v, Side::Top), (1.0 - v, Side::Bottom)];
-    let nearest = edges.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Side::Right, |(_, s)| s);
+    let edges = [
+        (u, Side::Left),
+        (1.0 - u, Side::Right),
+        (v, Side::Top),
+        (1.0 - v, Side::Bottom),
+    ];
+    let nearest = edges
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(Side::Right, |(_, s)| s);
     DropZone::Edge(nearest)
 }
 
@@ -200,7 +235,13 @@ impl Node {
         match self {
             Node::Pane(p) => g.panes.push((*p, r)),
             Node::Split(s) => {
-                g.dividers.push(Divider { split: s.id, axis: s.axis, parent: r, ratio: s.ratio, pinned: s.pinned });
+                g.dividers.push(Divider {
+                    split: s.id,
+                    axis: s.axis,
+                    parent: r,
+                    ratio: s.ratio,
+                    pinned: s.pinned,
+                });
                 let (ra, rb) = r.halves(s.axis, s.ratio);
                 s.a.place(ra, g);
                 s.b.place(rb, g);
@@ -213,8 +254,19 @@ impl Node {
     pub fn split(self, target: PaneId, new: PaneId, side: Side, split: u64) -> Node {
         match self {
             Node::Pane(p) if p == target => {
-                let (a, b) = if side.first() { (Node::Pane(new), self) } else { (self, Node::Pane(new)) };
-                Node::Split(Split { id: split, axis: side.axis(), ratio: 0.5, pinned: false, a: Box::new(a), b: Box::new(b) })
+                let (a, b) = if side.first() {
+                    (Node::Pane(new), self)
+                } else {
+                    (self, Node::Pane(new))
+                };
+                Node::Split(Split {
+                    id: split,
+                    axis: side.axis(),
+                    ratio: 0.5,
+                    pinned: false,
+                    a: Box::new(a),
+                    b: Box::new(b),
+                })
             }
             Node::Pane(_) => self,
             Node::Split(s) => Node::Split(Split {
@@ -231,7 +283,11 @@ impl Node {
         match self {
             Node::Pane(p) => (p != id).then_some(self),
             Node::Split(s) => match (s.a.remove(id), s.b.remove(id)) {
-                (Some(a), Some(b)) => Some(Node::Split(Split { a: Box::new(a), b: Box::new(b), ..s })),
+                (Some(a), Some(b)) => Some(Node::Split(Split {
+                    a: Box::new(a),
+                    b: Box::new(b),
+                    ..s
+                })),
                 (one, None) | (None, one) => one,
             },
         }

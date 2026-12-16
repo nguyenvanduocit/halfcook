@@ -33,9 +33,17 @@ pub enum ToolBody {
 #[must_use]
 pub fn from_tool(name: &str, input: &Value, structured: Option<&Value>) -> Option<ToolBody> {
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-    if let Some(patch) = structured.and_then(|s| s.get("structuredPatch")).and_then(Value::as_array) {
-        let path = structured.and_then(|s| str_of(s, "filePath")).or_else(|| str_of(input, "file_path"))?;
-        return Some(ToolBody::Diff(FileDiff { path, hunks: patch.iter().map(structured_hunk).collect() }));
+    if let Some(patch) = structured
+        .and_then(|s| s.get("structuredPatch"))
+        .and_then(Value::as_array)
+    {
+        let path = structured
+            .and_then(|s| str_of(s, "filePath"))
+            .or_else(|| str_of(input, "file_path"))?;
+        return Some(ToolBody::Diff(FileDiff {
+            path,
+            hunks: patch.iter().map(structured_hunk).collect(),
+        }));
     }
     let path = str_of(input, "file_path")?;
     match name {
@@ -48,12 +56,20 @@ pub fn from_tool(name: &str, input: &Value, structured: Option<&Value>) -> Optio
                 .get("edits")?
                 .as_array()?
                 .iter()
-                .filter_map(|e| Some(text_hunks(&str_of(e, "old_string")?, &str_of(e, "new_string")?)))
+                .filter_map(|e| {
+                    Some(text_hunks(
+                        &str_of(e, "old_string")?,
+                        &str_of(e, "new_string")?,
+                    ))
+                })
                 .flatten()
                 .collect();
             Some(ToolBody::Diff(FileDiff { path, hunks }))
         }
-        "Write" => Some(ToolBody::NewFile { path, text: str_of(input, "content").unwrap_or_default() }),
+        "Write" => Some(ToolBody::NewFile {
+            path,
+            text: str_of(input, "content").unwrap_or_default(),
+        }),
         _ => None,
     }
 }
@@ -84,7 +100,13 @@ fn text_hunks(old: &str, new: &str) -> Vec<Hunk> {
 fn structured_hunk(h: &Value) -> Hunk {
     let n = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0);
     Hunk {
-        header: format!("@@ -{},{} +{},{} @@", n("oldStart"), n("oldLines"), n("newStart"), n("newLines")),
+        header: format!(
+            "@@ -{},{} +{},{} @@",
+            n("oldStart"),
+            n("oldLines"),
+            n("newStart"),
+            n("newLines")
+        ),
         lines: h
             .get("lines")
             .and_then(Value::as_array)
@@ -113,7 +135,9 @@ mod tests {
     #[test]
     fn edit_becomes_diff() {
         let input = json!({"file_path": "/p/a.txt", "old_string": "a\nb", "new_string": "a\nc"});
-        let Some(ToolBody::Diff(d)) = from_tool("Edit", &input, None) else { panic!("no diff") };
+        let Some(ToolBody::Diff(d)) = from_tool("Edit", &input, None) else {
+            panic!("no diff")
+        };
         assert_eq!(d.path, "/p/a.txt");
         assert_eq!(d.hunks.len(), 1);
         let lines = &d.hunks[0].lines;
@@ -123,17 +147,34 @@ mod tests {
 
         let multi = json!({"file_path": "/p/m.rs", "edits": [
             {"old_string": "x", "new_string": "y"}, {"old_string": "1", "new_string": "2"}]});
-        let Some(ToolBody::Diff(m)) = from_tool("MultiEdit", &multi, None) else { panic!("no diff") };
+        let Some(ToolBody::Diff(m)) = from_tool("MultiEdit", &multi, None) else {
+            panic!("no diff")
+        };
         assert_eq!(m.hunks.len(), 2);
 
         let write = json!({"file_path": "/p/new.md", "content": "hello"});
-        assert_eq!(from_tool("Write", &write, None), Some(ToolBody::NewFile { path: "/p/new.md".into(), text: "hello".into() }));
+        assert_eq!(
+            from_tool("Write", &write, None),
+            Some(ToolBody::NewFile {
+                path: "/p/new.md".into(),
+                text: "hello".into()
+            })
+        );
 
         let patch = json!({"filePath": "/p/a.txt", "structuredPatch": [
             {"oldStart": 3, "oldLines": 2, "newStart": 3, "newLines": 2, "lines": [" a", "-b", "+c"]}]});
-        let Some(ToolBody::Diff(s)) = from_tool("Edit", &input, Some(&patch)) else { panic!("no diff") };
+        let Some(ToolBody::Diff(s)) = from_tool("Edit", &input, Some(&patch)) else {
+            panic!("no diff")
+        };
         assert_eq!(s.hunks[0].header, "@@ -3,2 +3,2 @@");
-        assert_eq!(s.hunks[0].lines, [Line::Context("a".into()), Line::Removed("b".into()), Line::Added("c".into())]);
+        assert_eq!(
+            s.hunks[0].lines,
+            [
+                Line::Context("a".into()),
+                Line::Removed("b".into()),
+                Line::Added("c".into())
+            ]
+        );
 
         assert_eq!(from_tool("Bash", &json!({"command": "ls"}), None), None);
     }

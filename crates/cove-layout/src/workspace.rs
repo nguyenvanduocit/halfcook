@@ -53,7 +53,15 @@ impl Workspace {
     #[must_use]
     pub fn single() -> (Workspace, PaneId) {
         let id = PaneId(0);
-        (Workspace { tree: Some(Node::Pane(id)), focus: Some(id), next: 1, ..Workspace::default() }, id)
+        (
+            Workspace {
+                tree: Some(Node::Pane(id)),
+                focus: Some(id),
+                next: 1,
+                ..Workspace::default()
+            },
+            id,
+        )
     }
 
     #[must_use]
@@ -125,7 +133,9 @@ impl Workspace {
 
     /// The tiled pane a new one goes beside: the focused one, else the one focused last.
     fn anchor(&self) -> Option<PaneId> {
-        self.focus.filter(|f| self.is_tiled(*f)).or_else(|| self.back.iter().rev().copied().find(|b| self.is_tiled(*b)))
+        self.focus
+            .filter(|f| self.is_tiled(*f))
+            .or_else(|| self.back.iter().rev().copied().find(|b| self.is_tiled(*b)))
     }
 
     /// Puts pane `id` in the tiled layer: on `side` of `beside`, else to the right of everything.
@@ -134,7 +144,14 @@ impl Workspace {
         self.tree = Some(match (self.tree.take(), beside) {
             (None, _) => Node::Pane(id),
             (Some(t), Some(b)) if t.contains(b) => t.split(b, id, side, split),
-            (Some(t), _) => Node::Split(Split { id: split, axis: Axis::Row, ratio: 0.5, pinned: false, a: Box::new(t), b: Box::new(Node::Pane(id)) }),
+            (Some(t), _) => Node::Split(Split {
+                id: split,
+                axis: Axis::Row,
+                ratio: 0.5,
+                pinned: false,
+                a: Box::new(t),
+                b: Box::new(Node::Pane(id)),
+            }),
         });
     }
 
@@ -170,7 +187,12 @@ impl Workspace {
         }
         let prev = self.back.iter().rev().copied().find(|b| self.visible(*b));
         let any = self.tree.as_ref().and_then(|t| t.panes().first().copied());
-        let floating = self.floating.iter().rev().find(|f| !f.minimized).map(|f| f.id);
+        let floating = self
+            .floating
+            .iter()
+            .rev()
+            .find(|f| !f.minimized)
+            .map(|f| f.id);
         self.focus = prev.or(any).or(floating);
         let open: Vec<PaneId> = self.panes();
         self.back.retain(|b| open.contains(b));
@@ -179,7 +201,9 @@ impl Workspace {
     /// Opens a new pane on `side` of `target` (else of the focused tiled pane) and focuses it.
     pub fn split(&mut self, target: Option<PaneId>, side: Side, o: Options) -> PaneId {
         let id = PaneId(self.fresh());
-        let beside = target.filter(|t| self.is_tiled(*t)).or_else(|| self.anchor());
+        let beside = target
+            .filter(|t| self.is_tiled(*t))
+            .or_else(|| self.anchor());
         self.insert(id, beside, side);
         self.zoom = None;
         self.tidy(o);
@@ -193,7 +217,11 @@ impl Workspace {
             return;
         }
         let floating = self.floating.iter().find(|f| f.id == id).copied();
-        self.closed.push(Closed { id, tree: self.tree.clone(), floating });
+        self.closed.push(Closed {
+            id,
+            tree: self.tree.clone(),
+            floating,
+        });
         if self.closed.len() > UNDO {
             self.closed.remove(0);
         }
@@ -217,7 +245,14 @@ impl Workspace {
             self.floating.push(f);
         } else {
             let mut now = self.tree.as_ref().map(Node::panes).unwrap_or_default();
-            let mut then: Vec<PaneId> = c.tree.as_ref().map(Node::panes).unwrap_or_default().into_iter().filter(|p| *p != c.id).collect();
+            let mut then: Vec<PaneId> = c
+                .tree
+                .as_ref()
+                .map(Node::panes)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| *p != c.id)
+                .collect();
             now.sort();
             then.sort();
             if now == then && c.tree.is_some() {
@@ -278,7 +313,11 @@ impl Workspace {
         if !self.is_tiled(id) {
             return;
         }
-        self.zoom = if self.zoom == Some(id) { None } else { Some(id) };
+        self.zoom = if self.zoom == Some(id) {
+            None
+        } else {
+            Some(id)
+        };
         self.set_focus(id);
     }
 
@@ -288,12 +327,21 @@ impl Workspace {
             return;
         }
         let n = self.floating.len() as f32;
-        let rect = Rect { x: 0.22 + n * 0.03, y: 0.14 + n * 0.04, w: 0.5, h: 0.6 };
+        let rect = Rect {
+            x: 0.22 + n * 0.03,
+            y: 0.14 + n * 0.04,
+            w: 0.5,
+            h: 0.6,
+        };
         self.tree = self.tree.take().and_then(|t| t.remove(id));
         if self.zoom == Some(id) {
             self.zoom = None;
         }
-        self.floating.push(Floating { id, rect, minimized: false });
+        self.floating.push(Floating {
+            id,
+            rect,
+            minimized: false,
+        });
         self.tidy(o);
         self.set_focus(id);
     }
@@ -315,7 +363,12 @@ impl Workspace {
         if let Some(f) = self.floating.iter_mut().find(|f| f.id == id) {
             let w = rect.w.clamp(0.15, 1.0);
             let h = rect.h.clamp(0.15, 1.0);
-            f.rect = Rect { x: rect.x.clamp(0.08 - w, 0.92), y: rect.y.clamp(0.0, 0.94), w, h };
+            f.rect = Rect {
+                x: rect.x.clamp(0.08 - w, 0.92),
+                y: rect.y.clamp(0.0, 0.94),
+                w,
+                h,
+            };
         }
     }
 
