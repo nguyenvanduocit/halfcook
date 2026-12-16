@@ -267,15 +267,33 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "send",
-                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`: at once if the session is idle, after its current turn otherwise. Returns only that it was accepted; nothing comes back. Read the session or wait for it to send you something.",
-                json!({ "to": target, "text": { "type": "string" } }),
+                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`: at once if the session is idle, after its current turn otherwise. Returns only that it was accepted. With `watch`, you get notices as prompts (from your own host) until the session next has nothing running: when it finishes (with its last turn's text), ends with an error, waits for an answer, stops, or its host's connection drops and comes back.",
+                json!({ "to": target, "text": { "type": "string" }, "watch": { "type": "boolean" } }),
                 &["to", "text"],
             ),
             |a, me, args| async move {
                 let to = addr(&args, "to")?;
                 let text: String = arg(&args, "text")?;
-                a.send(&me, &to, &text).await.map(|()| json!({ "accepted": true }))
+                let watch = opt(&args, "watch")?.unwrap_or(false);
+                a.send(&me, &to, &text, watch).await.map(|()| json!({ "accepted": true }))
             },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "watch",
+                "Watches a session on any host until `unwatch`: you get a notice as a prompt (from your own host) each time it finishes (with its last turn's text), ends with an error, waits for an answer or stops, and when its host's connection drops and comes back. Watching again replaces the earlier watch. Returns the session's status now.",
+                json!({ "target": target }),
+                &["target"],
+            ),
+            |a, me, args| async move { a.watch(&me, &addr(&args, "target")?).await },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("unwatch", "Stops watching a session. `stopped` is false when you were not watching it.", json!({ "target": target }), &["target"]),
+            |a, me, args| async move { a.unwatch(&me, &addr(&args, "target")?).map(|stopped| json!({ "stopped": stopped })) },
         ))
         .tool(tool(
             agents,

@@ -366,8 +366,8 @@ async fn queued_prompt_runs_after_turn() {
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
     s.prompt("a".into(), vec![]).await.unwrap();
     s.prompt("b".into(), vec![]).await.unwrap();
-    let mut kinds = until(&mut rx, idle).await;
-    kinds.extend(until(&mut rx, idle).await);
+    // One `Idle`, after the queue is empty: the session stays `Running` between the two turns.
+    let kinds = until(&mut rx, idle).await;
     let talk: Vec<_> = kinds
         .into_iter()
         .filter(|k| matches!(k, EventKind::UserPrompt { .. } | EventKind::Text { .. }))

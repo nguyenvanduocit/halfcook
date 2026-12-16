@@ -19,6 +19,25 @@ pub fn last_result(events: &[SessionEvent]) -> String {
         .join("\n")
 }
 
+/// How the last turn ended: its assistant text and its errors (as `error: …`), in order.
+#[must_use]
+pub fn turn_outcome(events: &[SessionEvent]) -> String {
+    let start = events
+        .iter()
+        .rposition(|e| matches!(e.kind, EventKind::UserPrompt { .. }))
+        .map_or(0, |i| i + 1);
+    events
+        .iter()
+        .skip(start)
+        .filter_map(|e| match &e.kind {
+            EventKind::Text { text } => Some(text.clone()),
+            EventKind::Error { message, .. } => Some(format!("error: {message}")),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The conversation as `role: text` lines: prompts, assistant text, tool calls and errors.
 #[must_use]
 pub fn transcript(events: &[SessionEvent]) -> String {

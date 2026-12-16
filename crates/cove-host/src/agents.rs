@@ -1,6 +1,8 @@
 //! What agents can do to each other on any cove host: query, send, watch, read.
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use cove_net::{Caller, Control, Handler as _, NetError};
@@ -10,6 +12,7 @@ use cove_proto::{
 };
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 
 use futures_util::future::join_all;
 use query::{
@@ -44,8 +47,11 @@ impl AgentError {
     }
 }
 
+mod notice;
 pub mod query;
 mod render;
+
+use notice::Notice;
 
 /// One cove host as `hosts` lists it.
 #[derive(Debug, Clone, Serialize)]
@@ -76,16 +82,101 @@ pub struct Transcript {
     pub before_seq: Option<u64>,
 }
 
+/// What `watch` answers: the watched session's status when the watch began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Watching {
+    pub status: SessionStatus,
+}
+
 /// Status pushes of one host, and for a peer, whether its connection is still up.
-struct Watch {
+struct Subscription {
     pushes: broadcast::Receiver<ControlPush>,
     connected: Option<watch::Receiver<Option<Arc<Control>>>>,
+}
+
+/// How long a watch lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Span {
+    /// Until the session next has nothing running (`send` with `watch`).
+    Turn,
+    /// Until `unwatch`, or until the watcher or the watched session is gone.
+    Open,
+}
+
+/// A watch's (watcher, watched) pair.
+type WatchKey = (AgentAddr, AgentAddr);
+
+/// One running watch: its id, how long it lasts, its task.
+type RunningWatch = (u64, Span, JoinHandle<()>);
+
+/// The running watches of this host's agents, one per (watcher, watched) pair.
+#[derive(Default)]
+pub struct Watches {
+    next: AtomicU64,
+    running: Mutex<HashMap<WatchKey, RunningWatch>>,
+}
+
+impl Watches {
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<WatchKey, RunningWatch>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether an open watch already covers `key`.
+    fn open(&self, key: &WatchKey) -> bool {
+        self.running()
+            .get(key)
+            .is_some_and(|(_, span, task)| *span == Span::Open && !task.is_finished())
+    }
+
+    /// Runs `task` as the watch of `key`, ending the one it replaces.
+    fn start(&self, key: WatchKey, span: Span, task: impl FnOnce(u64) -> JoinHandle<()>) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, _, old)) = self.running().insert(key, (id, span, task(id))) {
+            old.abort();
+        }
+    }
+
+    /// Forgets watch `id` of `key` once it ended on its own; a newer watch of `key` stays.
+    fn ended(&self, key: &WatchKey, id: u64) {
+        let mut running = self.running();
+        if running.get(key).is_some_and(|(cur, _, _)| *cur == id) {
+            running.remove(key);
+        }
+    }
+
+    fn stop(&self, key: &WatchKey) -> bool {
+        match self.running().remove(key) {
+            Some((_, _, task)) => {
+                task.abort();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for Watches {
+    fn drop(&mut self) {
+        for (_, _, task) in self.running().values() {
+            task.abort();
+        }
+    }
 }
 
 /// Every agent operation, run as cove requests against this host or a peer host.
 #[derive(Clone)]
 pub struct Agents {
     daemon: Weak<Daemon>,
+}
+
+/// A watcher: only a session can take a notice as a prompt.
+fn watcher(me: &AgentAddr) -> Result<AgentAddr, AgentError> {
+    match me.session {
+        Some(_) => Ok(me.clone()),
+        None => Err(AgentError::BadInput(
+            "only a session can watch: notices arrive as its prompts; use `wait` instead".into(),
+        )),
+    }
 }
 
 fn session_of(addr: &AgentAddr) -> Result<SessionId, AgentError> {
@@ -158,16 +249,16 @@ impl Agents {
         }
     }
 
-    async fn watch(&self, host: &str) -> Result<Watch, AgentError> {
+    async fn subscribe(&self, host: &str) -> Result<Subscription, AgentError> {
         let d = self.daemon()?;
         if host == d.self_name().await {
-            return Ok(Watch {
+            return Ok(Subscription {
                 pushes: d.pushes(),
                 connected: None,
             });
         }
         let r = d.peers().connection(d.node().await, host).await?;
-        Ok(Watch {
+        Ok(Subscription {
             pushes: r.pushes(),
             connected: Some(r.connected()),
         })
@@ -434,19 +525,189 @@ impl Agents {
     }
 
     /// Queues `text` as a prompt of `to`, signed `from`. Returns once the target host accepted it.
+    /// With `watch`, `from` hears what happens to `to` until it next has nothing running.
     pub async fn send(
         &self,
         from: &AgentAddr,
         to: &AgentAddr,
         text: &str,
+        watch: bool,
     ) -> Result<(), AgentError> {
-        let session = session_of(to)?;
+        if !watch {
+            return self.deliver(from, to, text).await;
+        }
+        let key = (watcher(from)?, to.clone());
+        if self.daemon()?.watches().open(&key) {
+            return self.deliver(from, to, text).await;
+        }
+        // Subscribed before the message goes out, so a turn that fails at once is still heard.
+        let sub = self.subscribe(&to.host).await?;
+        let before = self.status(to).await?;
+        self.deliver(from, to, text).await?;
+        // The message starts an idle session; a busy one takes it after what it is doing.
+        let prev = match before.status {
+            SessionStatus::Idle => SessionStatus::Running,
+            s => s,
+        };
+        if prev == SessionStatus::WaitingForUser {
+            self.notify(&key.0, &key.1, Notice::NeedsAnswer).await?;
+        }
+        self.follow(key, sub, before.project_id, prev, Span::Turn)
+            .await
+    }
+
+    async fn deliver(
+        &self,
+        from: &AgentAddr,
+        to: &AgentAddr,
+        text: &str,
+    ) -> Result<(), AgentError> {
         let req = Request::Deliver {
-            session,
+            session: session_of(to)?,
             from: from.clone(),
             text: text.to_owned(),
         };
         self.call(&to.host, req).await.map(drop)
+    }
+
+    /// `me` hears every change of `target` worth acting on (finished, error, waiting for an answer,
+    /// stopped, connection lost and back) as a prompt, until `unwatch`.
+    pub async fn watch(&self, me: &AgentAddr, target: &AgentAddr) -> Result<Watching, AgentError> {
+        let key = (watcher(me)?, target.clone());
+        let sub = self.subscribe(&target.host).await?;
+        let info = self.status(target).await?;
+        let status = info.status;
+        self.follow(key, sub, info.project_id, status, Span::Open)
+            .await?;
+        Ok(Watching { status })
+    }
+
+    /// Ends `me`'s watch of `target`; `false` when there was none.
+    pub fn unwatch(&self, me: &AgentAddr, target: &AgentAddr) -> Result<bool, AgentError> {
+        Ok(self.daemon()?.watches().stop(&(me.clone(), target.clone())))
+    }
+
+    async fn follow(
+        &self,
+        key: WatchKey,
+        sub: Subscription,
+        project: ProjectId,
+        prev: SessionStatus,
+        span: Span,
+    ) -> Result<(), AgentError> {
+        let d = self.daemon()?;
+        let this = self.clone();
+        let k = key.clone();
+        d.watches().start(key, span, move |id| {
+            tokio::spawn(async move {
+                this.run_watch(&k, sub, &project, prev, span).await;
+                if let Ok(d) = this.daemon() {
+                    d.watches().ended(&k, id);
+                }
+            })
+        });
+        Ok(())
+    }
+
+    /// Turns `target`'s status pushes and its host's connection into notices for `me`.
+    async fn run_watch(
+        &self,
+        (me, target): &WatchKey,
+        sub: Subscription,
+        project: &ProjectId,
+        mut prev: SessionStatus,
+        span: Span,
+    ) {
+        let Ok(id) = session_of(target) else { return };
+        let Subscription {
+            mut pushes,
+            mut connected,
+        } = sub;
+        let mut up = true;
+        loop {
+            let link = async {
+                match connected.as_mut() {
+                    Some(rx) => rx.changed().await.ok().map(|()| rx.borrow().is_some()),
+                    None => std::future::pending().await,
+                }
+            };
+            let notice = tokio::select! {
+                now = link => match now {
+                    None => return,
+                    Some(now) if now == up => None,
+                    Some(false) => {
+                        up = false;
+                        Some(Notice::Lost)
+                    }
+                    Some(true) => {
+                        up = true;
+                        match self.status(target).await {
+                            Ok(info) => {
+                                prev = info.status;
+                                Some(Notice::Back(info.status))
+                            }
+                            Err(AgentError::NotFound(_)) => return,
+                            Err(_) => None,
+                        }
+                    }
+                },
+                push = pushes.recv() => match push {
+                    Ok(ControlPush::StatusChanged { session, status, reason, .. }) if session == id => {
+                        let n = notice::on_status(prev, status, reason);
+                        prev = status;
+                        n
+                    }
+                    // A session of its project was added or deleted: maybe the watched one.
+                    Ok(ControlPush::SessionsChanged { project: p }) if p == *project => {
+                        match self.status(target).await {
+                            Err(AgentError::NotFound(_)) => return,
+                            _ => None,
+                        }
+                    }
+                    Ok(_) => None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => match self.status(target).await {
+                        Ok(info) => {
+                            let n = notice::on_status(prev, info.status, None);
+                            prev = info.status;
+                            n
+                        }
+                        Err(_) => None,
+                    },
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            };
+            let Some(n) = notice else { continue };
+            if self.notify(me, target, n).await.is_err() {
+                // The watcher is gone, or its own host is stopping.
+                return;
+            }
+            if span == Span::Turn && n.ends_turn() {
+                return;
+            }
+        }
+    }
+
+    /// Delivers `notice` about `target` to `me`, signed by this host.
+    async fn notify(
+        &self,
+        me: &AgentAddr,
+        target: &AgentAddr,
+        n: Notice,
+    ) -> Result<(), AgentError> {
+        let outcome = if n.carries_outcome() {
+            self.events(target, u64::MAX, 1)
+                .await
+                .ok()
+                .map(|e| render::turn_outcome(&e))
+        } else {
+            None
+        };
+        let host = AgentAddr {
+            host: self.self_name().await?,
+            session: None,
+        };
+        self.deliver(&host, me, &n.text(target, outcome.as_deref()))
+            .await
     }
 
     pub async fn status(&self, target: &AgentAddr) -> Result<SessionInfo, AgentError> {
@@ -467,10 +728,10 @@ impl Agents {
         timeout: Duration,
     ) -> Result<WaitOutcome, AgentError> {
         let id = session_of(target)?;
-        let Watch {
+        let Subscription {
             mut pushes,
             mut connected,
-        } = self.watch(&target.host).await?;
+        } = self.subscribe(&target.host).await?;
         let status = self.status(target).await?.status;
         if render::reached(status, &until) {
             return Ok(WaitOutcome {

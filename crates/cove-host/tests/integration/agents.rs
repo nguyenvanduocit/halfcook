@@ -204,7 +204,7 @@ async fn send_reaches_a_session_on_another_host() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let mut rx = b.attach(&s2);
-    a.agents().send(&s1, &s2, "hi").await.unwrap();
+    a.agents().send(&s1, &s2, "hi", false).await.unwrap();
     assert_eq!(prompt_text(&mut rx).await, format!("From: {s1}\n\nhi"));
 }
 
@@ -220,10 +220,10 @@ async fn send_to_a_running_session_is_accepted_at_once() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let mut rx = b.attach(&s2);
-    a.agents().send(&s1, &s2, "first").await.unwrap();
+    a.agents().send(&s1, &s2, "first", false).await.unwrap();
     assert_eq!(prompt_text(&mut rx).await, format!("From: {s1}\n\nfirst"));
     let started = Instant::now();
-    a.agents().send(&s1, &s2, "again").await.unwrap();
+    a.agents().send(&s1, &s2, "again", false).await.unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "{:?}",
@@ -241,7 +241,7 @@ async fn wait_returns_when_the_turn_ends() {
     .await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "go").await.unwrap();
+    a.agents().send(&s1, &s2, "go", false).await.unwrap();
     let out = a
         .agents()
         .wait(&s2, vec![SessionStatus::Idle], Duration::from_secs(10))
@@ -275,7 +275,7 @@ async fn wait_errors_when_the_peer_goes_away() {
     .await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "go").await.unwrap();
+    a.agents().send(&s1, &s2, "go", false).await.unwrap();
     let agents = a.agents();
     let target = s2.clone();
     let waiting = tokio::spawn(async move {
@@ -299,7 +299,7 @@ async fn unreachable_host_fails_fast() {
     let s1 = a.new_session().await;
     let to: AgentAddr = "ghost/01X".parse().unwrap();
     let started = Instant::now();
-    let r = a.agents().send(&s1, &to, "hi").await;
+    let r = a.agents().send(&s1, &to, "hi", false).await;
     assert!(matches!(r, Err(AgentError::Unreachable(_))), "{r:?}");
     assert!(started.elapsed() < REACH * 2);
 }
@@ -309,7 +309,7 @@ async fn result_and_transcript_read_a_remote_session() {
     let (a, b) = pair(Script::new(), Script::new().turn(Turn::reply("done: 42"))).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "work").await.unwrap();
+    a.agents().send(&s1, &s2, "work", false).await.unwrap();
     wait_idle(&a.agents(), &s2).await;
     assert_eq!(a.agents().result(&s2).await.unwrap(), "done: 42");
     let t = a.agents().transcript(&s2, 1, None).await.unwrap();
@@ -345,7 +345,7 @@ async fn send_then_wait_waits_for_the_turn() {
     let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "question").await.unwrap();
+    a.agents().send(&s1, &s2, "question", false).await.unwrap();
     wait_idle(&a.agents(), &s2).await;
     assert_eq!(a.agents().result(&s2).await.unwrap(), "answer");
 }
@@ -364,7 +364,7 @@ async fn send_to_a_slow_starting_session_is_not_reported_unreachable() {
     let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "hello").await.unwrap();
+    a.agents().send(&s1, &s2, "hello", false).await.unwrap();
 }
 
 fn all_sessions() -> SessionQuery {
@@ -522,4 +522,64 @@ async fn query_sessions_pages_through_every_host() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 3);
+}
+
+#[tokio::test]
+async fn send_with_watch_notifies_when_the_turn_ends() {
+    let (a, b) = pair(
+        Script::new().turn(Turn::reply("noted")),
+        Script::new().turn(Turn::reply("done")),
+    )
+    .await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    let mut rx = a.attach(&s1);
+    a.agents().send(&s1, &s2, "go", true).await.unwrap();
+    assert_eq!(
+        prompt_text(&mut rx).await,
+        format!("From: A\n\n{s2} finished.\n\ndone")
+    );
+}
+
+#[tokio::test]
+async fn send_with_watch_to_a_busy_session_waits_for_its_queue() {
+    let (a, b) = pair(
+        Script::new().turn(Turn::reply("noted")),
+        Script::new()
+            .turn(Turn::reply("first done").delay(Duration::from_secs(1)))
+            .turn(Turn::reply("second done")),
+    )
+    .await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    let mut rx = a.attach(&s1);
+    a.agents().send(&s1, &s2, "first", false).await.unwrap();
+    a.agents().send(&s1, &s2, "second", true).await.unwrap();
+    // No notice between the two turns: the session stays running until its queue is empty.
+    assert_eq!(
+        prompt_text(&mut rx).await,
+        format!("From: A\n\n{s2} finished.\n\nsecond done")
+    );
+}
+
+#[tokio::test]
+async fn watch_notifies_a_lost_connection() {
+    let (a, b) = pair(
+        Script::new().turn(Turn::reply("noted")),
+        Script::new().turn(Turn::reply("slow").delay(Duration::from_secs(30))),
+    )
+    .await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    a.agents().send(&s1, &s2, "go", false).await.unwrap();
+    let mut rx = a.attach(&s1);
+    let w = a.agents().watch(&s1, &s2).await.unwrap();
+    assert_eq!(w.status, SessionStatus::Running);
+    b.daemon.stop().await;
+    assert!(
+        prompt_text(&mut rx)
+            .await
+            .starts_with("From: A\n\nLost the connection to B."),
+    );
+    assert!(a.agents().unwatch(&s1, &s2).unwrap());
 }

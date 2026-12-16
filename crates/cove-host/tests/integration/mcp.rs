@@ -187,7 +187,9 @@ async fn lists_all_tools() {
             "status",
             "transcript",
             "unarchive_session",
+            "unwatch",
             "wait",
+            "watch",
             "whoami"
         ]
     );

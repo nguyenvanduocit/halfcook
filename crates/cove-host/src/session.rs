@@ -1192,7 +1192,9 @@ impl Actor {
     }
 
     async fn on_agent_event(&mut self, ev: AgentEvent) {
-        if matches!(&ev, AgentEvent::System { subtype, .. } if subtype == "init") && self.turn.is_none() {
+        if matches!(&ev, AgentEvent::System { subtype, .. } if subtype == "init")
+            && self.turn.is_none()
+        {
             // Every turn opens with `init`; one this session did not prompt is the CLI's own.
             self.turn = Some(Turn::Own);
             self.set_status(SessionStatus::Running, None);
@@ -1285,16 +1287,6 @@ impl Actor {
         if self.turn.as_mut().is_some_and(|t| t.ended_by(&ev)) {
             self.turn = None;
             self.withdraw_pending("turn ended");
-            // Subagents the turn launched keep working: the session stays `Running` until they end.
-            if !self.subagents_running() {
-                self.set_status(SessionStatus::Idle, reason);
-            }
-            self.refresh_context().await;
-            self.refresh_branch().await;
-            if self.account.as_ref().is_some_and(Lease::unusable) {
-                // The next prompt resumes this conversation on another account.
-                self.stop_claude().await;
-            }
             let inflight = self.inflight.take();
             if rejected
                 && self.account_retries < ACCOUNT_RETRIES
@@ -1302,6 +1294,18 @@ impl Actor {
             {
                 self.account_retries += 1;
                 self.queue.push_front(Queued { replay: true, ..q });
+            }
+            // `Idle` only when nothing follows: a queued prompt or a resend starts below, and the
+            // session stays `Running` through it. Subagents the turn launched keep it `Running` too.
+            let next = !self.queue.is_empty() && self.disk_failure.is_none();
+            if !next && !self.subagents_running() {
+                self.set_status(SessionStatus::Idle, reason);
+            }
+            self.refresh_context().await;
+            self.refresh_branch().await;
+            if self.account.as_ref().is_some_and(Lease::unusable) {
+                // The next prompt resumes this conversation on another account.
+                self.stop_claude().await;
             }
             self.pump().await;
         }
@@ -1821,7 +1825,9 @@ fn turn_result(ev: &AgentEvent) -> Option<&TurnResult> {
 }
 
 fn answers(r: &TurnResult, uuid: &str) -> bool {
-    r.user_message_uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid))
+    r.user_message_uuids
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(uuid))
 }
 
 fn user_message(q: Queued) -> UserMessage {

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use cove_net::{AuthState, Caller, Handler, NetError, Node, ServerHandle, serve};
 use cove_proto::{
-    AttachFrom, ControlPush, ErrorCode, HostInfo, NodeAuth, NodeState, Request, Response, SessionEvent,
-    SessionId, SessionStatus, TitleSource,
+    AttachFrom, ControlPush, ErrorCode, HostInfo, NodeAuth, NodeState, Request, Response,
+    SessionEvent, SessionId, SessionStatus, TitleSource,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -87,6 +87,8 @@ pub struct Daemon {
     assigned_name: Mutex<Option<String>>,
     sessions: Mutex<HashMap<SessionId, SessionHandle>>,
     tailnet: tokio::sync::Mutex<Tailnet>,
+    /// The sessions agents of this host watch (`Agents::watch`).
+    watches: crate::agents::Watches,
 }
 
 /// A running daemon; `stop` closes listeners, the tailnet node and every Claude process.
@@ -166,6 +168,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         assigned_name: Mutex::new(None),
         sessions: Mutex::new(HashMap::new()),
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
+        watches: crate::agents::Watches::default(),
     });
     // What the CLI offers is known before any session starts.
     let probe = daemon.ctx.clone();
@@ -315,6 +318,10 @@ impl Daemon {
 
     pub(crate) fn peers(&self) -> &Peers {
         &self.peers
+    }
+
+    pub(crate) fn watches(&self) -> &crate::agents::Watches {
+        &self.watches
     }
 
     /// Queues a delivered prompt. When the session was idle, answers once its status has moved
@@ -684,7 +691,9 @@ impl Daemon {
                     store
                         .session(&session)
                         .and_then(|r| store.project(&r.info.project_id))
-                        .ok_or_else(|| error(ErrorCode::NotFound, format!("session {session} not found")))?
+                        .ok_or_else(|| {
+                            error(ErrorCode::NotFound, format!("session {session} not found"))
+                        })?
                         .path
                 };
                 let (media_type, bytes) =
