@@ -27,6 +27,14 @@ Other commands: `cove-host reload` (restart), `cove-host logout`, `cove-host doc
 
 State lives in `~/Library/Application Support/cove/host`; the log is `cove-host.log` there.
 
+### Linux host
+
+Build on the machine (`cargo build --release -p cove-host`), or cross-build from a Mac with `cargo zigbuild --release -p cove-host --target x86_64-unknown-linux-gnu.2.36` (pick the glibc version of the host), then copy the binary to `~/cove-bin`. `cove-host install` writes the systemd user service `cove-host.service` and starts it. It runs while you are logged in; `sudo loginctl enable-linger $USER` keeps it running without a login.
+
+Where there is no systemd user manager (a container), start `~/cove-bin/cove-host run` from the machine's own startup. The host needs direct access to Tailscale (`controlplane.tailscale.com`, `login.tailscale.com`, `derp*.tailscale.com` on TCP 443; UDP 3478 and 41641 for direct connections); it does not go through `http_proxy`/`https_proxy`.
+
+State lives in `$XDG_DATA_HOME/cove/host` (`~/.local/share/cove/host`). Without `SHELL` set, the host passes its own environment to `claude` instead of a login shell's.
+
 ### Several Claude accounts
 
 By default `claude` uses the host's own login. To spread sessions over several accounts, create a token for each with `claude setup-token` and add it:

@@ -23,13 +23,30 @@ pub const DATA_PROTOCOL: &str = "cove.data.events.v1";
 pub const PORT: u16 = 7443;
 
 /// The host's default state directory: `~/Library/Application Support/cove/host`.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 #[must_use]
 pub fn default_host_dir() -> std::path::PathBuf {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
     home.join("Library/Application Support/cove/host")
+}
+
+/// The host's default state directory on Linux: `$XDG_DATA_HOME/cove/host`, `~/.local/share/cove/host`
+/// when that is unset.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[must_use]
+pub fn default_host_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default()
+                .join(".local/share")
+        })
+        .join("cove/host")
 }
 
 /// The host's default state directory on Windows: `%APPDATA%\cove\host`, in the user's own profile.

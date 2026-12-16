@@ -10,7 +10,7 @@ pub mod envcap;
 pub mod eventlog;
 pub mod folders;
 pub mod images;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub mod launchd;
 pub mod launcher;
 pub mod mapping;
@@ -21,5 +21,7 @@ pub mod procscan;
 pub mod schtask;
 pub mod session;
 pub mod store;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod systemd;
 
 mod roster;

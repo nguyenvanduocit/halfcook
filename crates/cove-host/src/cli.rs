@@ -11,11 +11,13 @@ use cove_net::{Control, Dialer};
 use cove_proto::{NodeAuth, NodeState, Request, Response};
 
 use crate::daemon::{DaemonConfig, key_expiry_hint, socket_path};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use crate::launchd as autostart;
 use crate::launcher::{Launcher as _, RealLauncher};
 #[cfg(windows)]
 use crate::schtask as autostart;
+#[cfg(all(unix, not(target_os = "macos")))]
+use crate::systemd as autostart;
 
 #[derive(Parser)]
 #[command(
@@ -56,7 +58,7 @@ enum Cmd {
     },
     /// Sign the host's tailnet node out and forget its keys.
     Logout,
-    /// Install and start the LaunchAgent (on Windows, a Scheduled Task run at logon).
+    /// Install and start the LaunchAgent (on Windows, a Scheduled Task run at logon; on Linux, a systemd user service).
     Install {
         /// Serve the unix socket only: cove on this Mac reaches it, other machines do not.
         #[arg(long)]
