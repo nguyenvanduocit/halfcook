@@ -13,7 +13,7 @@ use serde_json::Value;
 use shadcn::{
     BadgeVariant, BubbleAlign, BubbleProps, BubbleVariant, ButtonSize, ButtonVariant,
     CodeBlockContentProps, CodeBlockProps, MessageProps, Shimmer, ShimmerExt, badge, bubble,
-    button, code_block, input, message, native_select, native_select_option, theme, tooltip,
+    button, code_block, input, message, native_select, native_select_option, tabs, theme, tooltip,
 };
 
 use crate::app::{
@@ -134,6 +134,11 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             ..
         } if crate::view::is_agent(name) => agent_rows(cx, id, input, result.as_ref(), children),
         Item::Tool { name, input, .. } if name == "SendMessage" => sent_row(cx, input),
+        // Shown once the call has a result; until then the question card below it is where it is answered.
+        Item::Tool { name, body, .. } if name == "AskUserQuestion" => match body {
+            ToolBody::Asked(asked) => asked_list(asked).into_element(),
+            _ => Element::Empty,
+        },
         Item::Tool {
             id,
             name,
@@ -752,6 +757,7 @@ fn tool_body(
                     .take(MAX_LINES)
                     .map(|l| line_view('+', l, Some(Color::hex(GREEN).opacity(0.15)))),
             ),
+        ToolBody::Asked(asked) => asked_list(asked),
         ToolBody::Raw(v) => tool_text(&present::cut(
             &present::tool_input_text(name, v),
             MAX_TOOL_TEXT,
@@ -1055,6 +1061,65 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
                 .into_element()
         }
     }
+}
+
+/// An answered question, as an event in the conversation: a "Claude asked" card holding the question and the
+/// user's answer; several questions as tabs titled by their headers.
+fn asked_list(asked: &[present::Asked]) -> Div {
+    let card = card_box(theme().muted_foreground, Icon::CircleHelp, "Claude asked").named("asked");
+    let [one] = asked else {
+        let asked = asked.to_vec();
+        return card.child(tabs(gui::Bind::default_value("0".to_owned()), move |cx| {
+            let mut parts = vec![cx.list(|l| {
+                asked
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let title = if a.header.is_empty() {
+                            format!("Question {}", i.saturating_add(1))
+                        } else {
+                            a.header.clone()
+                        };
+                        l.trigger(i.to_string(), title)
+                    })
+                    .collect()
+            })];
+            parts.extend(
+                asked
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| cx.content(i.to_string()).child(asked_answer(a)).finish()),
+            );
+            parts
+        }));
+    };
+    card.child(
+        column(6.0)
+            .when(!one.header.is_empty(), |c| {
+                c.child(row(0.0).child(badge(BadgeVariant::Secondary).child(one.header.clone())))
+            })
+            .child(asked_answer(one)),
+    )
+}
+
+/// The question in muted words, then the answer with a check, or "Not answered".
+fn asked_answer(a: &present::Asked) -> Div {
+    let t = theme();
+    let answer = match &a.answer {
+        Some(answer) => row(6.0)
+            .align_items(Align::Start)
+            .child(icon(Icon::Check).size(14.0).text_color(Color::hex(GREEN)).margin_top(3.0))
+            .child(text(answer.clone()).font_weight(500).min_width(0.0)),
+        None => row(0.0).child(text("Not answered").italic(true).text_color(t.muted_foreground)),
+    };
+    column(6.0)
+        .child(
+            text(a.question.clone())
+                .text_size(13.0)
+                .line_height(20.0)
+                .text_color(t.muted_foreground),
+        )
+        .child(answer)
 }
 
 fn question_card(cx: &Cx, request_id: &RequestId, questions: &Value) -> Element {

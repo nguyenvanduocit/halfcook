@@ -348,7 +348,9 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
                 ..
             }) = find_tool(items, &tool_use_id)
             {
-                if let Some(b) = crate::diff::from_tool(name, input, structured.as_ref()) {
+                if name == "AskUserQuestion" {
+                    *body = ToolBody::Asked(crate::present::asked(input, structured.as_ref()));
+                } else if let Some(b) = crate::diff::from_tool(name, input, structured.as_ref()) {
                     *body = b;
                 }
                 *result = Some(ToolResult { content, is_error });

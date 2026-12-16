@@ -207,8 +207,8 @@ fn flush(parts: &mut Vec<Part>, steps: &mut Vec<(String, Item)>) {
     }
 }
 
-/// The fold of a finished answer: the work before its last reply and after its last agent row (a launch or a
-/// send, content that is never folded), when that holds a tool call or an earlier reply (thoughts alone are not worth a fold).
+/// The fold of a finished answer: the work before its last reply and after its last content row (a launch, a
+/// send or a question, never folded), when that holds a tool call or an earlier reply (thoughts alone are not worth a fold).
 fn fold_of(parts: &[Part]) -> Option<Fold> {
     let reply = parts.iter().rposition(
         |p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Assistant { .. })),
@@ -434,9 +434,9 @@ pub(crate) fn latest_todos(items: &[Item]) -> Vec<Todo> {
         .collect()
 }
 
-/// A tool call shown as content, as a reply is: an agent launch, or words sent to one.
+/// A tool call shown as content, as a reply is: an agent launch, words sent to one, or a question put to the user.
 pub(crate) fn is_content(tool: &str) -> bool {
-    crate::view::is_agent(tool) || tool == "SendMessage"
+    crate::view::is_agent(tool) || matches!(tool, "SendMessage" | "AskUserQuestion")
 }
 
 #[cfg(test)]

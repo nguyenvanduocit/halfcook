@@ -78,6 +78,35 @@ pub fn questions(v: &Value) -> Vec<Question> {
         .unwrap_or_default()
 }
 
+/// One question of an answered AskUserQuestion call, with what the user picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub header: String,
+    pub question: String,
+    /// The chosen labels and "Other" text as one line; `None` when the user gave none.
+    pub answer: Option<String>,
+}
+
+/// The questions of an AskUserQuestion call's `input`, each with its answer from the tool result's structured
+/// `answers` (question text → answer).
+#[must_use]
+pub fn asked(input: &Value, structured: Option<&Value>) -> Vec<Asked> {
+    let answers = structured.and_then(|s| s.get("answers"));
+    questions(input.get("questions").unwrap_or(&Value::Null))
+        .into_iter()
+        .map(|q| Asked {
+            answer: answers
+                .and_then(|a| a.get(&q.question))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned),
+            header: q.header,
+            question: q.question,
+        })
+        .collect()
+}
+
 /// `AnswerQuestion.answers`: question text → the chosen labels in option order, then the "Other" text, joined
 /// by ", ". A question with nothing chosen is left out.
 #[must_use]
