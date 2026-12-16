@@ -1456,6 +1456,14 @@ mod tests {
                 done("s5"),
                 sub(EventKind::Text { text: "All three are fixed and checked in Dev A:\n\n1. Title wraps at word ends.\n2. The row count matches.\n3. The panel keeps its width.".into() }),
                 EventKind::BackgroundTasks { tasks: vec![] },
+                EventKind::Done { cost_usd: None },
+                EventKind::UserPrompt { text: "Send this message to background agent a3d79ab66f8040616 with the SendMessage tool, word for word, and do nothing else:\n\nAlso check the dark theme.".into(), images: vec![] },
+                EventKind::ToolUse { id: "send1".into(), name: "SendMessage".into(), server: false,
+                    input: serde_json::json!({"to": "a3d79ab66f8040616", "message": "Also check the dark theme."}) },
+                EventKind::ToolResult { tool_use_id: "send1".into(), content: serde_json::json!("Resuming agent"), is_error: false, structured: None },
+                EventKind::Text { text: "Sent.".into() },
+                EventKind::Done { cost_usd: None },
+                sub(EventKind::Text { text: "Dark theme checked: all three look right there too.".into() }),
             ]);
         }
         let component = move || {

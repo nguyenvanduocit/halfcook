@@ -124,7 +124,8 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             result,
             children,
             ..
-        } if crate::chat_parts::is_agent(name) => agent_rows(cx, id, input, result.as_ref(), children),
+        } if crate::view::is_agent(name) => agent_rows(cx, id, input, result.as_ref(), children),
+        Item::Tool { name, input, .. } if name == "SendMessage" => sent_row(cx, input),
         Item::Tool {
             id,
             name,
@@ -558,6 +559,27 @@ fn agent_rows(cx: &Cx, id: &str, input: &Value, result: Option<&ToolResult>, chi
             },
         ))
         .into_element()
+}
+
+/// Words the main session sent: to one of its agents, "Sent to subagent" with what it does, opening it; to anyone
+/// else, "Sent to" with the recipient.
+fn sent_row(cx: &Cx, input: &Value) -> Element {
+    let to = input.get("to").and_then(Value::as_str).unwrap_or_default();
+    let agent = cx.pane.transcript.with_untracked(|t| match t.agent(to) {
+        Some(Item::Tool { id, input, .. }) => Some((id.clone(), present::tool_summary("Agent", input))),
+        _ => None,
+    });
+    match agent {
+        Some((id, what)) => agent_row("agent-sent", &id, cx.pane, "Sent to subagent", &what, None, true),
+        None => {
+            let t = theme();
+            row(8.0)
+                .named("sent-to")
+                .child(text("Sent to").text_color(t.muted_foreground).flex_shrink(0.0))
+                .child(text(to.to_owned()).truncate(true).min_width(0.0))
+                .into_element()
+        }
+    }
 }
 
 /// One clickable agent row: a muted `label`, what the agent does, then its model or a chevron.

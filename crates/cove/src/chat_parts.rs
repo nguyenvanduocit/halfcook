@@ -146,7 +146,7 @@ fn answer_turn(
                 continue;
             }
             // A launched agent is content, as a reply is: it ends a group of steps rather than joining one.
-            Item::Tool { id, name, .. } if !is_agent(name) => {
+            Item::Tool { id, name, .. } if !is_content(name) => {
                 steps.push((format!("tool/{id}"), (*item).clone()));
                 continue;
             }
@@ -207,8 +207,8 @@ fn flush(parts: &mut Vec<Part>, steps: &mut Vec<(String, Item)>) {
     }
 }
 
-/// The fold of a finished answer: the work before its last reply and after the last agent it launched (an agent
-/// is content, never folded), when that holds a tool call or an earlier reply (thoughts alone are not worth a fold).
+/// The fold of a finished answer: the work before its last reply and after its last agent row (a launch or a
+/// send, content that is never folded), when that holds a tool call or an earlier reply (thoughts alone are not worth a fold).
 fn fold_of(parts: &[Part]) -> Option<Fold> {
     let reply = parts.iter().rposition(
         |p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Assistant { .. })),
@@ -216,7 +216,7 @@ fn fold_of(parts: &[Part]) -> Option<Fold> {
     let from = parts
         .get(..reply)?
         .iter()
-        .rposition(|p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Tool { name, .. } if is_agent(name))))
+        .rposition(|p| matches!(p, Part::One { item, .. } if matches!(item.as_ref(), Item::Tool { name, .. } if is_content(name))))
         .map_or(0, |a| a.saturating_add(1));
     let before = parts.get(from..reply)?;
     let worked = before
@@ -354,7 +354,7 @@ pub(crate) fn run_title(tools: &[Item]) -> String {
             }
             "Bash" => commands = commands.saturating_add(1),
             "Grep" | "Glob" | "WebSearch" => searches = searches.saturating_add(1),
-            n if is_agent(n) => agents = agents.saturating_add(1),
+            n if crate::view::is_agent(n) => agents = agents.saturating_add(1),
             _ => other = other.saturating_add(1),
         }
     }
@@ -433,9 +433,9 @@ pub(crate) fn latest_todos(items: &[Item]) -> Vec<Todo> {
         .collect()
 }
 
-/// A tool call that launches an agent, whose work nests under it.
-pub(crate) fn is_agent(tool: &str) -> bool {
-    matches!(tool, "Task" | "Agent")
+/// A tool call shown as content, as a reply is: an agent launch, or words sent to one.
+pub(crate) fn is_content(tool: &str) -> bool {
+    crate::view::is_agent(tool) || tool == "SendMessage"
 }
 
 #[cfg(test)]

@@ -142,6 +142,7 @@ impl Transcript {
                 );
             }
             kind => {
+                let sent = sent_to(&kind);
                 match &kind {
                     EventKind::UserPrompt { .. } => {
                         self.header.account = None;
@@ -153,7 +154,19 @@ impl Transcript {
                     }
                     _ => {}
                 }
-                apply_to(&mut self.items, kind, crate::present::unix_seconds(&ev.at));
+                let at = crate::present::unix_seconds(&ev.at);
+                apply_to(&mut self.items, kind, at);
+                // Words the main session sent an agent are the agent's next prompt, at the point they arrived.
+                if let Some((to, text)) = sent
+                    && let Some(tool) = self.agent_tool_id(&to)
+                    && let Some(Item::Tool { children, .. }) = find_tool(&mut self.items, &tool)
+                {
+                    children.push(Item::User {
+                        text,
+                        images: Vec::new(),
+                        at,
+                    });
+                }
                 if ev.truncated {
                     self.items.push(Item::Truncated);
                 }
@@ -239,6 +252,33 @@ impl Transcript {
                 _ => return None,
             }
         }
+    }
+
+    /// The `Agent`/`Task` call that launched the agent with id `agent` (its task id while it runs, else the id its
+    /// launch result names).
+    pub fn agent(&self, agent: &str) -> Option<&Item> {
+        self.tool(&self.agent_tool_id(agent)?)
+    }
+
+    fn agent_tool_id(&self, agent: &str) -> Option<String> {
+        if let Some(id) = self
+            .header
+            .running_tasks
+            .iter()
+            .find(|t| t.id == agent)
+            .and_then(|t| t.tool_use_id.clone())
+        {
+            return Some(id);
+        }
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Tool {
+                id,
+                name,
+                result: Some(r),
+                ..
+            } if is_agent(name) && named_agent(&r.content).as_deref() == Some(agent) => Some(id.clone()),
+            _ => None,
+        })
     }
 
     /// Seq of the oldest event shown; `LoadBefore` asks for turns before it.
@@ -373,6 +413,37 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
         | EventKind::StatusChanged { .. }
         | EventKind::Draft { .. } => {}
     }
+}
+
+/// A tool call that launches an agent, whose work nests under it.
+pub(crate) fn is_agent(tool: &str) -> bool {
+    matches!(tool, "Task" | "Agent")
+}
+
+/// The id after `agentId:` in a background agent's launch result.
+pub(crate) fn named_agent(content: &Value) -> Option<String> {
+    let text = match content {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let rest = text.split("agentId:").nth(1)?;
+    let id: String = rest
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// The recipient and words of a main-session `SendMessage` call.
+fn sent_to(kind: &EventKind) -> Option<(String, String)> {
+    let EventKind::ToolUse { name, input, .. } = kind else {
+        return None;
+    };
+    if name != "SendMessage" {
+        return None;
+    }
+    Some((input.get("to")?.as_str()?.to_owned(), input.get("message")?.as_str()?.to_owned()))
 }
 
 /// The tool call with `id`, searched newest first, including subagent calls.

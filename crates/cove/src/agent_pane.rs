@@ -7,7 +7,6 @@ use cove_proto::{Request, TaskInfo};
 use gui::component::dynamic_view;
 use gui::prelude::*;
 use gui::{Callback, Color, Element, Icon, Signal, icon, text, text_bound};
-use serde_json::Value;
 use shadcn::{ButtonSize, ButtonVariant, button, theme, tooltip};
 
 use crate::app::{App, BLUE, Pane, Undelivered, column, dot, row, send_open};
@@ -172,12 +171,17 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
     })
 }
 
+/// How the main-session prompt that forwards words to an agent begins.
+const FORWARD: &str = "Send this message to background agent ";
+
 /// The main-session prompt that hands `words` to background agent `agent` unchanged.
 fn forward_prompt(agent: &str, words: &str) -> String {
-    format!(
-        "Send this message to background agent {agent} with the SendMessage tool, word for word, and do nothing \
-         else:\n\n{words}"
-    )
+    format!("{FORWARD}{agent} with the SendMessage tool, word for word, and do nothing else:\n\n{words}")
+}
+
+/// A prompt `forward_prompt` wrote: the user's words show in the agent's view, so the main thread hides it.
+pub(crate) fn is_forward(prompt: &str) -> bool {
+    prompt.starts_with(FORWARD)
 }
 
 /// The agent's id for `SendMessage`: its task id while it runs, else the one its launch result names.
@@ -188,24 +192,9 @@ fn agent_id(s: Pane, tool_id: &str) -> Option<String> {
     s.transcript.with(|t| match t.tool(tool_id) {
         Some(Item::Tool {
             result: Some(r), ..
-        }) => named_agent(&r.content),
+        }) => crate::view::named_agent(&r.content),
         _ => None,
     })
-}
-
-/// The id after `agentId:` in a launch result's text.
-fn named_agent(content: &Value) -> Option<String> {
-    let text = match content {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    let rest = text.split("agentId:").nth(1)?;
-    let id: String = rest
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .collect();
-    (!id.is_empty()).then_some(id)
 }
 
 /// The running task launched by tool call `tool_id`, if it still runs.

@@ -8,7 +8,7 @@ use gui::prelude::*;
 use gui::{Callback, Div, Element, Icon, Signal, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast};
 
-use crate::agent_pane::agent_pane;
+use crate::agent_pane::{agent_pane, is_forward};
 use crate::app::{
     App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older,
     new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
@@ -22,6 +22,7 @@ use crate::net::Cmd;
 use crate::present;
 use crate::queue::edit_queue;
 use crate::session_details::session_details;
+use crate::view::Item;
 
 // ── start page ───────────────────────────────────────────────────────────────
 
@@ -192,8 +193,15 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
     let st = app.s;
     let running = move || status_of(st, pane) == Some(SessionStatus::Running);
     let turns = move || {
-        pane.transcript
-            .with(|t| chat_parts::turns(t.items(), running()))
+        pane.transcript.with(|t| {
+            let shown: Vec<Item> = t
+                .items()
+                .iter()
+                .filter(|i| !matches!(i, Item::User { text, .. } if is_forward(text)))
+                .cloned()
+                .collect();
+            chat_parts::turns(&shown, running())
+        })
     };
     let (send_app, retry_app, queue_app, stop_app, mode_app, pick_app, paste_app) = (
         app.clone(),
