@@ -209,6 +209,42 @@ async fn send_reaches_a_session_on_another_host() {
 }
 
 #[tokio::test]
+async fn send_with_files_reaches_the_other_host() {
+    let (a, b) = pair(Script::new(), Script::new().turn(Turn::reply("ok"))).await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    let mut rx = b.attach(&s2);
+    let log = a.work.path().join("a.log");
+    std::fs::write(&log, "line\n").unwrap();
+    let files = cove_host::files::read_attachments(&[log.to_str().unwrap().to_owned()]).unwrap();
+    a.agents().send(&s1, &s2, "see log", &files, false).await.unwrap();
+    let refs = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("event in time")
+            .expect("stream open");
+        if let EventKind::UserPrompt { files, .. } = ev.kind {
+            break files;
+        }
+    };
+    assert_eq!(refs.len(), 1);
+    assert_eq!((refs[0].name.as_str(), refs[0].size), ("a.log", 5));
+    let stored = b
+        ._state
+        .path()
+        .join("sessions")
+        .join(s2.session.as_ref().unwrap().0.as_str())
+        .join("files")
+        .join(&refs[0].id.0)
+        .join("a.log");
+    assert_eq!(std::fs::read(stored).unwrap(), b"line\n");
+
+    let missing = a.work.path().join("gone.txt");
+    let err = cove_host::files::read_attachments(&[missing.to_str().unwrap().to_owned()]).unwrap_err();
+    assert!(err.to_string().contains("gone.txt"), "{err}");
+}
+
+#[tokio::test]
 async fn send_to_a_running_session_is_accepted_at_once() {
     let (a, b) = pair(
         Script::new(),
