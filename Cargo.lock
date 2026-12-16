@@ -954,9 +954,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claude-code-agent"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4b6e2d43d501ea214b679ce8cc346ba19e047c24c9990e4c46637f0922daf1c"
+checksum = "ce8556c47166daf3807553f0991c99c423692d6540e5d7801bfe4531c7af652c"
 dependencies = [
  "async-stream",
  "chrono",
@@ -2473,7 +2473,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
