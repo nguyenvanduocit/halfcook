@@ -66,6 +66,8 @@ pub(crate) struct ChatProps {
     /// ⌘V in the composer: attaches the clipboard's image when it holds one; `true` when it did (the paste is
     /// then taken, else the text is pasted).
     pub on_paste: Rc<dyn Fn() -> bool>,
+    /// The thread's own top row, which the side panel's top row continues beside it.
+    pub header: Slot,
     pub before_thread: Slot,
     pub banner: Slot,
     /// In the composer's toolbar after Attach: the model and effort pickers.
@@ -218,6 +220,7 @@ fn surface(p: Rc<ChatProps>) -> Element {
         .height(pct(100.0))
         .background(t.background)
         .text_color(t.foreground)
+        .child((p.header)())
         .child((p.before_thread)())
         .child(thread(p.clone(), turns, stopped))
         .child(bottom)

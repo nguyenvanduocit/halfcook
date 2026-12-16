@@ -29,8 +29,8 @@ use crate::view::Item;
 
 // ── the page ─────────────────────────────────────────────────────────────────
 
-/// The title row over the start page or the open session's chat, and the side bar's icons on the window's edge
-/// while a session is open.
+/// The start page under its title row, or the open session's chat with its title row and side panel; the side
+/// bar's icons on the window's edge while a session is open.
 pub(crate) fn page(app: App) -> Element {
     let pane = app.s.pane;
     row(0.0)
@@ -38,33 +38,31 @@ pub(crate) fn page(app: App) -> Element {
         .size(pct(100.0))
         .align_items(Align::Stretch)
         .child(
-            column(0.0)
+            div()
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .height(pct(100.0))
-                .child(title_row(app.s, pane))
-                .child(
-                    div()
-                        .flex_grow(1.0)
-                        .min_height(0.0)
-                        .child(dynamic_view(
-                            move || pane.open.with(Option::is_some),
-                            move |open| {
-                                if *open {
-                                    conversation(app.clone(), pane)
-                                } else {
-                                    home(app.clone())
-                                }
-                            },
-                        )),
-                ),
+                .child(dynamic_view(
+                    move || pane.open.with(Option::is_some),
+                    move |open| {
+                        if *open {
+                            conversation(app.clone(), pane)
+                        } else {
+                            column(0.0)
+                                .size(pct(100.0))
+                                .child(title_row(app.s, pane))
+                                .child(div().flex_grow(1.0).min_height(0.0).child(home(app.clone())))
+                                .into_element()
+                        }
+                    },
+                )),
         )
         .child(show(move || pane.open.with(Option::is_some), move || rail(pane)))
         .into_element()
 }
 
-/// The open session's status and title, on the window buttons' line; a press on it moves the window, like the
-/// sidebar's top row. Empty while no session is open.
+/// The open session's status and title, on the window buttons' line, over the thread; the side panel's top row
+/// continues it. A press on it moves the window, like the sidebar's top row. Empty while no session is open.
 fn title_row(s: State, pane: Pane) -> Div {
     let t = theme();
     let title = move || match open_session_info(s, pane) {
@@ -471,6 +469,7 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         }),
         on_pick_files: Some(Callback::new(move |()| pick_images(&pick_app))),
         on_paste: Rc::new(move || paste_image(&paste_app)),
+        header: Rc::new(move || title_row(st, pane).into_element()),
         before_thread: older,
         banner,
         settings,

@@ -139,6 +139,7 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
         on_mode: Callback::new(|_: String| {}),
         on_pick_files: None,
         on_paste: Rc::new(|| false),
+        header: none.clone(),
         before_thread: none.clone(),
         banner: none.clone(),
         settings: none.clone(),

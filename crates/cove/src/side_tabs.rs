@@ -7,7 +7,7 @@ use gui::{Color, Element, Icon, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, button, theme, tooltip};
 
 use crate::agent_pane;
-use crate::app::{App, Pane, column, row};
+use crate::app::{App, Pane, column, row, title_row_height};
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +108,8 @@ pub(crate) fn rail(pane: Pane) -> Element {
         .height(pct(100.0))
         .flex_shrink(0.0)
         .align_items(Align::Center)
-        .padding_top(6.0)
+        // The first icon centres on the title row's line.
+        .padding_top(move || (title_row_height() - 32.0) / 2.0)
         .background(t.sidebar)
         .border_left(1.0)
         .border_color(t.sidebar_border)
@@ -193,13 +194,17 @@ fn rail_icon(
     .into_element()
 }
 
-/// The panel: the shown view's name over the view. An agent's heading has an X that takes it off the bar.
+/// The panel: its top row, which continues the thread's title row with the shown view's name, over the view. An
+/// agent's top row has an X that takes it off the bar.
 pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
     let t = theme();
     let heading = row(8.0)
         .named("side-heading")
-        .height(36.0)
+        .window_drag(true)
+        .height(title_row_height)
         .flex_shrink(0.0)
+        .border_bottom(1.0)
+        .border_color(t.border)
         .padding_left(16.0)
         .padding_right(8.0)
         .child(
@@ -280,8 +285,7 @@ fn scrolled(view: Element) -> Element {
         .width(pct(100.0))
         .height(pct(100.0))
         .overflow_y(Overflow::Scroll)
-        .padding_x(16.0)
-        .padding_bottom(16.0)
+        .padding(16.0)
         .child(view)
         .into_element()
 }
