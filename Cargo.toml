@@ -42,7 +42,8 @@ incremental = true
 cove = { opt-level = 0 }
 cove-net = { opt-level = 0 }
 
-# tailscale-rs fork: Device::peers (every tailnet peer, for host discovery) on top of the Windows
-# WSAECONNRESET fix (UDP receive keeps running on connection resets). Remove once upstream has both.
+# tailscale-rs fork: Device::peers (every tailnet peer, for host discovery), the Windows
+# WSAECONNRESET fix (UDP receive keeps running on connection resets), and netstack TCP tuned for
+# lossy links (256 KiB window, 200ms RTO floor). Remove once upstream has all three.
 [patch."https://github.com/tailscale/tailscale-rs"]
-tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "33f52ea1a178a707e213bd5fd121151a87d6cb77" }
+tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "40b2bc451580536a2c4db332b6a3ed738a3491db" }

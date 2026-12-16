@@ -2473,7 +2473,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -5406,8 +5406,7 @@ dependencies = [
 [[package]]
 name = "smoltcp"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+source = "git+https://github.com/smoltcp-rs/smoltcp?rev=7de37764f793ad70c44096d746f9f8715496709b#7de37764f793ad70c44096d746f9f8715496709b"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",
@@ -5586,7 +5585,7 @@ dependencies = [
 [[package]]
 name = "tailscale"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "axum",
  "cfg-if",
@@ -5973,7 +5972,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "ts_array256"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "heapless",
  "smallvec",
@@ -5984,7 +5983,7 @@ dependencies = [
 [[package]]
 name = "ts_bart"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "cfg-if",
  "heapless",
@@ -5997,7 +5996,7 @@ dependencies = [
 [[package]]
 name = "ts_bart_packetfilter"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "hashbrown 0.17.2",
  "smallvec",
@@ -6011,7 +6010,7 @@ dependencies = [
 [[package]]
 name = "ts_bitset"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "cfg-if",
  "static_assertions",
@@ -6020,7 +6019,7 @@ dependencies = [
 [[package]]
 name = "ts_capabilityversion"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "serde",
 ]
@@ -6028,7 +6027,7 @@ dependencies = [
 [[package]]
 name = "ts_control"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6062,7 +6061,7 @@ dependencies = [
 [[package]]
 name = "ts_control_noise"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6084,7 +6083,7 @@ dependencies = [
 [[package]]
 name = "ts_control_serde"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "base64 0.23.1",
  "ipnet",
@@ -6103,7 +6102,7 @@ dependencies = [
 [[package]]
 name = "ts_dataplane"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bitrs",
  "bytes",
@@ -6123,7 +6122,7 @@ dependencies = [
 [[package]]
 name = "ts_derp"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bytes",
  "crypto_box",
@@ -6149,7 +6148,7 @@ dependencies = [
 [[package]]
 name = "ts_disco_protocol"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "aead 0.6.1",
  "crypto_box",
@@ -6164,7 +6163,7 @@ dependencies = [
 [[package]]
 name = "ts_dynbitset"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "smallvec",
  "ts_bitset",
@@ -6173,7 +6172,7 @@ dependencies = [
 [[package]]
 name = "ts_http_util"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bytes",
  "futures",
@@ -6193,7 +6192,7 @@ dependencies = [
 [[package]]
 name = "ts_keys"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "crypto_box",
  "serde",
@@ -6206,7 +6205,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "smallvec",
  "thiserror 2.0.21",
@@ -6215,7 +6214,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store_kameo"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "futures",
  "kameo",
@@ -6226,7 +6225,7 @@ dependencies = [
 [[package]]
 name = "ts_kv_store_tokio"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -6237,7 +6236,7 @@ dependencies = [
 [[package]]
 name = "ts_netcheck"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bytes",
  "stun-rs",
@@ -6253,7 +6252,7 @@ dependencies = [
 [[package]]
 name = "ts_netmon"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6280,7 +6279,7 @@ dependencies = [
 [[package]]
 name = "ts_netstack_smoltcp"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bytes",
  "flume",
@@ -6295,7 +6294,7 @@ dependencies = [
 [[package]]
 name = "ts_nodecapability"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "cfg-if",
  "serde",
@@ -6305,7 +6304,7 @@ dependencies = [
 [[package]]
 name = "ts_noise"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "aead 0.6.1",
  "blake2",
@@ -6321,7 +6320,7 @@ dependencies = [
 [[package]]
 name = "ts_packet"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "aead 0.6.1",
  "bytes",
@@ -6334,7 +6333,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "hashbrown 0.17.2",
  "ipnet",
@@ -6345,7 +6344,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter_serde"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "ipnet",
  "nom 8.0.0",
@@ -6358,7 +6357,7 @@ dependencies = [
 [[package]]
 name = "ts_packetfilter_state"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_serde",
@@ -6367,7 +6366,7 @@ dependencies = [
 [[package]]
 name = "ts_peercapability"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "serde",
  "url",
@@ -6376,7 +6375,7 @@ dependencies = [
 [[package]]
 name = "ts_runtime"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "bytes",
  "futures",
@@ -6419,12 +6418,12 @@ dependencies = [
 [[package]]
 name = "ts_time"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 
 [[package]]
 name = "ts_tls_util"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -6436,7 +6435,7 @@ dependencies = [
 [[package]]
 name = "ts_transport"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "dyn-eq",
  "dyn-hash",
@@ -6450,7 +6449,7 @@ dependencies = [
 [[package]]
 name = "ts_tunnel"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "aead 0.6.1",
  "blake2",
@@ -6468,7 +6467,7 @@ dependencies = [
 [[package]]
 name = "ts_util"
 version = "0.8.0"
-source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=33f52ea1a178a707e213bd5fd121151a87d6cb77#33f52ea1a178a707e213bd5fd121151a87d6cb77"
+source = "git+https://github.com/nguyenvanduocit/tailscale-rs?rev=40b2bc451580536a2c4db332b6a3ed738a3491db#40b2bc451580536a2c4db332b6a3ed738a3491db"
 dependencies = [
  "futures-core",
  "heapless",
