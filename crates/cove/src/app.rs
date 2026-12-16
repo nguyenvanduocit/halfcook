@@ -786,7 +786,6 @@ fn clear_pane(app: &App, pane: Pane) {
     stop_streaming(app, pane);
     gui::batch(|| {
         pane.open.set(None);
-        pane.side.update(SideTabs::forget_agents);
         pane.context_detail.set(None);
         pane.processes.set(None);
         pane.transcript.update(|t| *t = Transcript::default());
@@ -871,7 +870,6 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
     gui::batch(|| {
         pane.loaded.set(cached.is_some());
         pane.expanded.update(BTreeSet::clear);
-        pane.side.update(SideTabs::forget_agents);
         pane.context_detail.set(None);
         pane.processes.set(None);
         pane.transcript.update(|t| *t = cached.unwrap_or_default());

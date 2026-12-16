@@ -481,11 +481,11 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         side_panel: side,
         // An agent the user opened shows even in a narrow page; the other tabs wait for room beside the thread.
         side: Rc::new(move || {
-            pane.side.with(|s| match s.shown() {
+            match crate::side_tabs::shown(pane) {
                 Some(SideTab::Agent(_)) => Side::Always,
                 Some(_) => Side::IfRoom,
                 None => Side::Closed,
-            })
+            }
         }),
         placeholder: "Message Claude…".to_owned(),
         queue_placeholder: "Queue a message for after this turn…".to_owned(),
