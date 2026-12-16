@@ -181,7 +181,7 @@ fn agent_id(s: Pane, tool_id: &str) -> Option<String> {
 }
 
 /// The running task launched by tool call `tool_id`, if it still runs.
-fn running_task(s: Pane, tool_id: &str) -> Option<TaskInfo> {
+pub(crate) fn running_task(s: Pane, tool_id: &str) -> Option<TaskInfo> {
     s.transcript.with(|t| {
         t.header()
             .running_tasks

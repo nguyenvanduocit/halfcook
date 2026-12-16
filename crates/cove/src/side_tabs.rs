@@ -1,17 +1,15 @@
-//! The right panel of a session: a strip of closable tabs (the session's details, its context window, its
-//! background tasks, and one tab per background agent opened) over the active tab's view.
+//! The right side of a session, VS Code style: a bar of icons on the window's edge (the session's details, its
+//! context window, its background tasks, its processes, then one icon per background agent the user opened)
+//! that opens the panel beside the chat on one of them.
 use gui::component::dynamic_view;
 use gui::prelude::*;
 use gui::{Color, Element, Icon, div, icon, text, text_bound};
-use shadcn::{
-    ButtonSize, ButtonVariant, MenuItem, button, dropdown_menu, dropdown_menu_content,
-    dropdown_menu_item, dropdown_menu_trigger, theme, tooltip,
-};
+use shadcn::{ButtonSize, ButtonVariant, button, theme, tooltip};
 
 use crate::agent_pane;
 use crate::app::{App, Pane, column, row};
 
-/// What a tab of the right panel shows.
+/// What the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SideTab {
     Details,
@@ -22,133 +20,224 @@ pub(crate) enum SideTab {
     Agent(String),
 }
 
-/// The right panel's tabs, which one is active, and whether the panel shows. The active tab is always one of
-/// the tabs; the panel closes with its last tab.
+/// The four views the bar always offers, in its order: icon, devtools name, label.
+const FIXED: [(SideTab, Icon, &str, &str); 4] = [
+    (SideTab::Details, Icon::Info, "side-details", "Details"),
+    (SideTab::Context, Icon::PieChart, "side-context", "Context"),
+    (SideTab::Tasks, Icon::Layers, "side-tasks", "Background tasks"),
+    (SideTab::Processes, Icon::Activity, "side-processes", "Processes"),
+];
+
+/// The agents the bar offers and the view the panel shows; `None` while the panel is closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SideTabs {
-    open: bool,
-    tabs: Vec<SideTab>,
-    active: usize,
+    shown: Option<SideTab>,
+    agents: Vec<String>,
 }
 
 impl Default for SideTabs {
     /// Open, on the session's details.
     fn default() -> Self {
         SideTabs {
-            open: true,
-            tabs: vec![SideTab::Details],
-            active: 0,
+            shown: Some(SideTab::Details),
+            agents: Vec::new(),
         }
     }
 }
 
 impl SideTabs {
-    pub(crate) fn tabs(&self) -> &[SideTab] {
-        &self.tabs
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// The tab the panel shows; `None` while it is closed.
+    /// The view the panel shows; `None` while it is closed.
     pub(crate) fn shown(&self) -> Option<&SideTab> {
-        self.tabs.get(self.active).filter(|_| self.open)
+        self.shown.as_ref()
     }
 
-    /// Opens the panel on `tab`, adding it at the end unless it is there already.
+    /// The tool calls of the agents in the bar, in the order they were opened.
+    pub(crate) fn agents(&self) -> &[String] {
+        &self.agents
+    }
+
+    /// Opens the panel on `tab`, adding an agent to the bar unless it is there already.
     pub(crate) fn open(&mut self, tab: SideTab) {
-        self.active = match self.tabs.iter().position(|t| *t == tab) {
-            Some(i) => i,
-            None => {
-                self.tabs.push(tab);
-                self.tabs.len().saturating_sub(1)
-            }
-        };
-        self.open = true;
+        if let SideTab::Agent(id) = &tab
+            && !self.agents.contains(id)
+        {
+            self.agents.push(id.clone());
+        }
+        self.shown = Some(tab);
     }
 
-    /// Removes `tab`; the active one passes to its right neighbour (else its left), and the panel closes with
-    /// its last tab.
-    pub(crate) fn close(&mut self, tab: &SideTab) {
-        let Some(i) = self.tabs.iter().position(|t| t == tab) else {
-            return;
-        };
-        self.tabs.remove(i);
-        if i < self.active {
-            self.active -= 1;
-        }
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        if self.tabs.is_empty() {
-            self.open = false;
+    /// A click on `tab`'s icon: opens the panel on it, or closes the panel when it shows it already.
+    pub(crate) fn toggle(&mut self, tab: SideTab) {
+        if self.shown.as_ref() == Some(&tab) {
+            self.shown = None;
+        } else {
+            self.open(tab);
         }
     }
 
-    pub(crate) fn hide(&mut self) {
-        self.open = false;
-    }
-
-    /// Opens the panel on the tabs it had, or on the details when none are left.
-    pub(crate) fn reveal(&mut self) {
-        if self.tabs.is_empty() {
-            self.tabs.push(SideTab::Details);
-            self.active = 0;
+    /// Takes the agent of tool call `id` off the bar, closing the panel if it showed it.
+    pub(crate) fn remove_agent(&mut self, id: &str) {
+        self.agents.retain(|a| a != id);
+        if matches!(&self.shown, Some(SideTab::Agent(a)) if a == id) {
+            self.shown = None;
         }
-        self.open = true;
     }
 
-    /// Drops the agent tabs: they belong to the session the pane showed before. The details take their place
-    /// when nothing else is left.
+    /// Drops the agents: they belong to the session the pane showed before. A panel on one of them shows the
+    /// details instead.
     pub(crate) fn forget_agents(&mut self) {
-        let active = self.tabs.get(self.active).cloned();
-        self.tabs.retain(|t| !matches!(t, SideTab::Agent(_)));
-        if self.tabs.is_empty() {
-            self.tabs.push(SideTab::Details);
+        self.agents.clear();
+        if matches!(self.shown, Some(SideTab::Agent(_))) {
+            self.shown = Some(SideTab::Details);
         }
-        self.active = active
-            .and_then(|a| self.tabs.iter().position(|t| *t == a))
-            .unwrap_or(0);
     }
 }
 
-/// Opens the agent of tool call `tool_id` in its tab, or brings its tab forward.
+/// Opens the agent of tool call `tool_id` in the panel, adding it to the bar.
 pub(crate) fn open_agent(pane: Pane, tool_id: String) {
     pane.side.update(|s| s.open(SideTab::Agent(tool_id)));
 }
 
-/// The panel: the tab strip over the active tab's view.
+/// The bar on the window's right edge: the four fixed views, then the agents the user opened, a blue dot on
+/// those still running.
+pub(crate) fn rail(pane: Pane) -> Element {
+    let t = theme();
+    column(6.0)
+        .named("side-rail")
+        .width(44.0)
+        .height(pct(100.0))
+        .flex_shrink(0.0)
+        .align_items(Align::Center)
+        .padding_top(6.0)
+        .background(t.sidebar)
+        .border_left(1.0)
+        .border_color(t.sidebar_border)
+        .child(dynamic_view(
+            move || {
+                pane.side.with(|s| {
+                    let agents: Vec<(String, bool)> = s
+                        .agents()
+                        .iter()
+                        .map(|id| (id.clone(), agent_pane::running_task(pane, id).is_some()))
+                        .collect();
+                    (s.shown().cloned(), agents)
+                })
+            },
+            move |(shown, agents): &(Option<SideTab>, Vec<(String, bool)>)| {
+                let on = |tab: &SideTab| shown.as_ref() == Some(tab);
+                column(6.0)
+                    .align_items(Align::Center)
+                    .children(FIXED.iter().map(|(tab, ic, name, label)| {
+                        rail_icon(pane, tab.clone(), *ic, name, on(tab), false, text(*label))
+                    }))
+                    .children((!agents.is_empty()).then(|| {
+                        div()
+                            .height(1.0)
+                            .width(20.0)
+                            .margin_y(2.0)
+                            .background(t.border)
+                    }))
+                    .children(agents.iter().map(|(id, running)| {
+                        let tab = SideTab::Agent(id.clone());
+                        let tip = {
+                            let id = id.clone();
+                            text_bound(move || agent_pane::title(pane, &id)).max_width(260.0)
+                        };
+                        rail_icon(pane, tab.clone(), Icon::Bot, "side-agent", on(&tab), *running, tip)
+                    }))
+                    .into_element()
+            },
+        ))
+        .into_element()
+}
+
+/// One icon of the bar, highlighted while the panel shows its view; a click opens or closes it.
+fn rail_icon(
+    pane: Pane,
+    tab: SideTab,
+    ic: Icon,
+    name: &'static str,
+    on: bool,
+    running: bool,
+    tip: impl IntoElement,
+) -> Element {
+    let t = theme();
+    let dot = running.then(|| {
+        div()
+            .position(Position::Absolute)
+            .top(5.0)
+            .right(5.0)
+            .width(7.0)
+            .height(7.0)
+            .radius(3.5)
+            .background(Color::hex(0x3b82f6))
+    });
+    tooltip(
+        div()
+            .named(name)
+            .position(Position::Relative)
+            .width(32.0)
+            .height(32.0)
+            .radius(8.0)
+            .display(Display::Flex)
+            .align_items(Align::Center)
+            .justify_content(Justify::Center)
+            .cursor(Cursor::Pointer)
+            .background(if on { t.muted } else { Color::TRANSPARENT })
+            .on_click(move |_| pane.side.update(|s| s.toggle(tab.clone())))
+            .child(icon(ic).size(16.0).text_color(if on { t.foreground } else { t.muted_foreground }))
+            .children(dot),
+        tip,
+    )
+    .side(gui::Side::Left)
+    .into_element()
+}
+
+/// The panel: the shown view's name over the view. An agent's heading has an X that takes it off the bar.
 pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
     let t = theme();
-    let strip = row(4.0)
-        .min_height(44.0)
+    let heading = row(8.0)
+        .named("side-heading")
+        .height(36.0)
         .flex_shrink(0.0)
-        .padding_x(8.0)
-        .border_bottom(1.0)
-        .border_color(t.sidebar_border)
+        .padding_left(16.0)
+        .padding_right(8.0)
         .child(
-            div()
-                .flex_grow(1.0)
-                .min_width(0.0)
-                .overflow_x(Overflow::Scroll)
-                .child(dynamic_view(
-                    move || pane.side.with(|s| (s.tabs().to_vec(), s.shown().cloned())),
-                    move |(tabs, active): &(Vec<SideTab>, Option<SideTab>)| {
-                        row(4.0)
-                            .children(tabs.iter().map(|tab| {
-                                tab_pill(pane, tab.clone(), active.as_ref() == Some(tab))
-                            }))
-                            .into_element()
-                    },
-                )),
+            text_bound(move || match pane.side.with(|s| s.shown().cloned()) {
+                Some(SideTab::Agent(id)) => agent_pane::title(pane, &id),
+                Some(tab) => FIXED
+                    .iter()
+                    .find(|(f, ..)| *f == tab)
+                    .map_or("", |(.., label)| label)
+                    .to_owned(),
+                None => String::new(),
+            })
+            .text_size(13.0)
+            .font_weight(600)
+            .truncate(true)
+            .min_width(0.0)
+            .flex_grow(1.0),
         )
-        .child(add_menu(pane))
-        .child(tooltip(
-            button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                .named("side-close")
-                .aria_label("Close panel")
-                .child(icon(Icon::X).size(14.0))
-                .on_click(move |_| pane.side.update(SideTabs::hide)),
-            text("Close panel"),
+        .child(dynamic_view(
+            move || match pane.side.with(|s| s.shown().cloned()) {
+                Some(SideTab::Agent(id)) => Some(id),
+                _ => None,
+            },
+            move |agent: &Option<String>| match agent {
+                Some(id) => {
+                    let id = id.clone();
+                    tooltip(
+                        button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                            .named("side-remove-agent")
+                            .aria_label("Remove from the bar")
+                            .child(icon(Icon::X).size(14.0))
+                            .on_click(move |_| pane.side.update(|s| s.remove_agent(&id))),
+                        text("Remove from the bar"),
+                    )
+                    .into_element()
+                }
+                None => Element::Empty,
+            },
         ));
     column(0.0)
         .named("side-panel")
@@ -157,7 +246,7 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
         .background(t.sidebar)
         .border_left(1.0)
         .border_color(t.sidebar_border)
-        .child(strip)
+        .child(heading)
         .child(
             column(0.0)
                 .flex_grow(1.0)
@@ -185,99 +274,15 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
         .into_element()
 }
 
-/// A tab's view in the panel's scrolling body.
+/// A view in the panel's scrolling body.
 fn scrolled(view: Element) -> Element {
     div()
         .width(pct(100.0))
         .height(pct(100.0))
         .overflow_y(Overflow::Scroll)
-        .padding(16.0)
+        .padding_x(16.0)
+        .padding_bottom(16.0)
         .child(view)
-        .into_element()
-}
-
-/// One tab: its icon and label, which bring it forward, and an X that closes it.
-fn tab_pill(pane: Pane, tab: SideTab, on: bool) -> Element {
-    let t = theme();
-    let fg = if on { t.foreground } else { t.muted_foreground };
-    let (ic, name) = match &tab {
-        SideTab::Details => (Icon::Info, "tab-details"),
-        SideTab::Context => (Icon::PieChart, "tab-context"),
-        SideTab::Tasks => (Icon::Layers, "tab-tasks"),
-        SideTab::Processes => (Icon::Activity, "tab-processes"),
-        SideTab::Agent(_) => (Icon::Bot, "tab-agent"),
-    };
-    let label = {
-        let tab = tab.clone();
-        text_bound(move || match &tab {
-            SideTab::Details => "Details".to_owned(),
-            SideTab::Context => "Context".to_owned(),
-            SideTab::Tasks => "Background tasks".to_owned(),
-            SideTab::Processes => "Processes".to_owned(),
-            SideTab::Agent(id) => agent_pane::title(pane, id),
-        })
-    };
-    let (focus, close) = (tab.clone(), tab);
-    row(6.0)
-        .named(name)
-        .flex_shrink(0.0)
-        .height(28.0)
-        .padding_right(6.0)
-        .radius(8.0)
-        .border(1.0)
-        .border_color(if on { t.border } else { Color::TRANSPARENT })
-        .background(if on { t.muted } else { Color::TRANSPARENT })
-        .child(
-            row(6.0)
-                .height(pct(100.0))
-                .padding_left(8.0)
-                .cursor(Cursor::Pointer)
-                .on_click(move |_| pane.side.update(|s| s.open(focus.clone())))
-                .child(icon(ic).size(14.0).text_color(fg))
-                .child(
-                    label
-                        .max_width(140.0)
-                        .truncate(true)
-                        .text_size(12.0)
-                        .font_weight(500)
-                        .nowrap(true)
-                        .text_color(fg),
-                ),
-        )
-        .child(
-            div()
-                .named("tab-close")
-                .cursor(Cursor::Pointer)
-                .on_click(move |_| pane.side.update(|s| s.close(&close)))
-                .child(icon(Icon::X).size(12.0).text_color(t.muted_foreground)),
-        )
-        .into_element()
-}
-
-/// `+`: opens (or brings forward) the details, context or background tasks tab.
-fn add_menu(pane: Pane) -> Element {
-    let t = theme();
-    let item = move |label: &str, ic: Icon, tab: SideTab| {
-        dropdown_menu_item(label, MenuItem::default())
-            .on_select(move |_| pane.side.update(|s| s.open(tab.clone())))
-            .child(icon(ic).size(14.0).text_color(t.muted_foreground))
-            .child(label.to_owned())
-    };
-    dropdown_menu()
-        .child(dropdown_menu_trigger(
-            button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                .named("side-add")
-                .aria_label("Open a tab")
-                .child(icon(Icon::Plus).size(14.0)),
-        ))
-        .child(
-            dropdown_menu_content()
-                .width(220.0)
-                .child(item("Details", Icon::Info, SideTab::Details))
-                .child(item("Context", Icon::PieChart, SideTab::Context))
-                .child(item("Background tasks", Icon::Layers, SideTab::Tasks))
-                .child(item("Processes", Icon::Activity, SideTab::Processes)),
-        )
         .into_element()
 }
 
@@ -286,52 +291,29 @@ mod tests {
     use super::{SideTab, SideTabs};
 
     #[test]
-    fn tabs_open_focus_close_and_forget_agents() {
+    fn icons_open_toggle_and_agents_come_and_go() {
         let agent = |id: &str| SideTab::Agent(id.to_owned());
         let mut s = SideTabs::default();
         assert_eq!(s.shown(), Some(&SideTab::Details));
 
-        s.open(SideTab::Context);
+        s.toggle(SideTab::Details);
+        assert_eq!(s.shown(), None, "a click on the shown view's icon closes the panel");
+        s.toggle(SideTab::Context);
+        assert_eq!(s.shown(), Some(&SideTab::Context));
+
         s.open(agent("a1"));
-        s.open(SideTab::Context);
-        assert_eq!(s.tabs(), [SideTab::Details, SideTab::Context, agent("a1")]);
-        assert_eq!(
-            s.shown(),
-            Some(&SideTab::Context),
-            "opening a tab already there focuses it"
-        );
-
-        s.close(&SideTab::Context);
-        assert_eq!(
-            s.shown(),
-            Some(&agent("a1")),
-            "the right neighbour takes over, else the left"
-        );
-        s.close(&SideTab::Details);
-        assert_eq!(
-            s.shown(),
-            Some(&agent("a1")),
-            "closing a tab left of the active one keeps it"
-        );
-
-        s.hide();
-        assert_eq!(s.shown(), None);
         s.open(agent("a2"));
-        assert_eq!(
-            s.shown(),
-            Some(&agent("a2")),
-            "opening an agent opens the panel"
-        );
+        s.open(agent("a1"));
+        assert_eq!(s.agents(), ["a1", "a2"], "an agent joins the bar once");
+        assert_eq!(s.shown(), Some(&agent("a1")));
 
+        s.remove_agent("a1");
+        assert_eq!(s.agents(), ["a2"]);
+        assert_eq!(s.shown(), None, "removing the shown agent closes the panel");
+
+        s.open(agent("a2"));
         s.forget_agents();
-        assert_eq!(
-            s.tabs(),
-            [SideTab::Details],
-            "another session: its details instead"
-        );
-        s.close(&SideTab::Details);
-        assert!(!s.is_open(), "the panel closes with its last tab");
-        s.reveal();
-        assert_eq!(s.shown(), Some(&SideTab::Details));
+        assert!(s.agents().is_empty());
+        assert_eq!(s.shown(), Some(&SideTab::Details), "another session: its details instead");
     }
 }

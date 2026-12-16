@@ -1478,16 +1478,14 @@ mod tests {
         let mut session = gui::devtools::Session::new(scenario).unwrap();
         let name = if finished { "finished" } else { "running" };
         println!("{}", session.run(&format!("screenshot target/mock-agent-{name}.png")).unwrap());
-        for (tab, shot) in [("tab-tasks", "tasks"), ("tab-context", "context"), ("tab-details", "details")] {
+        for (tab, shot) in [("side-tasks", "tasks"), ("side-context", "context"), ("side-details", "details")] {
             println!("{}", session.run(&format!("click #{tab}")).unwrap());
             println!("{}", session.run(&format!("screenshot target/real-side-{shot}-{name}.png")).unwrap());
         }
-        for step in ["click #tab-context", "click Skills", "click Memory files", "click #context-more", "screenshot target/real-side-context-open.png", "click #tab-details"] {
+        for step in ["click #side-context", "click Skills", "click Memory files", "click #context-more", "screenshot target/real-side-context-open.png", "click #side-details"] {
             println!("{}", session.run(step).unwrap());
         }
-        println!("{}", session.run("click #side-add").unwrap());
-        println!("{}", session.run(&format!("screenshot target/real-side-menu-{name}.png")).unwrap());
-        for step in ["key Escape", "click #side-close", "screenshot target/real-side-closed.png", "click #side-show", "screenshot target/real-side-reopened.png"] {
+        for step in ["click #side-details", "screenshot target/real-side-closed.png", "click #side-agent", "screenshot target/real-side-reopened.png"] {
             println!("{}", session.run(step).unwrap_or_else(|e| e));
         }
     }

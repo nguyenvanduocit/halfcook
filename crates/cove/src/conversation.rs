@@ -6,7 +6,7 @@ use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{Callback, Div, Element, Icon, Signal, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast, tooltip};
+use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast};
 
 use crate::agent_pane::is_forward;
 use crate::app::{
@@ -24,39 +24,47 @@ use crate::net::Cmd;
 use crate::present;
 use crate::queue::edit_queue;
 use crate::self_improve;
-use crate::side_tabs::{SideTab, SideTabs, side_panel};
+use crate::side_tabs::{SideTab, rail, side_panel};
 use crate::view::Item;
 
 // ── the page ─────────────────────────────────────────────────────────────────
 
-/// The title row over the start page or the open session's chat.
+/// The title row over the start page or the open session's chat, and the side bar's icons on the window's edge
+/// while a session is open.
 pub(crate) fn page(app: App) -> Element {
     let pane = app.s.pane;
-    column(0.0)
+    row(0.0)
         .named("page")
         .size(pct(100.0))
-        .child(title_row(app.s, pane))
+        .align_items(Align::Stretch)
         .child(
-            div()
+            column(0.0)
                 .flex_grow(1.0)
-                .min_height(0.0)
-                .child(dynamic_view(
-                    move || pane.open.with(Option::is_some),
-                    move |open| {
-                        if *open {
-                            conversation(app.clone(), pane)
-                        } else {
-                            home(app.clone())
-                        }
-                    },
-                )),
+                .min_width(0.0)
+                .height(pct(100.0))
+                .child(title_row(app.s, pane))
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .min_height(0.0)
+                        .child(dynamic_view(
+                            move || pane.open.with(Option::is_some),
+                            move |open| {
+                                if *open {
+                                    conversation(app.clone(), pane)
+                                } else {
+                                    home(app.clone())
+                                }
+                            },
+                        )),
+                ),
         )
+        .child(show(move || pane.open.with(Option::is_some), move || rail(pane)))
         .into_element()
 }
 
-/// The open session's status and title, on the window buttons' line, with a button that shows the side panel
-/// again while it is closed; a press on it moves the window, like the sidebar's top row. Empty while no session
-/// is open.
+/// The open session's status and title, on the window buttons' line; a press on it moves the window, like the
+/// sidebar's top row. Empty while no session is open.
 fn title_row(s: State, pane: Pane) -> Div {
     let t = theme();
     let title = move || match open_session_info(s, pane) {
@@ -93,20 +101,6 @@ fn title_row(s: State, pane: Pane) -> Div {
                             .truncate(true)
                             .min_width(0.0),
                     )
-            },
-        ))
-        .child(div().flex_grow(1.0))
-        .child(show(
-            move || pane.open.with(Option::is_some) && !pane.side.with(SideTabs::is_open),
-            move || {
-                tooltip(
-                    button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                        .named("side-show")
-                        .aria_label("Show side panel")
-                        .child(icon(Icon::Info).size(14.0))
-                        .on_click(move |_| pane.side.update(SideTabs::reveal)),
-                    text("Show side panel"),
-                )
             },
         ))
 }

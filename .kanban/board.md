@@ -19,7 +19,7 @@
 ## Done
 - [T-015](tasks/T-015-self-improve-command.md) /self-improve command — medium/M
 - [T-014](tasks/T-014-self-improve-tool.md) self_improve tool — high/M
-- [T-016](tasks/T-016-side-panel-tabs.md) Side panel tabs: Details, Context, Background tasks, Processes, agents — high/L
+- [T-016](tasks/T-016-side-panel-tabs.md) Side panel: Details, Context, Background tasks, Processes, agents — high/L
 - [T-013](tasks/T-013-file-attachments.md) File attachments — high/M
 - [T-009](tasks/T-009-apply-cargo-build-analysis.md) Apply Cargo build analysis — medium/M
 - [T-008](tasks/T-008-speed-up-cove-builds.md) Speed up Cove builds — high/M
