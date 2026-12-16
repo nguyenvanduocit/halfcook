@@ -293,11 +293,14 @@ impl Agents {
         }
         let node = d.node().await;
         let others = d.peers().hosts(node.as_deref(), &me).await;
+        if others.contains(&link.host_id) {
+            return Ok(at(link.host_id.clone()));
+        }
         let probes = others.into_iter().map(|name| {
             let (d, node) = (d.clone(), node.clone());
             async move {
                 let id = d.peers().control(node, &name).await.ok()?.host()?.id.clone();
-                (id == link.host_id || name == link.host_id).then_some(name)
+                (id == link.host_id).then_some(name)
             }
         });
         join_all(probes)
