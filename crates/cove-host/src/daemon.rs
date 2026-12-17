@@ -267,18 +267,17 @@ pub async fn run(cfg: DaemonConfig) -> Result<crate::restart::Exit, DaemonError>
     let mut cut_off = handle.daemon.busy_sessions().await;
     cut_off.retain(|id| !survivors.iter().any(|(s, _)| s == id));
     // The terminals' shells keep running when the host's setting says so and the restart is not fresh; otherwise
-    // they end. Their masters are handed over after the sessions' three pipes each.
+    // they are ended before the exec. The kept masters are handed over after the sessions' three pipes each.
     let keep_terminals = handle
         .daemon
         .ctx
         .store()
         .settings()
         .keep_terminals_on_restart;
-    let terminals = if restart.fresh || !keep_terminals {
-        crate::terminal::Handover::default()
-    } else {
+    let terminals = {
+        let keep = !restart.fresh && keep_terminals;
         let (all, first) = (handle.daemon.terminals.clone(), survivors.len() * 3);
-        tokio::task::spawn_blocking(move || all.for_restart(first))
+        tokio::task::spawn_blocking(move || all.for_restart(first, keep))
             .await
             .unwrap_or_default()
     };

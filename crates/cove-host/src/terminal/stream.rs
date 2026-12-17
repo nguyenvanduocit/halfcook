@@ -20,10 +20,6 @@ use super::{Ended, Pty, SCROLLBACK};
 /// Writes waiting for the shell's input, from all apps and the screen's answers together.
 const INPUT_QUEUE: usize = 256;
 
-/// How long a restart waits for a terminal's reader to stop.
-#[cfg(unix)]
-const READER_STOP: Duration = Duration::from_secs(3);
-
 /// One terminal: its shell (while it runs), its screen and the apps attached to it.
 pub(super) struct Terminal {
     pub(super) id: TerminalId,
@@ -517,39 +513,67 @@ impl Terminal {
 
 #[cfg(unix)]
 impl Terminal {
-    /// Readies a running terminal for the host a restart starts: stops reading its PTY, so what the shell writes
-    /// from now on waits in the terminal for that host, and writes its screen to `<id>.snap` and its record. Returns
-    /// what that host needs and a copy of the PTY master, handed over at `handover_index`; `None` when the shell is
-    /// not running (it ends with this host).
-    pub(super) fn hand_over(&self, handover_index: usize) -> Option<(Kept, std::os::fd::OwnedFd)> {
-        let pty = self.pty.as_ref()?;
+    /// The first step of handing a running terminal to the host a restart starts: its reader stops, so what the
+    /// shell writes from now on waits in the terminal for that host. `false` when the shell is not running.
+    pub(super) fn stop_for_restart(&self) -> bool {
+        let Some(pty) = &self.pty else {
+            return false;
+        };
         {
             let mut state = self.state();
             if state.closed || state.record.info.status != TerminalStatus::Running {
-                return None;
+                return false;
             }
             state.handed_over = true;
         }
         pty.stop_reading();
+        true
+    }
+
+    /// Whether the PTY reader has ended (or never ran).
+    pub(super) fn reader_finished(&self) -> bool {
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Hangs up a running shell, for a restart that does not keep it: `SIGHUP` now; the caller sends `SIGKILL`
+    /// ([`Terminal::kill`]) if it outlives the restart's wait. `false` when the shell is not running.
+    pub(super) fn hang_up(&self) -> bool {
+        match &self.pty {
+            Some(pty) if self.state().record.info.status == TerminalStatus::Running => {
+                pty.hangup();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `SIGKILL` to a shell still running.
+    pub(super) fn kill(&self) {
+        if let Some(pty) = &self.pty
+            && self.state().record.info.status == TerminalStatus::Running
+        {
+            pty.kill();
+        }
+    }
+
+    /// Hands over a terminal whose reader stopped ([`Terminal::stop_for_restart`], then [`Terminal::reader_finished`]):
+    /// writes its screen to `<id>.snap` and its record, and returns what the started host needs and a copy of the PTY
+    /// master, handed over at `handover_index`; `None` when the shell ended meanwhile.
+    pub(super) fn hand_over(&self, handover_index: usize) -> Option<(Kept, std::os::fd::OwnedFd)> {
+        let pty = self.pty.as_ref()?;
         let reader = self
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(reader) = reader {
-            // A reader still busy after the bound is waiting for a shell that closed its terminal and runs on: it is
-            // not kept, so the restart goes on without it.
-            let deadline = Instant::now() + READER_STOP;
-            while !reader.is_finished() {
-                if Instant::now() >= deadline {
-                    tracing::warn!(terminal = %self.id, "the shell closed its terminal and runs on; not keeping it");
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if reader.join().is_err() {
-                tracing::warn!(terminal = %self.id, "the terminal's reader panicked");
-            }
+        if let Some(reader) = reader
+            && reader.join().is_err()
+        {
+            tracing::warn!(terminal = %self.id, "the terminal's reader panicked");
         }
         let state = self.state();
         // The shell ended before the reader stopped.

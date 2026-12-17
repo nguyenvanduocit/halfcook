@@ -213,15 +213,30 @@ impl Pty {
                 if let Ok(master) = &master {
                     add_foreground(&mut groups, master.as_fd());
                 }
-                for group in groups {
-                    // Only a group that still has a member: one that emptied has no process to end.
-                    if rustix::process::test_kill_process_group(group).is_ok() {
-                        let _ = rustix::process::kill_process_group(group, Signal::KILL);
-                    }
-                }
+                kill_groups(&groups);
             });
         if let Err(e) = killer {
             tracing::warn!("pty: cannot schedule SIGKILL for group {}: {e}", self.pgid);
+        }
+    }
+
+    /// `SIGKILL` now to the shell's group and the terminal's foreground job's: [`Pty::hangup`]'s deadline, for a caller
+    /// that cannot wait for it (a restart about to `exec`).
+    pub fn kill(&self) {
+        let Ok(shell) = pid(self.pgid) else {
+            return;
+        };
+        let mut groups = vec![shell];
+        add_foreground(&mut groups, self.master.as_fd());
+        kill_groups(&groups);
+    }
+}
+
+/// `SIGKILL` to each group that still has a member: one that emptied has no process to end.
+fn kill_groups(groups: &[Pid]) {
+    for &group in groups {
+        if rustix::process::test_kill_process_group(group).is_ok() {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
         }
     }
 }

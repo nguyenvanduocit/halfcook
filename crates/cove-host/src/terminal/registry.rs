@@ -407,20 +407,43 @@ impl Terminals {
         self.get(terminal)?.paste(text).await
     }
 
-    /// Readies the running terminals for the program a restart `exec`s: each stops reading its PTY and saves its
-    /// screen, and every record is on disk when this returns. Their masters are to be handed over from
-    /// `first_index` on, in order. Blocks.
+    /// Readies the terminals for the program a restart `exec`s, and every record is on disk when this returns.
+    ///
+    /// With `keep`, every running terminal stops reading its PTY at once and saves its screen; their masters are to
+    /// be handed over from `first_index` on, in order. A reader that has not stopped within [`RESTART_WAIT`] waits
+    /// for a shell that closed its terminal and runs on: that terminal is not kept.
+    ///
+    /// The shells not kept end here rather than by their masters closing at `exec`, so one that ignores `SIGHUP`
+    /// ends too: `SIGHUP` now, `SIGKILL` to those still running when the same [`RESTART_WAIT`] is over, then up to
+    /// [`KILL_REAP`] for them to be reaped. Blocks for at most their sum.
     #[cfg(unix)]
     #[must_use]
-    pub fn for_restart(&self, first_index: usize) -> Handover {
+    pub fn for_restart(&self, first_index: usize, keep: bool) -> Handover {
+        let deadline = Instant::now() + RESTART_WAIT;
+        let (stopping, others): (Vec<_>, Vec<_>) = if keep {
+            self.all().into_iter().partition(|t| t.stop_for_restart())
+        } else {
+            (Vec::new(), self.all())
+        };
+        let mut ending: Vec<_> = others.into_iter().filter(|t| t.hang_up()).collect();
+        wait_for_readers(stopping.iter().chain(&ending), deadline);
         let mut handover = Handover::default();
-        for terminal in self.all() {
+        for terminal in stopping {
+            if !terminal.reader_finished() {
+                tracing::warn!(terminal = %terminal.id, "the shell closed its terminal and runs on; ending it");
+                ending.push(terminal);
+                continue;
+            }
             let index = first_index.saturating_add(handover.kept.len());
             if let Some((kept, master)) = terminal.hand_over(index) {
                 handover.kept.push(kept);
                 handover.masters.push(master);
             }
         }
+        for terminal in ending.iter().filter(|t| !t.reader_finished()) {
+            terminal.kill();
+        }
+        wait_for_readers(ending.iter(), Instant::now() + KILL_REAP);
         self.shared.flush();
         handover
     }
@@ -428,7 +451,7 @@ impl Terminals {
     /// Windows cannot hand a pseudoconsole to another process: its shells end with the host.
     #[cfg(windows)]
     #[must_use]
-    pub fn for_restart(&self, _first_index: usize) -> Handover {
+    pub fn for_restart(&self, _first_index: usize, _keep: bool) -> Handover {
         Handover::default()
     }
 
@@ -474,6 +497,26 @@ impl Terminals {
                 }
             }
         }
+    }
+}
+
+/// How long a restart waits, for all terminals together, for their readers to stop and for the shells it does not
+/// keep to end after `SIGHUP`.
+#[cfg(unix)]
+const RESTART_WAIT: Duration = Duration::from_secs(3);
+
+/// How long a restart waits for the shells it sent `SIGKILL` to be reaped.
+#[cfg(unix)]
+const KILL_REAP: Duration = Duration::from_millis(500);
+
+/// Waits until every terminal's reader has ended, or `deadline`.
+#[cfg(unix)]
+fn wait_for_readers<'a>(
+    terminals: impl Iterator<Item = &'a Arc<Terminal>> + Clone,
+    deadline: Instant,
+) {
+    while terminals.clone().any(|t| !t.reader_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
