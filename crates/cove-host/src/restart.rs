@@ -105,6 +105,17 @@ pub fn save(state_dir: &Path, p: &Pending) -> std::io::Result<()> {
     std::fs::write(path(state_dir), text)
 }
 
+/// The terminals the restart the previous run left handed over, leaving `restart.json` for [`take`]: a start that
+/// fails after reading them still delivers the restart's messages on the next start.
+#[must_use]
+pub fn kept_terminals(state_dir: &Path) -> Vec<crate::terminal::Kept> {
+    std::fs::read(path(state_dir))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Pending>(&text).ok())
+        .map(|p| p.terminals)
+        .unwrap_or_default()
+}
+
 /// The restart the previous run left, removed so it is settled once; `None` when there was none.
 pub fn take(state_dir: &Path) -> Option<Pending> {
     let file = path(state_dir);

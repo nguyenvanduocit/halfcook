@@ -195,11 +195,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
             probe.keep_claude_models(&init);
         }
     });
-    let mut pending = crate::restart::take(&cfg.state_dir);
-    let kept = pending
-        .as_mut()
-        .map(|p| std::mem::take(&mut p.terminals))
-        .unwrap_or_default();
+    let kept = crate::restart::kept_terminals(&cfg.state_dir);
     let mut survivors = take_survivors(&cfg.state_dir, &daemon.terminals, kept);
     let records = daemon.ctx.store().all_sessions();
     for record in records {
@@ -233,7 +229,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         )?),
         None => None,
     };
-    if let Some(pending) = pending {
+    if let Some(pending) = crate::restart::take(&cfg.state_dir) {
         crate::agents::Agents::new(Arc::downgrade(&daemon)).announce_restart(pending);
     }
     Ok(DaemonHandle {
@@ -270,9 +266,15 @@ pub async fn run(cfg: DaemonConfig) -> Result<crate::restart::Exit, DaemonError>
     };
     let mut cut_off = handle.daemon.busy_sessions().await;
     cut_off.retain(|id| !survivors.iter().any(|(s, _)| s == id));
-    // Shells keep running across every restart but a fresh one, whether or not the Claude sessions do. Their
-    // masters are handed over after the sessions' three pipes each.
-    let terminals = if restart.fresh {
+    // The terminals' shells keep running when the host's setting says so and the restart is not fresh; otherwise
+    // they end. Their masters are handed over after the sessions' three pipes each.
+    let keep_terminals = handle
+        .daemon
+        .ctx
+        .store()
+        .settings()
+        .keep_terminals_on_restart;
+    let terminals = if restart.fresh || !keep_terminals {
         crate::terminal::Handover::default()
     } else {
         let (all, first) = (handle.daemon.terminals.clone(), survivors.len() * 3);

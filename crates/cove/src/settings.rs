@@ -181,7 +181,8 @@ fn models(app: &App, host: &str) -> Element {
     .into_element()
 }
 
-/// Whether a restart of the host keeps its Claude Code processes running; nothing from a host older than settings.
+/// Whether a restart of the host keeps its Claude Code processes and its terminals' shells running; nothing from a
+/// host older than settings.
 fn restarts(app: &App, host: &str) -> Element {
     let (s, a, name) = (app.s, app.clone(), host.to_owned());
     dynamic_view(
@@ -197,41 +198,83 @@ fn restarts(app: &App, host: &str) -> Element {
             let Some((host, settings)) = shown.clone() else {
                 return div().into_element();
             };
-            let a = a.clone();
-            row(16.0)
-                .named("host-restarts")
+            let (a_claude, a_terminals) = (a.clone(), a.clone());
+            let (host_claude, host_terminals) = (host.clone(), host);
+            column(16.0)
                 .child(
-                    column(4.0)
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_width(0.0)
+                    row(16.0)
+                        .named("host-restarts")
                         .child(
-                            text("Keep Claude running when the host restarts")
-                                .text_size(16.0)
-                                .font_weight(600),
+                            column(4.0)
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .min_width(0.0)
+                                .child(
+                                    text("Keep Claude running when the host restarts")
+                                        .text_size(16.0)
+                                        .font_weight(600),
+                                )
+                                .child(
+                                    text("A restart (a new install, Restart host) takes the running Claude Code processes over, so their turns go on. Off, a restart ends them and each conversation resumes on its next prompt.")
+                                        .text_size(13.0)
+                                        .text_color(theme().muted_foreground),
+                                ),
                         )
                         .child(
-                            text("A restart (a new install, Restart host) takes the running Claude Code processes over, so their turns go on. Off, a restart ends them and each conversation resumes on its next prompt.")
-                                .text_size(13.0)
-                                .text_color(theme().muted_foreground),
+                            div().named("keep-claude-on-restart").child(
+                                shadcn::switch()
+                                    .checked(settings.keep_claude_on_restart)
+                                    .on_change(move |on: bool| {
+                                        send(
+                                            &a_claude,
+                                            Cmd::SetHostSettings {
+                                                host: host_claude.clone(),
+                                                settings: cove_proto::HostSettings {
+                                                    keep_claude_on_restart: on,
+                                                    ..settings
+                                                },
+                                            },
+                                        );
+                                    }),
+                            ),
                         ),
                 )
                 .child(
-                    div().named("keep-claude-on-restart").child(
-                    shadcn::switch()
-                        .checked(settings.keep_claude_on_restart)
-                        .on_change(move |on: bool| {
-                            send(
-                                &a,
-                                Cmd::SetHostSettings {
-                                    host: host.clone(),
-                                    settings: cove_proto::HostSettings {
-                                        keep_claude_on_restart: on,
-                                    },
-                                },
-                            );
-                        }),
-                    ),
+                    row(16.0)
+                        .child(
+                            column(4.0)
+                                .flex_grow(1.0)
+                                .flex_shrink(1.0)
+                                .min_width(0.0)
+                                .child(
+                                    text("Keep terminals running when the host restarts")
+                                        .text_size(16.0)
+                                        .font_weight(600),
+                                )
+                                .child(
+                                    text("A restart (a new install, Restart host) takes the running shells over, so programs in them go on. Off, a restart ends them.")
+                                        .text_size(13.0)
+                                        .text_color(theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            div().named("keep-terminals-on-restart").child(
+                                shadcn::switch()
+                                    .checked(settings.keep_terminals_on_restart)
+                                    .on_change(move |on: bool| {
+                                        send(
+                                            &a_terminals,
+                                            Cmd::SetHostSettings {
+                                                host: host_terminals.clone(),
+                                                settings: cove_proto::HostSettings {
+                                                    keep_terminals_on_restart: on,
+                                                    ..settings
+                                                },
+                                            },
+                                        );
+                                    }),
+                            ),
+                        ),
                 )
                 .into_element()
         },

@@ -158,7 +158,8 @@ and records `{ id, project, fd, child pid, pgid, snapshot path, title, folder, c
 (`crates/cove-host/src/restart.rs`). After `exec` the new host reopens them, loads the snapshots and keeps reading;
 shells see no change. `scripts/install-host.sh` and `cove-host reload` must use this `exec` restart rather than
 `launchctl kickstart -k` (`crates/cove-host/src/launchd.rs:97-99`), which kills the process. A crash or an external kill
-still ends the shells.
+still ends the shells. This happens when the host setting "Keep terminals running when the host restarts" is on (the
+default); off, a restart ends the shells.
 
 ### Side panel
 

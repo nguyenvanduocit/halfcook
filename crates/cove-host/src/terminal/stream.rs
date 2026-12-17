@@ -20,6 +20,10 @@ use super::{Ended, Pty, SCROLLBACK};
 /// Writes waiting for the shell's input, from all apps and the screen's answers together.
 const INPUT_QUEUE: usize = 256;
 
+/// How long a restart waits for a terminal's reader to stop.
+#[cfg(unix)]
+const READER_STOP: Duration = Duration::from_secs(3);
+
 /// One terminal: its shell (while it runs), its screen and the apps attached to it.
 pub(super) struct Terminal {
     pub(super) id: TerminalId,
@@ -532,10 +536,20 @@ impl Terminal {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(reader) = reader
-            && reader.join().is_err()
-        {
-            tracing::warn!(terminal = %self.id, "the terminal's reader panicked");
+        if let Some(reader) = reader {
+            // A reader still busy after the bound is waiting for a shell that closed its terminal and runs on: it is
+            // not kept, so the restart goes on without it.
+            let deadline = Instant::now() + READER_STOP;
+            while !reader.is_finished() {
+                if Instant::now() >= deadline {
+                    tracing::warn!(terminal = %self.id, "the shell closed its terminal and runs on; not keeping it");
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if reader.join().is_err() {
+                tracing::warn!(terminal = %self.id, "the terminal's reader panicked");
+            }
         }
         let state = self.state();
         // The shell ended before the reader stopped.

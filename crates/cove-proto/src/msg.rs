@@ -123,12 +123,17 @@ pub struct HostSettings {
     /// through it; off, a restart ends them and the next prompt resumes each conversation.
     #[serde(default = "yes")]
     pub keep_claude_on_restart: bool,
+    /// A restart of the host leaves the terminals' shells running and takes them over again; off, a restart ends
+    /// them.
+    #[serde(default = "yes")]
+    pub keep_terminals_on_restart: bool,
 }
 
 impl Default for HostSettings {
     fn default() -> Self {
         HostSettings {
             keep_claude_on_restart: true,
+            keep_terminals_on_restart: true,
         }
     }
 }
