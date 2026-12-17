@@ -32,4 +32,5 @@ lockdir="$(mktemp -d "${TMPDIR:-/tmp}/cove-lock.XXXXXXXX")"
 trap 'rm -f "$lockdir/Cargo.lock"; rmdir "$lockdir"' EXIT
 cp Cargo.lock "$lockdir/Cargo.lock"
 export CARGO_RESOLVER_LOCKFILE_PATH="$lockdir/Cargo.lock"
-"${run[@]}" "${args[@]}" "$@"
+# After the subcommand: Clippy hands its own arguments to the `cargo check` it runs, but not Cargo's before it.
+"${run[@]}" "$1" "${args[@]}" "${@:2}"
