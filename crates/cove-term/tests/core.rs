@@ -1,0 +1,105 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use cove_term::{
+    ClientQueue, Frame, Key, MAX_PENDING, Modes, Mods, Push, Screen, decode, encode, encode_key,
+    encode_paste, snapshot,
+};
+
+const FIXTURE: &str = concat!(
+    "\x1b[1;34mdir\x1b[0m  \x1b[32mfile.rs\x1b[0m  \x1b[48;5;236;38;2;255;128;0morange\x1b[0m\r\n",
+    "$ vim\r\n",
+    "\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H",
+    "\x1b[7m NORMAL \x1b[0m\x1b[5;10Hhello \x1b[3mitalic\x1b[0m",
+    "\x1b[10;1H~\x1b[11;1H~ wide \u{4e2d}\u{6587}\x1b[3;7H",
+);
+
+fn assert_same(a: &Screen, b: &Screen) {
+    let (ga, gb) = (a.cells(), b.cells());
+    assert_eq!((ga.cols(), ga.rows()), (gb.cols(), gb.rows()));
+    for r in 0..ga.rows() {
+        assert_eq!(ga.row(r), gb.row(r), "row {r}");
+    }
+    assert_eq!(ga.cursor(), gb.cursor());
+    assert_eq!(a.modes(), b.modes());
+}
+
+#[test]
+fn snapshot_reproduces_the_grid() {
+    let mut screen = Screen::new(80, 24, 1000);
+    screen.feed(FIXTURE.as_bytes());
+    let mut fresh = Screen::new(80, 24, 1000);
+    fresh.feed(&snapshot(&screen));
+    assert_same(&screen, &fresh);
+    assert!(screen.modes().alt_screen && screen.modes().bracketed_paste);
+}
+
+#[test]
+fn query_answered_once() {
+    let mut screen = Screen::new(80, 24, 100);
+    screen.feed(b"\x1b[6n");
+    assert_eq!(screen.take_replies(), b"\x1b[1;1R");
+    assert!(screen.take_replies().is_empty());
+}
+
+#[test]
+fn frames_round_trip() {
+    let frames = [
+        Frame::SnapshotBegin {
+            seq: 7,
+            cols: 80,
+            rows: 24,
+        },
+        Frame::SnapshotChunk(vec![1, 2, 3]),
+        Frame::SnapshotEnd,
+        Frame::Output {
+            seq: u64::MAX,
+            bytes: b"out".to_vec(),
+        },
+        Frame::Exit { code: Some(-1) },
+        Frame::Exit { code: None },
+        Frame::Input(b"in".to_vec()),
+    ];
+    for f in frames {
+        let bytes = encode(&f);
+        assert_eq!(decode(&bytes).unwrap(), f);
+    }
+    let begin = encode(&Frame::SnapshotBegin {
+        seq: 7,
+        cols: 80,
+        rows: 24,
+    });
+    assert!(decode(&begin[..begin.len() - 1]).is_err());
+}
+
+#[test]
+fn queue_overflows_past_one_mib() {
+    let mut q = ClientQueue::default();
+    assert_eq!(q.push(MAX_PENDING - 1), Push::Queued);
+    assert_eq!(q.push(1), Push::Queued);
+    assert_eq!(q.push(1), Push::Overflow);
+}
+
+#[test]
+fn key_encoding_follows_modes() {
+    let plain = Modes::default();
+    let app = Modes {
+        app_cursor: true,
+        bracketed_paste: true,
+        ..Modes::default()
+    };
+    assert_eq!(encode_key(Key::Up, Mods::default(), &plain), b"\x1b[A");
+    assert_eq!(encode_key(Key::Up, Mods::default(), &app), b"\x1bOA");
+    assert_eq!(encode_paste("a", &app), b"\x1b[200~a\x1b[201~");
+}
+
+#[test]
+fn binary_output_does_not_panic() {
+    let mut screen = Screen::new(80, 24, 100);
+    let noise: Vec<u8> = (0..=255u8).cycle().take(1024 * 1024).collect();
+    screen.feed(&noise);
+    screen.feed(b"\x1bc");
+    let g = screen.cells();
+    for r in 0..g.rows() {
+        assert!(g.row(r).iter().all(|c| c.ch == ' '), "row {r}");
+    }
+}
