@@ -1350,15 +1350,57 @@ impl Daemon {
                     .map_err(|code| error(code, format!("terminal {terminal} not found")))?;
                 Response::Ok
             }
-            Request::TerminalProcesses { .. }
-            | Request::TerminalPorts { .. }
-            | Request::UploadToTerminal { .. }
-            | Request::Download { .. }
-            | Request::OpenForward { .. } => {
-                return Err(error(
-                    ErrorCode::Unsupported,
-                    "terminals are not available on this host yet",
-                ));
+            Request::TerminalProcesses { terminal } => {
+                let processes = self.terminal_processes(&terminal).await?;
+                Response::Processes {
+                    processes: SessionProcesses { processes },
+                }
+            }
+            Request::TerminalPorts { terminal } => {
+                let pids: Vec<u32> = self
+                    .terminal_processes(&terminal)
+                    .await?
+                    .iter()
+                    .map(|p| p.pid)
+                    .collect();
+                let failed =
+                    |e: String| error(ErrorCode::Internal, format!("cannot list ports: {e}"));
+                let ports =
+                    tokio::task::spawn_blocking(move || crate::terminal::ports::listening(&pids))
+                        .await
+                        .map_err(|e| failed(e.to_string()))?
+                        .map_err(|e| failed(e.to_string()))?;
+                Response::Ports { ports }
+            }
+            Request::UploadToTerminal { terminal, files } => {
+                let not_found = |code| error(code, format!("terminal {terminal} not found"));
+                let dir = self.terminals.uploads_dir(&terminal).map_err(not_found)?;
+                let stored = tokio::task::spawn_blocking(move || {
+                    crate::terminal::files::store_uploads(&dir, &files)
+                })
+                .await
+                .map_err(|e| error(ErrorCode::Internal, format!("cannot store the files: {e}")))?
+                .map_err(|e| error(ErrorCode::Internal, format!("cannot store the files: {e}")))?;
+                self.terminals
+                    .paste(&terminal, &crate::terminal::files::quoted(&stored))
+                    .await
+                    .map_err(not_found)?;
+                Response::Ok
+            }
+            // Answered `Ok` once the file is there to read; the server then issues the ticket `open_download` redeems.
+            Request::Download { terminal, path } => {
+                self.download_path(&terminal, &path).await?;
+                Response::Ok
+            }
+            // Answered `Ok` for a terminal that exists; `open_forward` connects when the ticket is redeemed.
+            Request::OpenForward { terminal, .. } => {
+                if !self.terminals.exists(&terminal) {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("terminal {terminal} not found"),
+                    ));
+                }
+                Response::Ok
             }
             Request::RestartCli { session } => done(self.handle(&session)?.restart_cli().await),
             Request::Recap { session, owner } => done(self.handle(&session)?.recap(owner).await),
@@ -1442,6 +1484,55 @@ impl Daemon {
     }
 }
 
+/// A terminal's processes and files.
+impl Daemon {
+    /// The terminal's shell and every process under it; empty once the shell has ended.
+    async fn terminal_processes(
+        &self,
+        terminal: &cove_proto::TerminalId,
+    ) -> Result<Vec<cove_proto::ProcessInfo>, Refusal> {
+        if !self.terminals.exists(terminal) {
+            return Err(error(
+                ErrorCode::NotFound,
+                format!("terminal {terminal} not found"),
+            ));
+        }
+        let Some((shell, _)) = self.terminals.pids(terminal) else {
+            return Ok(Vec::new());
+        };
+        let sampler = Arc::clone(&self.processes);
+        tokio::task::spawn_blocking(move || sampler.tree(shell))
+            .await
+            .map_err(|e| error(ErrorCode::Internal, format!("cannot read processes: {e}")))
+    }
+
+    /// The regular file `path` names for a download, a relative path taken from the terminal's folder.
+    async fn download_path(
+        &self,
+        terminal: &cove_proto::TerminalId,
+        path: &str,
+    ) -> Result<std::path::PathBuf, Refusal> {
+        let Some(cwd) = self.terminals.cwd(terminal) else {
+            return Err(error(
+                ErrorCode::NotFound,
+                format!("terminal {terminal} not found"),
+            ));
+        };
+        let wanted = path.to_owned();
+        tokio::task::spawn_blocking(move || crate::terminal::files::download_path(&cwd, &wanted))
+            .await
+            .map_err(|e| error(ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::NotFound {
+                    ErrorCode::NotFound
+                } else {
+                    ErrorCode::InvalidPath
+                };
+                error(code, format!("cannot download {path}: {e}"))
+            })
+    }
+}
+
 #[async_trait]
 impl Handler for Daemon {
     async fn call(&self, caller: &Caller, req: Request) -> Response {
@@ -1471,6 +1562,37 @@ impl Handler for Daemon {
         rows: u16,
     ) -> Result<cove_net::Duplex, ErrorCode> {
         self.terminals.attach(caller, terminal, cols, rows)
+    }
+
+    async fn open_forward(
+        &self,
+        _caller: &Caller,
+        terminal: &cove_proto::TerminalId,
+        port: u16,
+    ) -> Result<cove_net::Duplex, ErrorCode> {
+        if !self.terminals.exists(terminal) {
+            return Err(ErrorCode::NotFound);
+        }
+        crate::terminal::ports::forward(port).await.map_err(|e| {
+            tracing::info!(%terminal, port, error = %e, "cannot forward a port");
+            ErrorCode::NotFound
+        })
+    }
+
+    async fn open_download(
+        &self,
+        _caller: &Caller,
+        terminal: &cove_proto::TerminalId,
+        path: &str,
+    ) -> Result<mpsc::Receiver<Vec<u8>>, ErrorCode> {
+        let resolved = self
+            .download_path(terminal, path)
+            .await
+            .map_err(|e| e.code)?;
+        crate::terminal::files::stream_file(&resolved).map_err(|e| {
+            tracing::info!(%terminal, path = %resolved.display(), error = %e, "cannot download a file");
+            ErrorCode::NotFound
+        })
     }
 
     fn pushes(&self) -> broadcast::Receiver<ControlPush> {

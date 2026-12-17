@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cove_net::{Caller, Duplex};
-use cove_proto::{ProjectId, TerminalId, TerminalInfo, TerminalStatus};
+use cove_proto::{ErrorCode, ProjectId, TerminalId, TerminalInfo, TerminalStatus};
 use cove_term::{ClientId, ClientQueue, Frame, MAX_CHUNK, Push, Screen, SizeOwner};
 use tokio::sync::{Notify, mpsc};
 
@@ -417,6 +417,16 @@ impl Terminal {
         if let Some(input) = self.input() {
             let _ = input.send(bytes).await;
         }
+    }
+
+    /// `text` typed as a paste (bracketed when the program asked for it). Fails when the shell has ended.
+    pub(super) async fn paste(&self, text: &str) -> Result<(), ErrorCode> {
+        let modes = self.state().screen(&self.shared).modes();
+        let input = self.input().ok_or(ErrorCode::NotFound)?;
+        input
+            .send(cove_term::encode_paste(text, &modes))
+            .await
+            .map_err(|_| ErrorCode::NotFound)
     }
 
     /// The caller's apps now have `cols`×`rows`.

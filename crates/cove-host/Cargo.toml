@@ -26,6 +26,8 @@ clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rpassword = "7"
 axum = "0.8"
+# The TCP ports a terminal's processes listen on: libproc on macOS, /proc on Linux, GetExtendedTcpTable on Windows.
+listeners = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # Hands the running Claude Code processes' pipes to the program a restart `exec`s; opens terminals' PTYs.

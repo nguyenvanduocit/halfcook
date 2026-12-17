@@ -86,6 +86,11 @@ impl Shared {
         self.dir.join(format!("{id}.snap"))
     }
 
+    /// `<id>/`: the files kept for the terminal (its uploads).
+    fn files_dir(&self, id: &TerminalId) -> PathBuf {
+        self.dir.join(id.0.as_str())
+    }
+
     fn unsaved(&self) -> MutexGuard<'_, HashMap<TerminalId, Record>> {
         self.unsaved.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -148,6 +153,12 @@ fn write_records(
                     {
                         tracing::warn!(path = %path.display(), error = %e, "cannot remove the terminal's file");
                     }
+                }
+                let files = shared.files_dir(&id);
+                if let Err(e) = std::fs::remove_dir_all(&files)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(path = %files.display(), error = %e, "cannot remove the terminal's files");
                 }
             }
             Some(Job::Changed(id, project)) => {
@@ -328,7 +339,7 @@ impl Terminals {
         Ok(())
     }
 
-    /// Hangs up the shell (SIGHUP, SIGKILL 3 s later) and forgets the terminal, its record and its screen.
+    /// Hangs up the shell (SIGHUP, SIGKILL 3 s later) and forgets the terminal, its record, its screen and its uploads.
     pub fn close(&self, terminal: &TerminalId) -> Result<(), ErrorCode> {
         let removed = self.terminals().remove(terminal);
         let terminal = removed.ok_or(ErrorCode::NotFound)?;
@@ -357,6 +368,17 @@ impl Terminals {
         self.get(terminal)
             .ok()
             .map(|t| PathBuf::from(t.info().folder))
+    }
+
+    /// `<state>/terminals/<id>/uploads`: where files uploaded to the terminal are stored.
+    pub fn uploads_dir(&self, terminal: &TerminalId) -> Result<PathBuf, ErrorCode> {
+        let terminal = self.get(terminal)?;
+        Ok(self.shared.files_dir(&terminal.id).join("uploads"))
+    }
+
+    /// Types `text` into the terminal's shell as a paste.
+    pub async fn paste(&self, terminal: &TerminalId, text: &str) -> Result<(), ErrorCode> {
+        self.get(terminal)?.paste(text).await
     }
 
     /// The running terminals to hand to the program a restart `exec`s. Filled in by the restart hand-over.

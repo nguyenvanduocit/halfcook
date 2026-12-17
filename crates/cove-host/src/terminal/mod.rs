@@ -2,7 +2,9 @@
 //!
 //! On Unix the PTY is our own small layer over `rustix`; on Windows it is ConPTY through `portable-pty`.
 //! `registry` keeps the terminals and their records, `stream` runs each one (PTY to screen to apps), `suspend` moves
-//! an idle terminal's screen to disk.
+//! an idle terminal's screen to disk, `ports` lists and forwards its ports, `files` moves files to and from it.
+pub mod files;
+pub mod ports;
 #[cfg(unix)]
 mod pty_unix;
 #[cfg(windows)]
