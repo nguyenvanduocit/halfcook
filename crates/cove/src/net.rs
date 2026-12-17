@@ -1123,19 +1123,10 @@ impl Net {
                 rows,
                 ..
             } => {
+                // The link tells the host (a `Resize` frame), so the host knows which of this Mac's apps asked.
                 if let Some(link) = self.terminals.get(&(host.clone(), terminal.0.clone())) {
                     link.size.send_replace((cols, rows));
                 }
-                tokio::spawn(async move {
-                    let req = Request::ResizeTerminal {
-                        terminal,
-                        cols,
-                        rows,
-                    };
-                    if let Err(e) = r.call(req).await {
-                        tracing::info!(%host, error = %e, "terminal resize");
-                    }
-                });
             }
             Cmd::TerminalProcesses { terminal, .. } => {
                 tokio::spawn(async move {
@@ -1678,13 +1669,13 @@ async fn terminal_link(
     r: Resilient,
     host: String,
     terminal: TerminalId,
-    size: watch::Receiver<(u16, u16)>,
+    mut size: watch::Receiver<(u16, u16)>,
     mut typed: mpsc::UnboundedReceiver<Vec<u8>>,
     notify: Notify,
 ) {
     let mut attempt: u32 = 0;
     loop {
-        let (cols, rows) = *size.borrow();
+        let (cols, rows) = *size.borrow_and_update();
         let opened = match r.control().await {
             Ok(control) => {
                 cove_net::TerminalLink::open(&control, control.dialer(), &terminal, cols, rows).await
@@ -1701,6 +1692,15 @@ async fn terminal_link(
                         notify(Note::TermFrame { host: host.clone(), terminal: terminal.clone(), frame });
                         if exit {
                             return;
+                        }
+                    }
+                    changed = size.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let (cols, rows) = *size.borrow_and_update();
+                        if link.input.send(Frame::Resize { cols, rows }).await.is_err() {
+                            break;
                         }
                     }
                     bytes = typed.recv() => {

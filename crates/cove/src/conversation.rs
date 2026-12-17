@@ -632,20 +632,8 @@ pub(crate) fn add_file(s: Pane, next: &Cell<u64>, name: String, bytes: Vec<u8>) 
             .map(|a| a.input.data_base64.len() / 4 * 3)
             .sum::<usize>()
     });
-    let refused = if count >= cove_proto::MAX_FILES {
-        Some(format!(
-            "At most {} files per prompt.",
-            cove_proto::MAX_FILES
-        ))
-    } else if files.saturating_add(images).saturating_add(bytes.len()) > cove_proto::FILE_BUDGET {
-        Some(format!(
-            "Files and images of one prompt are at most {} together.",
-            attach_files::human_size(cove_proto::FILE_BUDGET as u64)
-        ))
-    } else {
-        None
-    };
-    if let Some(why) = refused {
+    let total = files.saturating_add(images).saturating_add(bytes.len());
+    if let Some(why) = attach_files::refusal(count, total) {
         toast(Toast::new(ToastKind::Warning, "File not attached").description(why));
         return;
     }

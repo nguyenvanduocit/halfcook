@@ -1007,7 +1007,7 @@ impl Actor {
         }
         let mut refs = Vec::with_capacity(files.len());
         for file in files {
-            let (r, path) = self.ctx.files.put(&self.id, file).map_err(|e| match e {
+            let (r, path) = self.ctx.files.put(&self.id.0, file).map_err(|e| match e {
                 StoreError::InvalidFile(m) => SessionError::InvalidFile(m),
                 e => SessionError::Store(e),
             })?;

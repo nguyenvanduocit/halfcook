@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cove_net::{Caller, Duplex};
-use cove_proto::{ControlPush, ErrorCode, ProjectId, TerminalId, TerminalInfo, TerminalStatus};
+use cove_proto::{ControlPush, ErrorCode, FileInput, ProjectId, TerminalId, TerminalInfo, TerminalStatus};
 use cove_term::ClientId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::Pty;
+use crate::store::StoreError;
 use super::stream::Terminal;
 
 /// A terminal whose shell keeps running across a cove-host restart: what the new host needs to take it over.
@@ -97,7 +98,7 @@ impl Shared {
         self.dir.join(format!("{id}.snap"))
     }
 
-    /// `<id>/`: the files kept for the terminal (its uploads).
+    /// `<id>/`: the files kept for the terminal (`files/`, [`crate::files::FileStore::terminals`]).
     fn files_dir(&self, id: &TerminalId) -> PathBuf {
         self.dir.join(id.0.as_str())
     }
@@ -235,6 +236,8 @@ pub struct Terminals {
     env: Vec<(String, String)>,
     terminals: Mutex<HashMap<TerminalId, Arc<Terminal>>>,
     next_client: AtomicU64,
+    /// Files given to the terminals' shells.
+    files: crate::files::FileStore,
 }
 
 impl Terminals {
@@ -264,6 +267,7 @@ impl Terminals {
             env,
             terminals: Mutex::new(terminals),
             next_client: AtomicU64::new(1),
+            files: crate::files::FileStore::terminals(state_dir),
         });
         super::suspend::sweep(Arc::downgrade(&me));
         Ok(me)
@@ -396,10 +400,14 @@ impl Terminals {
             .map(|t| PathBuf::from(t.info().folder))
     }
 
-    /// `<state>/terminals/<id>/uploads`: where files uploaded to the terminal are stored.
-    pub fn uploads_dir(&self, terminal: &TerminalId) -> Result<PathBuf, ErrorCode> {
-        let terminal = self.get(terminal)?;
-        Ok(self.shared.files_dir(&terminal.id).join("uploads"))
+    /// Stores `files` for the terminal's shell as a session's files are stored
+    /// (`<state>/terminals/<id>/files/<hash>/<name>`, [`crate::files::FileStore`]). Returns their paths in order.
+    pub fn store_files(&self, terminal: &TerminalId, files: &[FileInput]) -> Result<Vec<PathBuf>, StoreError> {
+        let terminal = self.get(terminal).map_err(|_| StoreError::NotFound(format!("terminal {terminal}")))?;
+        files
+            .iter()
+            .map(|f| self.files.put(&terminal.id.0, f).map(|(_, path)| path))
+            .collect()
     }
 
     /// Types `text` into the terminal's shell as a paste.

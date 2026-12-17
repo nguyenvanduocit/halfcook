@@ -1059,7 +1059,7 @@ async fn prompt_with_files_stores_them_and_names_them_to_claude() {
     );
     assert!(sent.contains(&block), "{sent}");
 
-    let (name, bytes) = f.ctx.files.get(&id, &files[0].id).unwrap();
+    let (name, bytes) = f.ctx.files.get(&id.0, &files[0].id).unwrap();
     assert_eq!(
         (name.as_str(), bytes.as_slice()),
         ("report.txt", b"hello".as_slice())

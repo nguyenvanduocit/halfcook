@@ -35,6 +35,22 @@ impl AttachedFile {
     }
 }
 
+/// Why one more file is refused when `count` files are already taken and it brings what one message carries to
+/// `total` bytes ([`cove_proto::MAX_FILES`], [`cove_proto::FILE_BUDGET`]); `None` when it fits.
+#[must_use]
+pub fn refusal(count: usize, total: usize) -> Option<String> {
+    if count >= cove_proto::MAX_FILES {
+        Some(format!("At most {} files per prompt.", cove_proto::MAX_FILES))
+    } else if total > cove_proto::FILE_BUDGET {
+        Some(format!(
+            "Files and images of one prompt are at most {} together.",
+            human_size(cove_proto::FILE_BUDGET as u64)
+        ))
+    } else {
+        None
+    }
+}
+
 /// `n` bytes as people read them: `5 B`, `12.3 KB`, `4.0 MB`.
 #[must_use]
 pub fn human_size(n: u64) -> String {

@@ -137,7 +137,11 @@ no app is attached. The app's emulator never writes replies.
 ### Size
 
 One app owns the size: the one that most recently sent input or attached. Other apps' sizes are kept and applied when
-they become the owner. An app that is not the owner shows the terminal at the owner's size, scaled to fit if larger.
+they become the owner. An app tells the host its size with a `Resize` frame on its own terminal link, so two apps of
+one Mac are two clients. The host sends every app a `Resize` frame when the size changes, after the output laid out at
+the old size; each app's emulator is always the terminal's size, from the snapshot and those frames. An app that is
+not the owner shows the terminal at the owner's size, scaled down to fit its box, and with the page around it when its
+box is larger. The grid never draws outside its box.
 Resize and other screen changes are applied between escape sequences (Rex's "ground mutations" rule).
 
 ### Slow clients
@@ -166,20 +170,28 @@ default); off, a restart ends the shells.
 
 The terminal page reuses the session page's icon bar and side panel (`crates/cove/src/side_tabs.rs`) with its own tabs:
 
-- **Details**: host, folder (live), shell, started, status, size and its owner.
+- **Details**: host, folder (live), shell, started, status and size.
 - **Processes**: the process tree under the shell (reusing `procscan`), with kill on a right click.
 - **Ports**: TCP ports that those processes listen on, with the process and address. A click forwards the port through
   cove (owner's decision): the app opens a listener on `127.0.0.1` on the Mac (the same port number when free, else
   another), tunnels each connection over cove's connection to the host's port, and opens `http://localhost:<port>` in
   the browser. Like Rex's `rex forward`. The forward stays while the terminal page or the Ports tab says so, and the tab
-  lists active forwards with a stop button. On the iPhone, forwarding works the same for the in-app browser.
+  lists active forwards with a stop button. On the iPhone the tab lists the ports without opening them, until the app has
+  an in-app browser.
 
 ### Files
 
-- Dropping files on the terminal page uploads them to `<state>/terminals/<id>/uploads/` on the host and types their
-  quoted paths, as a paste.
-- Download: from the Details tab or a right-click on a selected path, the file streams to the app and saves where the
-  user picks.
+- Upload is drop or paste. Files dropped on the terminal page, or pasted with Cmd+V when the clipboard holds files or
+  an image, upload in one `UploadToTerminal` request; plain text pastes as text. On the iPhone, paste is the way in.
+- An upload is a chat attachment: the same `FileInput`, the same `MAX_FILES` and `FILE_BUDGET` checked in the app as
+  the composer checks them, with the composer's words. The host stores the files as it stores a session's
+  (`FileStore`): `<state>/terminals/<id>/files/<hash>/<name>`, under the one name sanitiser (`files::safe_name`, safe on
+  Windows). It then pastes their shell-quoted paths at the prompt. The folder goes with the terminal.
+- Download is a right-click on a path in the grid: the menu takes the selection, else the word under the pointer (split
+  on whitespace, without quotes around it or a trailing `:` or `,`), and shows "Download <name>" only when there is one.
+  The host resolves a relative path against the terminal's folder. The file saves to `~/Downloads/<name>`, as
+  `<name> (2)`, `(3)`… when the name is taken, and a toast offers Reveal in Finder. No path field, no save dialog. Mac
+  only for now.
 
 ### The grid widget (shadcn-rs)
 
@@ -216,7 +228,8 @@ MacBook, measured with the gui profiler.
 7. Leave 20 idle terminals for 5 minutes: host memory for them drops to their PTYs; opening one shows its screen.
 8. Start `python -m http.server 8123` in the terminal: Ports shows 8123 with its process; clicking it opens the
    directory listing in the Mac's browser through the forward.
-9. Drop a file on the terminal: its path on the host appears at the prompt and `ls -l` of it shows the right size.
+9. Drop or paste a file on the terminal: its path on the host appears at the prompt and `ls -l` of it shows the right
+   size. Right-click a path that `ls` printed, Download: it is in `~/Downloads`.
 10. On a Windows host: open a terminal, run `dir`, resize, close.
 11. `printf '\e[6n'` gets exactly one cursor-position answer, with and without an app attached.
 12. The grid widget meets its frame-time requirement.

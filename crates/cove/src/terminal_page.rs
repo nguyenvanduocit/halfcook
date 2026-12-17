@@ -19,8 +19,8 @@ use gui::grid::{
 use gui::prelude::*;
 use gui::{Color, Div, Element, FocusHandle, FontFamily, Icon, Key, KeyEvent, NamedKey, PointerButton, PointerKind, Signal, div, icon, text, text_bound};
 use shadcn::{
-    ButtonSize, ButtonVariant, MenuItem, PanelConstraints, ResizableOptions, button, context_menu,
-    context_menu_content, context_menu_item, context_menu_trigger, resizable_panel_group, theme, tooltip,
+    ButtonSize, ButtonVariant, MenuItem, PanelConstraints, ResizableOptions, Toast, ToastKind, button, context_menu,
+    context_menu_content, context_menu_item, context_menu_trigger, menu_row_if, resizable_panel_group, theme, toast, tooltip,
 };
 
 use crate::app::{App, HostView, PAGE_GREY, State, column, fail, host_label, request, row, send, title_row_height};
@@ -96,6 +96,10 @@ pub(crate) struct Terminal {
     term_size: Signal<(u16, u16)>,
     /// The page's box for the grid, in logical pixels.
     area: Signal<(f32, f32)>,
+    /// What the right-click menu's Download takes: the selection, else the path-like word right-clicked.
+    menu_path: Signal<Option<String>>,
+    /// The program asked for mouse reports: a right click goes to it, not to the menu.
+    mouse_mode: Signal<bool>,
     focus: FocusHandle,
     core: Rc<RefCell<Core>>,
 }
@@ -113,6 +117,8 @@ struct Core {
     dirty: bool,
     /// The selection in screen lines (negative: scrollback), from where the press went down.
     selection: Option<(Point, Point)>,
+    /// The cell the mouse was last over, for the right-click menu.
+    hover: Option<GridPoint>,
     /// The size the last grid measured, for the next terminal to open at.
     last_size: Option<(u16, u16)>,
     /// The grid each terminal showed when it was left, by host and id.
@@ -139,6 +145,8 @@ impl Terminal {
             size: Signal::new((0, 0)),
             term_size: Signal::new((0, 0)),
             area: Signal::new((0.0, 0.0)),
+            menu_path: Signal::new(None),
+            mouse_mode: Signal::new(false),
             focus: FocusHandle::new(),
             core: Rc::default(),
         }
@@ -386,6 +394,7 @@ fn redraw(t: &Terminal) {
         (0..rows).map(|y| view.row(y).iter().map(|c| grid_cell(c, defaults)).collect()).collect();
     let shown_selection = selection.and_then(|(a, b)| shown(a, b, offset, rows));
     let (title, folder) = (screen.title().filter(|x| !x.is_empty()), screen.cwd());
+    let mouse = screen.modes().mouse != cove_term::MouseMode::Off;
     drop(core);
     t.model.update(|m| {
         if (m.cols(), m.rows()) != (cols, rows) {
@@ -409,6 +418,9 @@ fn redraw(t: &Terminal) {
     }
     if folder.is_some() && t.folder.with_untracked(|x| *x != folder) {
         t.folder.set(folder);
+    }
+    if t.mouse_mode.get_untracked() != mouse {
+        t.mouse_mode.set(mouse);
     }
 }
 
@@ -593,9 +605,16 @@ fn named(n: NamedKey, shift: bool) -> Option<TKey> {
     })
 }
 
-/// The clipboard's text, pasted as the program asked (bracketed when it did).
+/// The clipboard's files or image upload to the terminal, whose host pastes their paths at the prompt; its text is
+/// pasted as the program asked (bracketed when it did). Files first: a file copied in the Finder also puts its icon
+/// and name on the clipboard.
 fn paste(app: &App) {
-    if let Some(text) = gui::clipboard::paste() {
+    if let Some(paths) = gui::clipboard::paste_files() {
+        upload_paths(app, paths);
+    } else if let Some(image) = gui::clipboard::paste_image() {
+        let name = if image.mime == "image/jpeg" { "pasted.jpg" } else { "pasted.png" };
+        upload(app, vec![(name.to_owned(), image.bytes)]);
+    } else if let Some(text) = gui::clipboard::paste() {
         type_bytes(app, cove_term::encode_paste(&text, &modes(&app.term)));
     }
 }
@@ -619,6 +638,35 @@ fn copy_selection(t: &Terminal) {
     }
 }
 
+/// What Download takes when the menu opens over `p`: the selection, else the path-like word under the pointer.
+fn menu_target(t: &Terminal, p: GridPoint) -> Option<String> {
+    let selected = selected_text(t);
+    if !selected.trim().is_empty() {
+        return Some(selected.trim().to_owned());
+    }
+    let at = screen_point(t, p);
+    let core = t.core.borrow();
+    let s = core.screen.as_ref()?;
+    let last = t.term_size.get_untracked().0.saturating_sub(1);
+    let line = s.selection_text(Point { line: at.line, col: 0 }, Point { line: at.line, col: last });
+    path_word(&line, usize::from(at.col))
+}
+
+/// The word of `line` at character `col`, split on whitespace, without quotes around it or a trailing `:` or `,`;
+/// `None` on a blank.
+fn path_word(line: &str, col: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.get(col).is_none_or(|c| c.is_whitespace()) {
+        return None;
+    }
+    let start = chars.get(..col)?.iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i.saturating_add(1));
+    let end = chars.get(col..)?.iter().position(|c| c.is_whitespace()).map_or(chars.len(), |i| col.saturating_add(i));
+    let word: String = chars.get(start..end)?.iter().collect();
+    const QUOTES: [char; 3] = ['\'', '"', '`'];
+    let word = word.trim_matches(QUOTES).trim_end_matches([':', ',']).trim_matches(QUOTES);
+    (!word.is_empty()).then(|| word.to_owned())
+}
+
 /// The screen line a viewport row shows.
 fn screen_point(t: &Terminal, p: GridPoint) -> Point {
     let offset = t.core.borrow().screen.as_ref().map_or(0, |s| s.cells().display_offset());
@@ -637,6 +685,9 @@ fn on_mouse(app: &App, e: GridMouse) {
     let t = &app.term;
     if e.kind == MouseKind::Press {
         t.focus.focus();
+    }
+    if e.kind == MouseKind::Move {
+        t.core.borrow_mut().hover = Some(e.point);
     }
     let m = modes(t);
     if m.mouse != cove_term::MouseMode::Off && !e.mods.shift && e.pointer != PointerKind::Touch {
@@ -816,8 +867,9 @@ pub(crate) fn page(app: App) -> Element {
         .into_element()
 }
 
-/// The grid at `font`: the terminal at its host's size, from the box's top left.
-fn grid_at(app: &App, font: f32) -> Element {
+/// The grid at `font`: the terminal at its host's size, from the box's top left. A right click goes to the program
+/// when it asked for the `mouse`, else to the menu around the grid.
+fn grid_at(app: &App, font: f32, mouse: bool) -> Element {
     let t = app.term.clone();
     let (ka, ta, ma, sa) = (app.clone(), app.clone(), app.clone(), app.clone());
     // The grid just showed: typing goes to it.
@@ -827,6 +879,7 @@ fn grid_at(app: &App, font: f32) -> Element {
         .named("terminal-grid")
         .font_family(FontFamily::GEIST_MONO)
         .font_size(font)
+        .secondary_clicks(mouse)
         .focus(t.focus)
         .on_key(move |e| on_key(&ka, e))
         .on_text(move |s| type_bytes(&ta, s.as_bytes().to_vec()))
@@ -844,9 +897,10 @@ fn terminal_body(app: &App) -> Element {
     let accent = theme().primary;
     let (term_size, area_px) = (t.term_size, t.area);
     // The terminal at its owner's size: scaled down when that is larger than this box, the page around it when smaller.
+    let mouse_mode = t.mouse_mode;
     let g = dynamic_view(
-        move || fitting_font(term_size.get(), area_px.get(), font).to_bits(),
-        move |bits: &u32| grid_at(&ga, f32::from_bits(*bits)),
+        move || (fitting_font(term_size.get(), area_px.get(), font).to_bits(), mouse_mode.get()),
+        move |(bits, mouse): &(u32, bool)| grid_at(&ga, f32::from_bits(*bits), *mouse),
     );
     let area = div()
         .flex_grow(1.0)
@@ -858,7 +912,7 @@ fn terminal_body(app: &App) -> Element {
         .flex_direction(FlexDirection::Column)
         .position(Position::Relative)
         // Files dragged in from the Finder upload to the terminal, whose host types their paths.
-        .on_drop_files(move |d| drop_files(&da, d.paths.clone()))
+        .on_drop_files(move |d| upload_paths(&da, d.paths.clone()))
         .child(
             // The grid fills the box it is given and fits its rows to it: a box of a definite size.
             div()
@@ -866,7 +920,8 @@ fn terminal_body(app: &App) -> Element {
                 .min_height(0.0)
                 .position(Position::Relative)
                 .on_measured(move |p| measured(&za, p.bounds.width, p.bounds.height, font))
-                .child(div().position(Position::Absolute).inset(0.0).child(g)),
+                // Below the smallest font a terminal wider than the box is cut at its edge, never drawn past it.
+                .child(div().position(Position::Absolute).inset(0.0).overflow(Overflow::Hidden).child(g)),
         )
         .child(show(gui::environment::files_hovering, move || drop_hint(accent)));
     column(0.0)
@@ -896,12 +951,20 @@ fn drop_hint(accent: Color) -> Div {
         .child(text("Drop to upload to the terminal").text_size(13.0).font_weight(600).text_color(accent))
 }
 
-/// The grid with its right-click menu: copy and download the selection, paste.
+/// The grid with its right-click menu: copy, paste, and download the selection or the path right-clicked.
 fn grid_menu(app: &App, area: Div) -> Element {
     let t = app.term.clone();
     let (pa, da) = (app.clone(), app.clone());
-    let t2 = t.clone();
+    let menu_path = t.menu_path;
+    let opened = t.clone();
     context_menu()
+        // Read as it opens: the menu's rows follow what it opened on.
+        .on_open_change(move |open: bool| {
+            if open {
+                let hover = opened.core.borrow().hover;
+                opened.menu_path.set(hover.and_then(|p| menu_target(&opened, p)));
+            }
+        })
         .flex_grow(1.0)
         .min_height(0.0)
         .child(context_menu_trigger(area.flex_grow(1.0).min_height(0.0)))
@@ -919,19 +982,20 @@ fn grid_menu(app: &App, area: Div) -> Element {
                         .child(icon(Icon::Copy).size(14.0))
                         .child("Paste"),
                 )
-                .child(
-                    context_menu_item("Download selection", MenuItem::default())
+                // Desktop only: a phone has no Downloads folder to save into yet.
+                .child(menu_row_if(
+                    move || !cfg!(target_os = "ios") && menu_path.get_untracked().is_some(),
+                    context_menu_item("Download", MenuItem::default())
                         .on_select(move |_| {
-                            let path = selected_text(&t2).trim().to_owned();
-                            if path.is_empty() {
-                                fail("Select a file's path in the terminal to download it");
-                            } else {
+                            if let Some(path) = menu_path.get_untracked() {
                                 download(&da, path);
                             }
                         })
                         .child(icon(Icon::Download).size(14.0))
-                        .child("Download selected path"),
-                ),
+                        .child(text_bound(move || {
+                            format!("Download {}", menu_path.get().as_deref().map(file_name).unwrap_or_default())
+                        })),
+                )),
         )
         .into_element()
 }
@@ -1158,13 +1222,11 @@ fn poll(app: &App, cmd: fn(String, TerminalId) -> Cmd) {
     });
 }
 
-/// Host, folder, shell, started, status and size; Download a file and Upload files.
+/// Host, folder, shell, started, status and size.
 fn details(app: &App) -> Element {
     let (s, t) = (app.s, app.term.clone());
     use crate::session_details::field;
     let (t1, t2, t3, t4, t5) = (t.clone(), t.clone(), t.clone(), t.clone(), t.clone());
-    let path = Signal::new(String::new());
-    let (da, ua) = (app.clone(), app.clone());
     column(16.0)
         .named("terminal-details")
         .child(field("Host", text_bound(move || t1.open.get().map(|(h, _)| host_label(s, &h)).unwrap_or_default())))
@@ -1203,143 +1265,128 @@ fn details(app: &App) -> Element {
                 format!("{c}×{r}")
             }),
         ))
-        .child(field(
-            "Download a file",
-            column(6.0)
-                .child(shadcn::input().named("download-path").model(path).placeholder("Path on the host"))
-                .child(
-                    row(0.0).child(
-                        button(ButtonVariant::Outline, ButtonSize::Sm)
-                            .named("download")
-                            .icon_start(icon(Icon::Download).size(14.0))
-                            .child("Download…")
-                            .on_click(move |_| {
-                                let p = path.get_untracked().trim().to_owned();
-                                if !p.is_empty() {
-                                    download(&da, p);
-                                }
-                            }),
-                    ),
-                ),
-        ))
-        .child(field(
-            "Upload files",
-            row(0.0).child(
-                button(ButtonVariant::Outline, ButtonSize::Sm)
-                    .named("upload")
-                    .icon_start(icon(Icon::Upload).size(14.0))
-                    .child("Upload…")
-                    .on_click(move |_| upload(&ua)),
-            ),
-        ))
         .into_element()
 }
 
-/// Asks where to save `path` of the open terminal's host (off the UI thread), then streams it there.
+/// Saves `path` of the open terminal's host as `~/Downloads/<name>`, numbered as a browser numbers it when the name
+/// is taken; a toast says when it is there.
 fn download(app: &App, path: String) {
     let Some((host, terminal)) = app.term.open.get_untracked() else {
         return;
     };
-    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-    let app = app.clone();
-    let chosen = gui::mailbox(move |to: Result<Option<std::path::PathBuf>, String>| match to {
-        Ok(Some(to)) => send(
-            &app,
-            Cmd::Download { host: host.clone(), terminal: terminal.clone(), path: path.clone(), to },
-        ),
-        Ok(None) => {}
-        Err(e) => fail(e),
-    });
-    let spawned = std::thread::Builder::new().name("file-saver".to_owned()).spawn(move || {
-        // The window closed: nothing to save for.
-        let _ = chosen.send(crate::attach_files::choose_save_path(&name));
-    });
-    if let Err(e) = spawned {
-        fail(format!("Could not ask where to save: {e}"));
+    let Some(home) = std::env::var_os("HOME") else {
+        fail("No home folder to download into");
+        return;
+    };
+    let dir = std::path::Path::new(&home).join("Downloads");
+    let to = free_path(&dir, file_name(&path), |p| p.exists());
+    send(app, Cmd::Download { host, terminal, path, to });
+}
+
+/// The last component of a host path, as a name a folder of this Mac takes (`download` for `.`, `..` or nothing).
+fn file_name(path: &str) -> &str {
+    match path.rsplit(['/', '\\']).find(|n| !n.is_empty()) {
+        Some("." | "..") | None => "download",
+        Some(name) => name,
     }
 }
 
-/// The largest file a terminal takes: it travels whole in one control request, whose message has a 16 MiB limit
-/// that base64 makes about 12 MiB of file.
-const MAX_UPLOAD: u64 = 8 * 1024 * 1024;
-
-/// "<name> is over 8 MB…": the file is not sent.
-fn too_large(name: &str) -> String {
-    format!("{name} is over 8 MB; terminals take files up to 8 MB for now")
-}
-
-/// Uploads `files` to terminal `terminal` of `host`, whose host types their paths: each in a request of its own, so
-/// no request grows past what one file may be.
-fn upload_files(app: &App, host: &str, terminal: &TerminalId, files: Vec<crate::app::Picked>) {
-    for (name, bytes) in files {
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UPLOAD {
-            fail(too_large(&name));
-            continue;
-        }
-        let file = cove_proto::FileInput {
-            name,
-            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
-        };
-        send(app, Cmd::Upload { host: host.to_owned(), terminal: terminal.clone(), files: vec![file] });
+/// `dir/name`, or when that is taken `name (2)`, `name (3)`… before its extension.
+fn free_path(dir: &std::path::Path, name: &str, taken: impl Fn(&std::path::Path) -> bool) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !taken(&first) {
+        return first;
     }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    (2u32..)
+        .map(|n| match ext {
+            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
+            None => dir.join(format!("{stem} ({n})")),
+        })
+        .find(|p| !taken(p))
+        .unwrap_or(first)
 }
 
-/// Files dropped on the grid from another app: read off the UI thread (a file over the limit is refused unread),
-/// then uploaded to the open terminal.
-fn drop_files(app: &App, paths: Vec<std::path::PathBuf>) {
+/// Says `name` was not uploaded, and why.
+fn not_uploaded(name: &str, why: &str) {
+    toast(Toast::new(ToastKind::Warning, format!("{name} not uploaded")).description(why));
+}
+
+/// Uploads `files` to the open terminal in one request, as a prompt carries its files; its host stores them and
+/// pastes their paths at the prompt. A file past the composer's limits is refused with the composer's reason.
+fn upload(app: &App, files: Vec<crate::app::Picked>) {
     let Some((host, terminal)) = app.term.open.get_untracked() else {
         return;
     };
     if ended(app) {
         return;
     }
-    let app = app.clone();
-    let read = gui::mailbox(move |files: Vec<Result<crate::app::Picked, String>>| {
-        let mut ok = Vec::new();
-        for f in files {
-            match f {
-                Ok(f) => ok.push(f),
-                Err(e) => fail(e),
-            }
+    let mut total = 0usize;
+    let mut taken = Vec::new();
+    for (name, bytes) in files {
+        if let Some(why) = crate::attach_files::refusal(taken.len(), total.saturating_add(bytes.len())) {
+            not_uploaded(&name, &why);
+            continue;
         }
-        upload_files(&app, &host, &terminal, ok);
-    });
-    let spawned = std::thread::Builder::new().name("file-drop".to_owned()).spawn(move || {
-        let files = paths
-            .into_iter()
-            .map(|path| {
-                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                let len = std::fs::metadata(&path).map_err(|e| format!("Could not read {name}: {e}"))?.len();
-                if len > MAX_UPLOAD {
-                    return Err(too_large(&name));
-                }
-                std::fs::read(&path).map(|bytes| (name.clone(), bytes)).map_err(|e| format!("Could not read {name}: {e}"))
-            })
-            .collect();
-        // The window closed: nothing to upload for.
-        let _ = read.send(files);
-    });
-    if let Err(e) = spawned {
-        fail(format!("Could not read the dropped files: {e}"));
+        total = total.saturating_add(bytes.len());
+        taken.push(cove_proto::FileInput {
+            name,
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        });
+    }
+    if !taken.is_empty() {
+        send(app, Cmd::Upload { host, terminal, files: taken });
     }
 }
 
-/// Picks files (off the UI thread) and uploads them to the open terminal, whose host types their paths.
-fn upload(app: &App) {
-    let Some((host, terminal)) = app.term.open.get_untracked() else {
+/// Uploads the files at `paths` (dropped on the page, or pasted), read off the UI thread; one the limits refuse is
+/// never read.
+fn upload_paths(app: &App, paths: Vec<std::path::PathBuf>) {
+    if app.term.open.get_untracked().is_none() || ended(app) {
         return;
-    };
+    }
     let app = app.clone();
-    let picked = gui::mailbox(move |files: Result<Vec<crate::app::Picked>, String>| match files {
-        Ok(files) => upload_files(&app, &host, &terminal, files),
-        Err(e) => fail(e),
+    let read = gui::mailbox(move |(files, refused): (Vec<crate::app::Picked>, Vec<(String, String)>)| {
+        for (name, why) in refused {
+            not_uploaded(&name, &why);
+        }
+        upload(&app, files);
     });
-    let spawned = std::thread::Builder::new().name("file-picker".to_owned()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("file-upload".to_owned()).spawn(move || {
+        let (mut files, mut refused, mut total) = (Vec::new(), Vec::new(), 0usize);
+        for path in paths {
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let len = match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => usize::try_from(m.len()).unwrap_or(usize::MAX),
+                Ok(_) => {
+                    refused.push((name, "Only files upload, not folders.".to_owned()));
+                    continue;
+                }
+                Err(e) => {
+                    refused.push((name, format!("Could not read it: {e}")));
+                    continue;
+                }
+            };
+            if let Some(why) = crate::attach_files::refusal(files.len(), total.saturating_add(len)) {
+                refused.push((name, why));
+                continue;
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    total = total.saturating_add(bytes.len());
+                    files.push((name, bytes));
+                }
+                Err(e) => refused.push((name, format!("Could not read it: {e}"))),
+            }
+        }
         // The window closed: nothing to upload for.
-        let _ = picked.send(crate::attach_images::pick_files());
+        let _ = read.send((files, refused));
     });
     if let Err(e) = spawned {
-        fail(format!("Could not open the file chooser: {e}"));
+        fail(format!("Could not read the files: {e}"));
     }
 }
 

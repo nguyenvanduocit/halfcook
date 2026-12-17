@@ -1308,7 +1308,7 @@ impl Daemon {
                 let (name, bytes) = self
                     .ctx
                     .files
-                    .get(&session, &file)
+                    .get(&session.0, &file)
                     .map_err(|e| store_error(&e))?;
                 Response::File {
                     name,
@@ -1593,13 +1593,18 @@ impl Daemon {
             }
             Request::UploadToTerminal { terminal, files } => {
                 let not_found = |code| error(code, format!("terminal {terminal} not found"));
-                let dir = self.terminals.uploads_dir(&terminal).map_err(not_found)?;
-                let stored = tokio::task::spawn_blocking(move || {
-                    crate::terminal::files::store_uploads(&dir, &files)
-                })
-                .await
-                .map_err(|e| error(ErrorCode::Internal, format!("cannot store the files: {e}")))?
-                .map_err(|e| error(ErrorCode::Internal, format!("cannot store the files: {e}")))?;
+                if files.len() > cove_proto::MAX_FILES {
+                    return Err(store_error(&StoreError::InvalidFile(format!(
+                        "{} files; at most {} at once",
+                        files.len(),
+                        cove_proto::MAX_FILES
+                    ))));
+                }
+                let (terminals, id) = (self.terminals.clone(), terminal.clone());
+                let stored = tokio::task::spawn_blocking(move || terminals.store_files(&id, &files))
+                    .await
+                    .map_err(|e| error(ErrorCode::Internal, format!("cannot store the files: {e}")))?
+                    .map_err(|e| store_error(&e))?;
                 self.terminals
                     .paste(&terminal, &crate::terminal::files::quoted(&stored))
                     .await

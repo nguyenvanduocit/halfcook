@@ -769,10 +769,19 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         }
         Note::Saved { to, result } => match result {
             Ok(()) => {
-                toast(
-                    Toast::new(ToastKind::Success, "File saved")
-                        .description(to.display().to_string()),
-                );
+                let saved = Toast::new(ToastKind::Success, "File saved").description(to.display().to_string());
+                // The Finder shows it selected; a phone has no Finder.
+                let saved = if cfg!(target_os = "macos") {
+                    saved.action(
+                        "Reveal in Finder",
+                        gui::Callback::new(move |()| {
+                            gui::open::reveal(to.clone(), (), gui::port(|_: (gui::open::Opened, ())| {}));
+                        }),
+                    )
+                } else {
+                    saved
+                };
+                toast(saved);
             }
             Err(e) => fail(format!("Could not save {}: {e}", to.display())),
         },

@@ -1,9 +1,9 @@
-//! Files a prompt carries, stored once per session by content hash under their own name, so Claude reads them by
-//! path.
+//! Files a prompt carries, or a terminal is given, stored once per session or terminal by content hash under their
+//! own name, so Claude or the shell reads them by path.
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use cove_proto::{FILE_BUDGET, FileId, FileInput, FileRef, MAX_FILES, SessionId};
+use cove_proto::{FILE_BUDGET, FileId, FileInput, FileRef, MAX_FILES};
 use sha2::{Digest as _, Sha256};
 
 use crate::agents::AgentError;
@@ -19,6 +19,7 @@ pub struct FileStore {
 }
 
 impl FileStore {
+    /// Sessions' files: `<state>/sessions/<session>/files`.
     #[must_use]
     pub fn new(state_dir: &Path) -> FileStore {
         FileStore {
@@ -26,20 +27,25 @@ impl FileStore {
         }
     }
 
-    /// `sessions/<session>/files`; a session id that is not a plain id (ULID letters and digits) names no folder.
-    fn files_dir(&self, session: &SessionId) -> Result<PathBuf, StoreError> {
-        if session.0.is_empty() || !session.0.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(StoreError::NotFound(format!("session {session}")));
+    /// Terminals' files: `<state>/terminals/<terminal>/files`.
+    #[must_use]
+    pub fn terminals(state_dir: &Path) -> FileStore {
+        FileStore {
+            dir: state_dir.join("terminals"),
         }
-        Ok(self.dir.join(session.0.as_str()).join("files"))
     }
 
-    /// Stores `file` at `sessions/<session>/files/<hash>/<name>`; the same bytes under the same name are stored once.
-    pub fn put(
-        &self,
-        session: &SessionId,
-        file: &FileInput,
-    ) -> Result<(FileRef, PathBuf), StoreError> {
+    /// `<owner>/files`; an owner id that is not a plain id (ULID letters and digits) names no folder.
+    fn files_dir(&self, owner: &str) -> Result<PathBuf, StoreError> {
+        if owner.is_empty() || !owner.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(StoreError::NotFound(owner.to_owned()));
+        }
+        Ok(self.dir.join(owner).join("files"))
+    }
+
+    /// Stores `file` at `<owner>/files/<hash>/<name>` (`owner` a session's or terminal's id); the same bytes under the
+    /// same name are stored once.
+    pub fn put(&self, owner: &str, file: &FileInput) -> Result<(FileRef, PathBuf), StoreError> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&file.data_base64)
             .map_err(|e| StoreError::InvalidFile(format!("bad data for {}: {e}", file.name)))?;
@@ -49,7 +55,7 @@ impl FileStore {
         hash.update([0]);
         hash.update(&bytes);
         let id = FileId(hex(&hash.finalize()).chars().take(ID_LEN).collect());
-        let dir = self.files_dir(session)?.join(&id.0);
+        let dir = self.files_dir(owner)?.join(&id.0);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&name);
         if !path.exists() {
@@ -62,12 +68,12 @@ impl FileStore {
     }
 
     /// The stored file's name and bytes.
-    pub fn get(&self, session: &SessionId, id: &FileId) -> Result<(String, Vec<u8>), StoreError> {
+    pub fn get(&self, owner: &str, id: &FileId) -> Result<(String, Vec<u8>), StoreError> {
         let not_found = || StoreError::NotFound(format!("file {id}"));
         if id.0.len() != ID_LEN || !id.0.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(not_found());
         }
-        let dir = self.files_dir(session)?.join(&id.0);
+        let dir = self.files_dir(owner)?.join(&id.0);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),
@@ -85,10 +91,43 @@ impl FileStore {
     }
 }
 
-/// The name a file is stored under: its last path component, no leading dots, at most [`MAX_NAME`] bytes (cut
-/// between characters), `file` when nothing is left.
+/// Characters replaced in a stored name. `<>:"|?*` are reserved on Windows (`C:x` would name a path outside the
+/// file's folder, `x:y` an alternate data stream). `$`, `%` and the backtick would be live inside the double quotes
+/// a Windows terminal paste uses (PowerShell subexpressions and escapes, cmd variables).
+const REPLACED: [char; 10] = ['<', '>', ':', '"', '|', '?', '*', '$', '%', '`'];
+
+/// Names Windows keeps for devices, whatever the extension.
+const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+
+/// The name a file is stored under, the same on every host: its last path component, no leading dots, no control
+/// characters, at most [`MAX_NAME`] bytes (cut between characters), [`REPLACED`] characters as `_`, no trailing dots
+/// or spaces, and a Windows device name (`CON`, `com1.txt`) prefixed with `_`. `file` when nothing is left.
 #[must_use]
 pub fn safe_name(name: &str) -> String {
+    let plain: String = plain_name(name)
+        .chars()
+        .map(|c| if REPLACED.contains(&c) { '_' } else { c })
+        .collect();
+    let trimmed = plain.trim_end_matches(['.', ' ']);
+    if trimmed.trim().is_empty() {
+        return "file".to_owned();
+    }
+    let stem = trimmed.split('.').next().unwrap_or_default().trim_end();
+    let numbered = |prefix: &str| {
+        stem.len() == 4
+            && stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && stem.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
+    };
+    let device = DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d)) || numbered("COM") || numbered("LPT");
+    if device {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// The last path component, no leading dots, no control characters, at most [`MAX_NAME`] bytes.
+fn plain_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut cut = String::new();
     for c in last
@@ -185,4 +224,22 @@ fn hex(bytes: &[u8]) -> String {
             let _ = write!(s, "{b:02x}");
             s
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_names_stay_plain_file_names() {
+        assert_eq!(safe_name("C:evil.txt"), "C_evil.txt");
+        assert_eq!(safe_name(".."), "file");
+        assert_eq!(safe_name("a/b"), "b");
+        assert_eq!(safe_name(r"a\b"), "b");
+        assert_eq!(safe_name("CON"), "_CON");
+        assert_eq!(safe_name("com1.txt"), "_com1.txt");
+        assert_eq!(safe_name("it's $(x) `y` %z%.txt. "), "it's _(x) _y_ _z_.txt");
+        let dir = Path::new("files");
+        assert_eq!(dir.join(safe_name("C:evil.txt")).parent(), Some(dir));
+    }
 }

@@ -464,6 +464,13 @@ impl Terminal {
         }
     }
 
+    /// App `client`'s box now fits `cols`×`rows`: the size it asks for when it owns the size.
+    fn resized(&self, client: ClientId, cols: u16, rows: u16) {
+        let mut state = self.state();
+        let size = state.sizes.request(client, cols, rows);
+        self.apply_size(&mut state, size);
+    }
+
     /// Resizes the shell's terminal and the screen, between two reads of output.
     /// A size the terminal could not take is kept and tried again on the next input, attach, resize or detach:
     /// the size owner reports a size only when it changes.
@@ -709,7 +716,7 @@ async fn write_frames(
     terminal.detach(client);
 }
 
-/// Takes the app's `Input` frames to the shell.
+/// Takes the app's `Input` frames to the shell and its `Resize` frames to the size owner rule.
 async fn read_frames(
     terminal: Arc<Terminal>,
     client: ClientId,
@@ -719,6 +726,7 @@ async fn read_frames(
     while let Some(bytes) = from_app.recv().await {
         match cove_term::decode(&bytes) {
             Ok(Frame::Input(input)) => terminal.typed(client, input).await,
+            Ok(Frame::Resize { cols, rows }) => terminal.resized(client, cols, rows),
             Ok(other) => {
                 tracing::debug!(terminal = %terminal.id, frame = ?other, "ignoring a frame an app may not send");
             }

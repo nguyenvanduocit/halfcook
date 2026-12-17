@@ -14,7 +14,8 @@ pub enum Frame {
     Output { seq: u64, bytes: Vec<u8> },
     Exit { code: Option<i32> },
     Input(Vec<u8>),
-    /// The terminal's size changed (its size owner resized it): every app shows it at this size.
+    /// From the host: the terminal's size changed (its size owner resized it), and every app shows it at this size.
+    /// From an app: its box now fits this size, which the terminal takes while that app owns the size.
     Resize { cols: u16, rows: u16 },
 }
 
