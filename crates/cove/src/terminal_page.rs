@@ -329,11 +329,13 @@ pub(crate) fn on_frame(app: &App, host: &str, terminal: &TerminalId, frame: Fram
     }
 }
 
-/// The host no longer has the terminal: the page leaves it, and its ports are no longer forwarded.
+/// The host no longer has the terminal: the page leaves it, its grid is dropped, and its ports are no longer
+/// forwarded.
 pub(crate) fn gone(app: &App, host: &str, terminal: &TerminalId) {
     if app.term.open.with_untracked(|o| o.as_ref().is_some_and(|(h, id)| h == host && id == terminal)) {
         leave(app);
     }
+    app.term.core.borrow_mut().seen.remove(&(host.to_owned(), terminal.0.clone()));
     stop_forwards(app, host, terminal);
 }
 
