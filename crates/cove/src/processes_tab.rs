@@ -193,7 +193,7 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
         );
     let body = match &view.note {
         Some(words) => note(words),
-        None => process_table(app, p, &view.rows),
+        None => process_table(&view.rows, &|x| process_menu(x, Some((app, p)))),
     };
     column(8.0)
         .named("processes")
@@ -202,8 +202,41 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
         .into_element()
 }
 
-/// The process tree as a table: Process, CPU, Memory, Running.
-fn process_table(app: &App, p: Pane, rows: &[ProcessRow]) -> Element {
+/// A terminal's process tree as `procs` holds it: the shell first, then the processes under it, as a table, or
+/// `empty` or why there is none; a right click copies a process's command or pid.
+pub(crate) fn process_list(
+    procs: Signal<Option<Result<SessionProcesses, String>>>,
+    empty: &'static str,
+) -> Element {
+    dynamic_view(
+        move || {
+            procs.with(|x| match x {
+                Some(Ok(x)) if x.processes.is_empty() => ProcessView {
+                    note: Some(empty.to_owned()),
+                    rows: Vec::new(),
+                    totals: String::new(),
+                },
+                x => ProcessView::of(x.as_ref()),
+            })
+        },
+        |view: &ProcessView| match &view.note {
+            Some(words) => note(words),
+            None => column(8.0)
+                .named("processes")
+                .child(
+                    text(view.totals.clone())
+                        .text_size(12.0)
+                        .text_color(theme().muted_foreground),
+                )
+                .child(process_table(&view.rows, &|x| process_menu(x, None)))
+                .into_element(),
+        },
+    )
+    .into_element()
+}
+
+/// The process tree as a table: Process, CPU, Memory, Running; `menu` gives each row with its right-click menu.
+fn process_table(rows: &[ProcessRow], menu: &dyn Fn(&ProcessRow) -> Element) -> Element {
     let t = theme();
     let head = |v: &str, w: f32| {
         text(v.to_owned())
@@ -228,7 +261,7 @@ fn process_table(app: &App, p: Pane, rows: &[ProcessRow]) -> Element {
                 .child(head("Memory", 60.0))
                 .child(head("Running", 52.0)),
         )
-        .children(rows.iter().map(|x| process_menu(app, p, x)))
+        .children(rows.iter().map(menu))
         .into_element()
 }
 
@@ -327,50 +360,55 @@ fn proc_row(x: &ProcessRow) -> gui::Div {
         .child(num(&x.running, 52.0))
 }
 
-/// A process row with its right-click menu: copy its command or pid, then Restart CLI on the CLI itself or Kill
-/// on a process under it.
-fn process_menu(app: &App, p: Pane, x: &ProcessRow) -> Element {
+/// A process row with its right-click menu: copy its command or pid; in a session's tree then Restart CLI on the
+/// CLI itself or Kill on a process under it.
+fn process_menu(x: &ProcessRow, session: Option<(&App, Pane)>) -> Element {
     let command = if x.args.is_empty() {
         x.name.clone()
     } else {
         format!("{} {}", x.name, x.args)
     };
     let pid = x.pid;
-    let end = if x.depth == 0 {
-        let app = app.clone();
-        context_menu_item("Restart CLI", MenuItem::default())
-            .on_select(move |_| send_open(&app, p, |session| Request::RestartCli { session }))
-            .child(icon(Icon::RotateCcw).size(14.0))
-            .child("Restart CLI")
-    } else {
-        let app = app.clone();
-        context_menu_item(
-            "Kill",
-            MenuItem::default().variant(MenuItemVariant::Destructive),
+    let content = context_menu_content()
+        .child(
+            context_menu_item("Copy command", MenuItem::default())
+                .on_select(move |_| copy("Command copied", command.clone()))
+                .child(icon(Icon::Copy).size(14.0))
+                .child("Copy command"),
         )
-        .on_select(move |_| send_open(&app, p, |session| Request::KillProcess { session, pid }))
-        .child(icon(Icon::X).size(14.0))
-        .child("Kill")
+        .child(
+            context_menu_item("Copy PID", MenuItem::default())
+                .on_select(move |_| copy("PID copied", pid.to_string()))
+                .child(icon(Icon::Copy).size(14.0))
+                .child("Copy PID"),
+        );
+    let content = match session {
+        None => content,
+        Some((app, p)) if x.depth == 0 => {
+            let app = app.clone();
+            content.child(context_menu_separator()).child(
+                context_menu_item("Restart CLI", MenuItem::default())
+                    .on_select(move |_| send_open(&app, p, |session| Request::RestartCli { session }))
+                    .child(icon(Icon::RotateCcw).size(14.0))
+                    .child("Restart CLI"),
+            )
+        }
+        Some((app, p)) => {
+            let app = app.clone();
+            content.child(context_menu_separator()).child(
+                context_menu_item(
+                    "Kill",
+                    MenuItem::default().variant(MenuItemVariant::Destructive),
+                )
+                .on_select(move |_| send_open(&app, p, |session| Request::KillProcess { session, pid }))
+                .child(icon(Icon::X).size(14.0))
+                .child("Kill"),
+            )
+        }
     };
     context_menu()
         .child(context_menu_trigger(proc_row(x)))
-        .child(
-            context_menu_content()
-                .child(
-                    context_menu_item("Copy command", MenuItem::default())
-                        .on_select(move |_| copy("Command copied", command.clone()))
-                        .child(icon(Icon::Copy).size(14.0))
-                        .child("Copy command"),
-                )
-                .child(
-                    context_menu_item("Copy PID", MenuItem::default())
-                        .on_select(move |_| copy("PID copied", pid.to_string()))
-                        .child(icon(Icon::Copy).size(14.0))
-                        .child("Copy PID"),
-                )
-                .child(context_menu_separator())
-                .child(end),
-        )
+        .child(content)
         .into_element()
 }
 

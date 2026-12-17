@@ -1126,6 +1126,7 @@ dependencies = [
  "base64 0.22.1",
  "cove-net",
  "cove-proto",
+ "cove-term",
  "gui",
  "image",
  "mac-usernotifications",

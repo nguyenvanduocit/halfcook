@@ -1,6 +1,9 @@
 //! The sidebar: "New session", hosts → projects → sessions, and at the foot "Add host" and this Mac's Tailscale
 //! sign-in.
-use cove_proto::{ChildKind, ProjectId, SessionId, SessionInfo, SessionStatus};
+use cove_proto::{
+    ChildKind, ProjectId, SessionId, SessionInfo, SessionStatus, TerminalId, TerminalInfo,
+    TerminalStatus,
+};
 use gui::component::{Row, dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, Signal, div, icon, text, text_bound};
@@ -298,12 +301,7 @@ fn project_section(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div
                 ))
                 .child(div().flex_grow(1.0).height(20.0)),
         )
-        .child(tooltip(
-            hover_action(hovered, Icon::Plus, "New session")
-                .named("project-new-session")
-                .on_click(move |_| new_session(&a, h1.clone(), id1.clone())),
-            text("New session"),
-        ))
+        .child(add_menu(&a, hovered, h1, id1))
         .child(
             dropdown_menu()
                 .child(dropdown_menu_trigger(
@@ -330,12 +328,43 @@ fn project_section(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div
     ))
 }
 
-/// An unfolded project's sessions, kept by id; "No sessions yet" while it has none.
+/// The project row's "+": a menu of what can start in the project, a session or a terminal.
+fn add_menu(app: &App, hovered: Signal<bool>, host: String, project: ProjectId) -> Element {
+    let (a, b) = (app.clone(), app.clone());
+    let (h2, p2) = (host.clone(), project.clone());
+    dropdown_menu()
+        .child(dropdown_menu_trigger(
+            hover_action(hovered, Icon::Plus, "New").named("project-add"),
+        ))
+        .child(
+            dropdown_menu_content()
+                .child(
+                    dropdown_menu_item("New session", MenuItem::default())
+                        .on_select(move |_| new_session(&a, host.clone(), project.clone()))
+                        .child(icon(Icon::Pencil).size(14.0))
+                        .child("New session"),
+                )
+                .child(
+                    dropdown_menu_item("New terminal", MenuItem::default())
+                        .on_select(move |_| {
+                            crate::terminal_page::new_terminal(&b, h2.clone(), p2.clone())
+                        })
+                        .child(icon(Icon::SquareTerminal).size(14.0))
+                        .child("New terminal"),
+                ),
+        )
+        .into_element()
+}
+
+/// An unfolded project's sessions, kept by id, then its terminals; "No sessions yet" while it has neither.
 fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Div {
     let (app, host) = (app.clone(), host.to_owned());
+    let (term_app, term_host) = (app.clone(), host.clone());
     column(1.0)
         .child(show(
-            move || r.with_item(|p| p.sessions.iter().all(|x| x.parent.is_some())),
+            move || {
+                r.with_item(|p| p.sessions.iter().all(|x| x.parent.is_some()) && p.terminals.is_empty())
+            },
             || {
                 text("No sessions yet")
                     .text_size(12.0)
@@ -358,6 +387,101 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
             |x: &SessionInfo| x.id.clone(),
             move |x| session_row(&app, &host, x),
         ))
+        .child(each(
+            move || r.with_item(|p| p.terminals.clone()),
+            |x: &TerminalInfo| x.id.clone(),
+            move |x| terminal_row(&term_app, &term_host, x),
+        ))
+}
+
+/// A terminal's row: the terminal glyph (green while it runs), the program in front in monospace, its folder muted
+/// after it, or "exited · 12m" once it ended; a right click closes it.
+fn terminal_row(app: &App, host: &str, r: Row<TerminalInfo, TerminalId>) -> Element {
+    let t = theme();
+    let open = app.term.open;
+    let key = (host.to_owned(), r.key());
+    let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
+    let (a, closer) = (app.clone(), app.clone());
+    let hovered = Signal::new(false);
+    let now = app.s.now;
+    let ended = move || r.with_item(|x| matches!(x.status, TerminalStatus::Exited { .. }));
+    let (muted, fg) = (t.muted_foreground, t.foreground);
+    let area = row(8.0)
+        .named("terminal-row")
+        .flex_grow(1.0)
+        .min_width(0.0)
+        .padding_left(6.0)
+        .padding_right(8.0)
+        .height(34.0)
+        .radius(8.0)
+        .border(1.0)
+        .cursor(Cursor::Pointer)
+        .on_hover(move |on| hovered.set(on))
+        .background({
+            let (accent, hover) = (t.sidebar_accent, t.sidebar_accent.opacity(0.5));
+            move || {
+                if open.with(|o| o.as_ref() == Some(&k1)) {
+                    Some(accent)
+                } else {
+                    hovered.get().then_some(hover)
+                }
+            }
+        })
+        .border_color({
+            let (line, none) = (t.sidebar_border, Color::TRANSPARENT);
+            move || if open.with(|o| o.as_ref() == Some(&k2)) { line } else { none }
+        })
+        .on_click(move |_| crate::terminal_page::open_terminal(&a, k3.0.clone(), k3.1.clone()))
+        .child(
+            div()
+                .size(20.0)
+                .flex_shrink(0.0)
+                .display(Display::Flex)
+                .align_items(Align::Center)
+                .justify_content(Justify::Center)
+                .child(dynamic_view(ended, |ended: &bool| {
+                    let t = theme();
+                    icon(Icon::SquareTerminal)
+                        .size(15.0)
+                        .text_color(if *ended { t.muted_foreground } else { Color::hex(0x4ade80) })
+                        .into_element()
+                })),
+        )
+        .child(
+            row(6.0)
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .child(
+                    text_bound(move || r.with_item(|x| x.title.clone()))
+                        .text_size(13.0)
+                        .font_family(FontFamily::GEIST_MONO)
+                        .text_color(move || if ended() { muted } else { fg })
+                        .flex_shrink(0.0)
+                        .max_width(pct(60.0))
+                        .truncate(true),
+                )
+                .child(
+                    text_bound(move || r.with_item(|x| crate::terminal_page::row_detail(x, now.get())))
+                        .text_size(11.0)
+                        .text_color(t.muted_foreground)
+                        .truncate(true)
+                        .min_width(0.0),
+                ),
+        );
+    context_menu()
+        .child(context_menu_trigger(area))
+        .child(
+            context_menu_content().child(
+                context_menu_item(
+                    "Close terminal",
+                    MenuItem::default().variant(MenuItemVariant::Destructive),
+                )
+                .on_select(move |_| crate::terminal_page::close_terminal(&closer, key.clone()))
+                .child(icon(Icon::X).size(14.0))
+                .child("Close terminal"),
+            ),
+        )
+        .into_element()
 }
 
 /// A session's row; a right click on it offers "Copy link", "Fork" (from its latest point) and "Archive".
@@ -374,6 +498,11 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
     let (forker, forked) = (app.clone(), key.clone());
     let sealed = key.clone();
     let (now, at) = (app.s.now, r.item_untracked().created_at);
+    // The page shows the session, not a terminal over it.
+    let term = app.term.open;
+    let shown = move |key: &(String, SessionId)| {
+        term.with(Option::is_none) && shown_session(st).as_ref() == Some(key)
+    };
     let area = row(8.0)
         .named("session-row")
         .position(Position::Relative)
@@ -389,7 +518,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         .background({
             let (accent, hover) = (t.sidebar_accent, t.sidebar_accent.opacity(0.5));
             move || {
-                if shown_session(st).as_ref() == Some(&selected) {
+                if shown(&selected) {
                     Some(accent)
                 } else {
                     hovered.get().then_some(hover)
@@ -399,7 +528,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         .border_color({
             let (line, none) = (t.sidebar_border, Color::TRANSPARENT);
             move || {
-                if shown_session(st).as_ref() == Some(&selected2) {
+                if shown(&selected2) {
                     line
                 } else {
                     none

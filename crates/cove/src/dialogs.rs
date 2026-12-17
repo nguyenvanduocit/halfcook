@@ -673,12 +673,27 @@ pub(crate) fn delete_project(app: App) -> Element {
     dynamic_view(move || s.deleting.get(), move |d: &Option<(String, cove_proto::ProjectId, String)>| {
         let Some((host, project, name)) = d.clone() else { return div().into_element() };
         let a = app.clone();
+        let running: Vec<String> = s.hosts.with_untracked(|hs| {
+            hs.iter()
+                .filter(|h| h.name == host)
+                .flat_map(|h| &h.projects)
+                .filter(|p| p.project.id == project)
+                .flat_map(|p| &p.terminals)
+                .filter(|x| x.status == cove_proto::TerminalStatus::Running)
+                .map(|x| x.title.clone())
+                .collect()
+        });
+        let closing = match running.len() {
+            0 => String::new(),
+            1 => format!(" Its running terminal ({}) is closed.", running.join(", ")),
+            n => format!(" Its {n} running terminals ({}) are closed.", running.join(", ")),
+        };
         let target = (host.clone(), project);
         alert_dialog(format!("Delete {name}?"), |p| {
             p.named("delete-project-dialog")
                 .media(Icon::Trash2)
                 .description(format!(
-                    "Its sessions and their history on {} are deleted too. The folder and its files stay. This cannot be undone.",
+                    "Its sessions and their history on {} are deleted too.{closing} The folder and its files stay. This cannot be undone.",
                     crate::app::host_label(s, &host)
                 ))
                 .footer(|f| {

@@ -206,7 +206,7 @@ fn link(p: Pane) -> Div {
 }
 
 /// A small muted label over its value.
-fn field(label: &str, value: impl IntoElement) -> Div {
+pub(crate) fn field(label: &str, value: impl IntoElement) -> Div {
     field_bound(
         {
             let label = label.to_owned();

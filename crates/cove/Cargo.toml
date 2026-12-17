@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 cove-proto.workspace = true
 cove-net.workspace = true
+cove-term.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

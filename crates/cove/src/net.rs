@@ -14,9 +14,10 @@ use crate::hosts::Channel;
 use cove_proto::{
     AttachFrom, ContextDetail, ControlPush, Effort, ErrorCode, HostInfo, HostModels, ImageId,
     ImageInput, PermissionMode, Project, ProjectId, Request, Response, SessionEvent, SessionId,
-    SessionInfo, SessionLive, SessionProcesses,
+    SessionInfo, SessionLive, SessionProcesses, TerminalId, TerminalInfo,
 };
-use tokio::sync::{broadcast, mpsc};
+use cove_term::Frame;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 /// Turns of history fetched on open and per "load earlier".
@@ -138,6 +139,64 @@ pub enum Cmd {
     SyncAccounts,
     /// Keep `route` (from a connect link) and reach the host on it, now and after every launch.
     AddDirect { route: DirectRoute },
+    /// Starts a terminal in `project` at `cols` × `rows`; answered with `Note::TerminalOpened`.
+    OpenTerminal {
+        host: String,
+        project: ProjectId,
+        cols: u16,
+        rows: u16,
+    },
+    /// Streams the terminal's frames as `Note::TermFrame`s, a snapshot first, until `DetachTerminal` or its shell
+    /// exits; a link that drops before then is opened again, with a fresh snapshot.
+    AttachTerminal {
+        host: String,
+        terminal: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    DetachTerminal { host: String, terminal: TerminalId },
+    /// Bytes for the attached terminal's program, sent as `Input` frames of at most `cove_term::MAX_CHUNK`.
+    TermInput {
+        host: String,
+        terminal: TerminalId,
+        bytes: Vec<u8>,
+    },
+    /// The page's grid fits `cols` × `rows` now: the host resizes the terminal, and a reattach asks for this size.
+    ResizeTerminal {
+        host: String,
+        terminal: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    /// The terminal's process tree; answered with `Note::TermProcesses`.
+    TerminalProcesses { host: String, terminal: TerminalId },
+    /// The ports the terminal's processes listen on; answered with `Note::TermPorts`.
+    TerminalPorts { host: String, terminal: TerminalId },
+    /// Stores files in the terminal's uploads folder on the host, which types their paths; failures show as a toast.
+    Upload {
+        host: String,
+        terminal: TerminalId,
+        files: Vec<cove_proto::FileInput>,
+    },
+    /// Streams the file at `path` on the terminal's host to `to` on this machine; answered with `Note::Saved`.
+    Download {
+        host: String,
+        terminal: TerminalId,
+        path: String,
+        to: PathBuf,
+    },
+    /// Listens on this machine for `port` of the terminal's host; answered with `Note::Forwarding`.
+    Forward {
+        host: String,
+        terminal: TerminalId,
+        port: u16,
+    },
+    /// Stops forwarding `port` of the terminal's host.
+    StopForward {
+        host: String,
+        terminal: TerminalId,
+        port: u16,
+    },
 }
 
 /// The client node's sign-in state.
@@ -343,6 +402,43 @@ pub enum Note {
     Unreached {
         routes: Vec<(String, String)>,
     },
+    /// A project's terminals, as its host lists them.
+    Terminals {
+        host: String,
+        project: ProjectId,
+        terminals: Vec<TerminalInfo>,
+    },
+    /// The host is older than terminals: it refused `OpenTerminal` as unsupported.
+    TerminalsUnsupported { host: String },
+    /// The host started the terminal `OpenTerminal` asked for.
+    TerminalOpened { host: String, terminal: TerminalInfo },
+    /// A frame of an attached terminal.
+    TermFrame {
+        host: String,
+        terminal: TerminalId,
+        frame: Frame,
+    },
+    /// The terminal cannot be attached any more: the host no longer has it.
+    TermGone { host: String, terminal: TerminalId },
+    /// The answer to `TerminalProcesses`, or why there is none, in words.
+    TermProcesses {
+        host: String,
+        terminal: TerminalId,
+        processes: Result<SessionProcesses, String>,
+    },
+    /// The answer to `TerminalPorts`, or why there is none, in words.
+    TermPorts {
+        host: String,
+        terminal: TerminalId,
+        ports: Result<Vec<cove_proto::PortInfo>, String>,
+    },
+    /// The answer to `Forward`: the port on this machine that reaches `port` of the host, or why there is none.
+    Forwarding {
+        host: String,
+        terminal: TerminalId,
+        port: u16,
+        local: Result<u16, String>,
+    },
     /// A request failed; the text says which and why.
     Failed(String),
     /// The outcome of a manual account sync.
@@ -421,6 +517,17 @@ struct Net {
     attached: HashMap<(String, String), JoinHandle<()>>,
     /// The account token sync in progress, if any.
     account_sync: Option<JoinHandle<()>>,
+    /// Each attached terminal's link, by (host, terminal id).
+    terminals: HashMap<(String, String), TermLink>,
+    /// Each forwarded port's listener, by (host, terminal id, port on the host).
+    forwards: HashMap<(String, String, u16), JoinHandle<()>>,
+}
+
+/// An attached terminal: the task that keeps its link, where typed bytes go, and the size a reattach asks for.
+struct TermLink {
+    task: JoinHandle<()>,
+    input: mpsc::UnboundedSender<Vec<u8>>,
+    size: watch::Sender<(u16, u16)>,
 }
 
 async fn run(
@@ -446,6 +553,8 @@ async fn run(
         detached: detached_tx,
         attached: HashMap::new(),
         account_sync: None,
+        terminals: HashMap::new(),
+        forwards: HashMap::new(),
     };
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<Arc<Node>>();
     let socket = match local {
@@ -813,7 +922,9 @@ impl Net {
                         session,
                         live,
                     }),
-                    Ok(ControlPush::TerminalsChanged { .. }) => {}
+                    Ok(ControlPush::TerminalsChanged { project }) => {
+                        list_terminals(&r, &h, project, &notify).await
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
@@ -852,6 +963,35 @@ impl Net {
             }
             return;
         }
+        if let Cmd::DetachTerminal { host, terminal } = &cmd {
+            if let Some(link) = self.terminals.remove(&(host.clone(), terminal.0.clone())) {
+                link.task.abort();
+            }
+            return;
+        }
+        if let Cmd::TermInput {
+            host,
+            terminal,
+            bytes,
+        } = cmd
+        {
+            // Not attached (yet): what was typed has no terminal to go to.
+            if let Some(link) = self.terminals.get(&(host, terminal.0)) {
+                let _ = link.input.send(bytes);
+            }
+            return;
+        }
+        if let Cmd::StopForward {
+            host,
+            terminal,
+            port,
+        } = &cmd
+        {
+            if let Some(listener) = self.forwards.remove(&(host.clone(), terminal.0.clone(), *port)) {
+                listener.abort();
+            }
+            return;
+        }
         let host = match &cmd {
             Cmd::CreateProject { host, .. }
             | Cmd::CreateSession { host, .. }
@@ -875,12 +1015,23 @@ impl Net {
             | Cmd::Send { host, .. }
             | Cmd::SaveModels { host, .. }
             | Cmd::ScanModels { host }
-            | Cmd::Recap { host, .. } => host,
+            | Cmd::Recap { host, .. }
+            | Cmd::OpenTerminal { host, .. }
+            | Cmd::AttachTerminal { host, .. }
+            | Cmd::ResizeTerminal { host, .. }
+            | Cmd::TerminalProcesses { host, .. }
+            | Cmd::TerminalPorts { host, .. }
+            | Cmd::Upload { host, .. }
+            | Cmd::Download { host, .. }
+            | Cmd::Forward { host, .. } => host,
             // The run loop takes `AddDirect`: it owns the saved routes.
             Cmd::SyncAccounts
             | Cmd::FetchImage { .. }
             | Cmd::DecodeImage { .. }
-            | Cmd::AddDirect { .. } => return,
+            | Cmd::AddDirect { .. }
+            | Cmd::DetachTerminal { .. }
+            | Cmd::TermInput { .. }
+            | Cmd::StopForward { .. } => return,
         }
         .clone();
         let Some(r) = self.hosts.get(&host).cloned() else {
@@ -916,7 +1067,159 @@ impl Net {
             | Cmd::SyncAccounts
             | Cmd::FetchImage { .. }
             | Cmd::DecodeImage { .. }
-            | Cmd::AddDirect { .. } => {}
+            | Cmd::AddDirect { .. }
+            | Cmd::DetachTerminal { .. }
+            | Cmd::TermInput { .. }
+            | Cmd::StopForward { .. } => {}
+            Cmd::OpenTerminal {
+                project,
+                cols,
+                rows,
+                ..
+            } => {
+                tokio::spawn(async move {
+                    let req = Request::OpenTerminal {
+                        project: project.clone(),
+                        cols,
+                        rows,
+                    };
+                    match r.call(req).await {
+                        Ok(Response::Terminal { terminal }) => {
+                            notify(Note::TerminalOpened {
+                                host: host.clone(),
+                                terminal,
+                            });
+                            list_terminals(&r, &host, project, &notify).await;
+                        }
+                        Ok(other) => {
+                            notify(Note::Failed(format!("{host}: unexpected reply {other:?}")))
+                        }
+                        Err(NetError::Refused {
+                            code: ErrorCode::Unsupported,
+                            ..
+                        }) => notify(Note::TerminalsUnsupported { host }),
+                        Err(e) => notify(Note::Failed(format!("{host}: new terminal: {e}"))),
+                    }
+                });
+            }
+            Cmd::AttachTerminal {
+                terminal,
+                cols,
+                rows,
+                ..
+            } => {
+                let key = (host.clone(), terminal.0.clone());
+                if let Some(old) = self.terminals.remove(&key) {
+                    old.task.abort();
+                }
+                let (size, sized) = watch::channel((cols, rows));
+                let (input, typed) = mpsc::unbounded_channel();
+                let task = tokio::spawn(terminal_link(r, host, terminal, sized, typed, notify));
+                self.terminals.insert(key, TermLink { task, input, size });
+            }
+            Cmd::ResizeTerminal {
+                terminal,
+                cols,
+                rows,
+                ..
+            } => {
+                if let Some(link) = self.terminals.get(&(host.clone(), terminal.0.clone())) {
+                    link.size.send_replace((cols, rows));
+                }
+                tokio::spawn(async move {
+                    let req = Request::ResizeTerminal {
+                        terminal,
+                        cols,
+                        rows,
+                    };
+                    if let Err(e) = r.call(req).await {
+                        tracing::info!(%host, error = %e, "terminal resize");
+                    }
+                });
+            }
+            Cmd::TerminalProcesses { terminal, .. } => {
+                tokio::spawn(async move {
+                    let req = Request::TerminalProcesses {
+                        terminal: terminal.clone(),
+                    };
+                    let processes = match r.call(req).await {
+                        Ok(Response::Processes { processes }) => Ok(processes),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(refusal(&e)),
+                    };
+                    notify(Note::TermProcesses {
+                        host,
+                        terminal,
+                        processes,
+                    });
+                });
+            }
+            Cmd::TerminalPorts { terminal, .. } => {
+                tokio::spawn(async move {
+                    let req = Request::TerminalPorts {
+                        terminal: terminal.clone(),
+                    };
+                    let ports = match r.call(req).await {
+                        Ok(Response::Ports { ports }) => Ok(ports),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(refusal(&e)),
+                    };
+                    notify(Note::TermPorts {
+                        host,
+                        terminal,
+                        ports,
+                    });
+                });
+            }
+            Cmd::Upload {
+                terminal, files, ..
+            } => {
+                tokio::spawn(async move {
+                    if let Err(e) = r.call(Request::UploadToTerminal { terminal, files }).await {
+                        notify(Note::Failed(format!("{host}: upload: {}", refusal(&e))));
+                    }
+                });
+            }
+            Cmd::Download {
+                terminal, path, to, ..
+            } => {
+                tokio::spawn(async move {
+                    let result = download_to(&r, &terminal, &path, &to).await;
+                    notify(Note::Saved { to, result });
+                });
+            }
+            Cmd::Forward { terminal, port, .. } => {
+                let key = (host.clone(), terminal.0.clone(), port);
+                if let Some(old) = self.forwards.remove(&key) {
+                    old.abort();
+                }
+                let listener = tokio::spawn(async move {
+                    let listener = match crate::forward::listen(port).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            notify(Note::Forwarding {
+                                host,
+                                terminal,
+                                port,
+                                local: Err(e.to_string()),
+                            });
+                            return;
+                        }
+                    };
+                    let local = listener.local_addr().map(|a| a.port()).map_err(|e| e.to_string());
+                    let ok = local.is_ok();
+                    notify(Note::Forwarding {
+                        host,
+                        terminal: terminal.clone(),
+                        port,
+                        local,
+                    });
+                    if ok {
+                        crate::forward::serve(listener, r, terminal, port).await;
+                    }
+                });
+                self.forwards.insert(key, listener);
+            }
             Cmd::CreateProject {
                 name,
                 path,
@@ -1369,6 +1672,88 @@ impl Net {
     }
 }
 
+/// Keeps `terminal`'s link open and hands its frames to the UI, opening it again with backoff when it drops before
+/// the shell exits. Ends at `Exit`, when the host no longer has the terminal, or when `typed` closes (detached).
+async fn terminal_link(
+    r: Resilient,
+    host: String,
+    terminal: TerminalId,
+    size: watch::Receiver<(u16, u16)>,
+    mut typed: mpsc::UnboundedReceiver<Vec<u8>>,
+    notify: Notify,
+) {
+    let mut attempt: u32 = 0;
+    loop {
+        let (cols, rows) = *size.borrow();
+        let opened = match r.control().await {
+            Ok(control) => {
+                cove_net::TerminalLink::open(&control, control.dialer(), &terminal, cols, rows).await
+            }
+            Err(e) => Err(e),
+        };
+        match opened {
+            Ok(mut link) => loop {
+                tokio::select! {
+                    frame = link.frames.recv() => {
+                        let Some(frame) = frame else { break };
+                        attempt = 0;
+                        let exit = matches!(frame, Frame::Exit { .. });
+                        notify(Note::TermFrame { host: host.clone(), terminal: terminal.clone(), frame });
+                        if exit {
+                            return;
+                        }
+                    }
+                    bytes = typed.recv() => {
+                        let Some(bytes) = bytes else { return };
+                        for chunk in bytes.chunks(cove_term::MAX_CHUNK) {
+                            if link.input.send(Frame::Input(chunk.to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+            Err(NetError::Refused {
+                code: ErrorCode::NotFound | ErrorCode::Unsupported,
+                ..
+            }) => {
+                notify(Note::TermGone { host, terminal });
+                return;
+            }
+            Err(e) => tracing::info!(%host, %terminal, error = %e, "terminal link"),
+        }
+        tokio::time::sleep(cove_net::backoff(attempt)).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Streams `path` of `terminal`'s host into `to`; a stream that ends short or runs long leaves no file.
+async fn download_to(
+    r: &Resilient,
+    terminal: &TerminalId,
+    path: &str,
+    to: &std::path::Path,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt as _;
+    let control = r.control().await.map_err(|e| e.to_string())?;
+    let mut d = cove_net::download(&control, control.dialer(), terminal, path)
+        .await
+        .map_err(|e| refusal(&e))?;
+    let written = async {
+        let mut file = tokio::fs::File::create(to).await.map_err(|e| e.to_string())?;
+        while let Some(chunk) = d.chunks.recv().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        file.flush().await.map_err(|e| e.to_string())
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(to).await;
+    }
+    written
+}
+
 /// Why a session has no context or processes to show: no CLI runs for it.
 pub(crate) const NOT_RUNNING: &str =
     "Claude is not running in this session; its next prompt starts it.";
@@ -1609,7 +1994,8 @@ async fn list_host(r: &Resilient, host: &str, notify: &Notify) -> bool {
                 settings,
             });
             for id in ids {
-                list_sessions(r, host, id, notify).await;
+                list_sessions(r, host, id.clone(), notify).await;
+                list_terminals(r, host, id, notify).await;
             }
             notify(Note::Listed {
                 host: host.to_owned(),
@@ -1637,5 +2023,27 @@ async fn list_sessions(r: &Resilient, host: &str, project: ProjectId, notify: &N
         }),
         Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
         Err(e) => notify(Note::Failed(format!("{host}: sessions: {e}"))),
+    }
+}
+
+/// Lists `project`'s terminals; a host older than terminals has none, and says nothing.
+async fn list_terminals(r: &Resilient, host: &str, project: ProjectId, notify: &Notify) {
+    match r
+        .call(Request::ListTerminals {
+            project: project.clone(),
+        })
+        .await
+    {
+        Ok(Response::Terminals { terminals }) => notify(Note::Terminals {
+            host: host.to_owned(),
+            project,
+            terminals,
+        }),
+        Ok(other) => notify(Note::Failed(format!("{host}: unexpected reply {other:?}"))),
+        Err(NetError::Refused {
+            code: ErrorCode::Unsupported,
+            ..
+        }) => {}
+        Err(e) => notify(Note::Failed(format!("{host}: terminals: {e}"))),
     }
 }

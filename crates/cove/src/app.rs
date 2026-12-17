@@ -34,6 +34,7 @@ pub(crate) const RED: u32 = 0xf87171;
 pub(crate) struct ProjectView {
     pub(crate) project: Project,
     pub(crate) sessions: Vec<SessionInfo>,
+    pub(crate) terminals: Vec<cove_proto::TerminalInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +282,8 @@ pub(crate) struct App {
     seen: Rc<std::cell::RefCell<BTreeMap<(String, String), Transcript>>>,
     /// The last id given to a prompt or request sent to a host.
     last_id: Rc<Cell<u64>>,
+    /// The terminal the page shows, and everything about showing it.
+    pub(crate) term: crate::terminal_page::Terminal,
 }
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
@@ -414,6 +417,7 @@ fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Loca
         devtools,
         seen: Rc::default(),
         last_id: Rc::default(),
+        term: crate::terminal_page::Terminal::new(),
     };
     let opener = app.clone();
     let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| {
@@ -493,14 +497,15 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             h.projects = projects
                 .into_iter()
                 .map(|p| {
-                    let sessions = old
+                    let (sessions, terminals) = old
                         .iter()
                         .find(|o| o.project.id == p.id)
-                        .map(|o| o.sessions.clone())
+                        .map(|o| (o.sessions.clone(), o.terminals.clone()))
                         .unwrap_or_default();
                     ProjectView {
                         project: p,
                         sessions,
+                        terminals,
                     }
                 })
                 .collect();
@@ -573,17 +578,17 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         } => session_archived(app, host, session, error),
         Note::ProjectDeleted { host, project } => {
             let mut gone = Vec::new();
+            let mut ended = Vec::new();
             with_host(s, &host, |h| {
                 if let Some(i) = h.projects.iter().position(|p| p.project.id == project) {
-                    gone = h
-                        .projects
-                        .remove(i)
-                        .sessions
-                        .into_iter()
-                        .map(|x| x.id)
-                        .collect();
+                    let p = h.projects.remove(i);
+                    gone = p.sessions.into_iter().map(|x| x.id).collect();
+                    ended = p.terminals.into_iter().map(|x| x.id).collect();
                 }
             });
+            for id in &ended {
+                crate::terminal_page::gone(app, &host, id);
+            }
             for id in &gone {
                 if let Some(pane) = pane_showing(s, &host, id) {
                     clear_pane(app, pane);
@@ -789,6 +794,52 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             hs.sort_by(|a, b| b.local.cmp(&a.local).then_with(|| a.label.cmp(&b.label)));
         }),
         Note::Unreached { routes } => s.unreached.set(routes),
+        Note::Terminals {
+            host,
+            project,
+            terminals,
+        } => with_host(s, &host, |h| {
+            if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
+                p.terminals = terminals;
+            }
+        }),
+        Note::TerminalOpened { host, terminal } => {
+            let id = terminal.id.clone();
+            with_host(s, &host, |h| {
+                if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == terminal.project)
+                    && !p.terminals.iter().any(|x| x.id == terminal.id)
+                {
+                    p.terminals.push(terminal);
+                }
+            });
+            crate::terminal_page::open_terminal(app, host, id);
+        }
+        Note::TerminalsUnsupported { host } => fail(format!(
+            "Update cove-host on {} to use terminals",
+            host_label(s, &host)
+        )),
+        Note::TermFrame {
+            host,
+            terminal,
+            frame,
+        } => crate::terminal_page::on_frame(app, &host, &terminal, frame),
+        Note::TermGone { host, terminal } => crate::terminal_page::gone(app, &host, &terminal),
+        Note::TermProcesses {
+            host,
+            terminal,
+            processes,
+        } => crate::terminal_page::processes_of(app, &host, &terminal, processes),
+        Note::TermPorts {
+            host,
+            terminal,
+            ports,
+        } => crate::terminal_page::ports_of(app, &host, &terminal, ports),
+        Note::Forwarding {
+            host,
+            terminal,
+            port,
+            local,
+        } => crate::terminal_page::forwarding(app, host, terminal, port, local),
         Note::Failed(message) => fail(message),
         Note::Synced(message) => {
             toast(Toast::new(ToastKind::Success, message));
@@ -1145,6 +1196,7 @@ fn session_archived(app: &App, host: String, session: SessionId, error: Option<S
 /// Shows `session` of `host` in the pane, unless it already shows it.
 pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     let s = app.s;
+    crate::terminal_page::leave(app);
     s.settings_open.set(false);
     s.list_open.set(false);
     if pane_showing(s, &host, &session).is_none() {
@@ -1566,14 +1618,16 @@ fn root(app: App) -> Element {
         .into_element()
 }
 
-/// Settings, or the open session.
+/// Settings, the open terminal, or the open session.
 fn page(app: App) -> Element {
-    let settings_open = app.s.settings_open;
+    let (settings_open, terminal) = (app.s.settings_open, app.term.open);
     dynamic_view(
-        move || settings_open.get(),
-        move |settings| {
+        move || (settings_open.get(), terminal.with(Option::is_some)),
+        move |(settings, terminal)| {
             if *settings {
                 settings::settings(app.clone())
+            } else if *terminal {
+                crate::terminal_page::page(app.clone())
             } else {
                 conversation::page(app.clone())
             }
@@ -1870,6 +1924,7 @@ mod tests {
                         ),
                         info("01C", "AI session titles", SessionStatus::WaitingForUser),
                     ],
+                    terminals: vec![],
                 }];
                 app.s.hosts.set(vec![host]);
                 let mut t = Transcript::default();

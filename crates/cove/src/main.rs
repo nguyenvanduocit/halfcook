@@ -16,6 +16,7 @@ mod conversation;
 mod dialogs;
 mod diff;
 mod file_view;
+mod forward;
 mod hosts;
 mod items;
 mod model_settings;

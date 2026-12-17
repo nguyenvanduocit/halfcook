@@ -342,6 +342,11 @@ impl GridView<'_> {
         self.screen.term.grid().display_offset()
     }
 
+    /// Lines of scrollback above the live screen.
+    pub fn history(&self) -> usize {
+        self.screen.term.grid().history_size()
+    }
+
     pub fn cursor(&self) -> Cursor {
         let p = self.screen.term.grid().cursor.point;
         Cursor {
