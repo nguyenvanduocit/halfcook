@@ -339,14 +339,10 @@ fn prose(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
 }
 
 fn inline(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
-    if let [Event::Text(s)] = events {
-        return Some(plain(s).into_element());
-    }
     let mut body = String::new();
     let mut spans = Vec::new();
     let (mut bold, mut italic, mut strike) = (false, false, false);
     let mut link: Option<String> = None;
-    let mut rich = false;
     for event in events {
         match event {
             Event::Start(Tag::Strong) => bold = true,
@@ -358,7 +354,6 @@ fn inline(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
             Event::Start(Tag::Link { dest_url, .. }) => link = Some(dest_url.to_string()),
             Event::End(TagEnd::Link) => link = None,
             Event::Code(s) => {
-                rich = true;
                 body.push_str(s);
                 let code = span(s.to_string())
                     .font_family(FontFamily::GEIST_MONO)
@@ -380,7 +375,6 @@ fn inline(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
                     _ => "\n",
                 };
                 body.push_str(s);
-                rich |= bold || italic || strike || link.is_some();
                 let run = span(s).italic(italic).line_through(strike);
                 let run = if bold { run.font_weight(600) } else { run };
                 spans.push(match &link {
@@ -396,26 +390,62 @@ fn inline(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
             _ => return None,
         }
     }
-    Some(if rich {
-        formatted(body, spans)
-    } else {
-        plain(&body).into_element()
-    })
+    Some(formatted(body, spans))
 }
 
-// A read-only field cannot style individual runs. Use the actual shaped
-// paragraph's geometry for rich text, keeping offsets at grapheme boundaries.
+// A paragraph selected through its shaped geometry, at grapheme boundaries: a mouse selects as it drags; a finger
+// scrolls as it drags, and a long press selects the word under it, the drag after it extends that, and a Copy button
+// copies it (iOS and Android text). A read-only field cannot style individual runs.
 fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
     let layout = TextRef::new();
     let focus = gui::FocusHandle::new();
     let selection = Signal::new((0usize, 0usize));
+    // The word a long press selected: a finger's drag after it extends from that word.
+    let word = Signal::new(0usize..0usize);
+    let offer_copy = Signal::new(false);
     let copied = gui::port(|_: (gui::clipboard::Wrote, ())| {});
     let mut stops: Vec<_> = body.grapheme_indices(true).map(|(i, _)| i).collect();
     stops.push(body.len());
+    let words: Vec<_> = body
+        .split_word_bound_indices()
+        .map(|(i, w)| i..i + w.len())
+        .collect();
+    let body = Rc::new(body);
+    let copy = {
+        let body = Rc::clone(&body);
+        move || {
+            let (a, b) = selection.get_untracked();
+            match body.get(a.min(b)..a.max(b)) {
+                Some(selected) if a != b => {
+                    gui::clipboard::write(selected.to_owned(), (), copied);
+                    true
+                }
+                _ => false,
+            }
+        }
+    };
+    let copy_button = {
+        let copy = copy.clone();
+        div()
+            .position(Position::Absolute)
+            .top(-36.0)
+            .right(0.0)
+            .child(
+                shadcn::button(shadcn::ButtonVariant::Secondary, shadcn::ButtonSize::Sm)
+                    .child(gui::text("Copy"))
+                    .on_click(move |_| {
+                        copy();
+                        offer_copy.set(false);
+                    }),
+            )
+    };
+    let all = body.len();
     div()
+        .position(Position::Relative)
         .track_focus(focus)
         .tab_stop(false)
         .cursor(gui::Cursor::Text)
+        .drag_after_long_press()
         .on_drag(move |e| {
             let x = e.x - e.bounds.x;
             let y = e.y - e.bounds.y;
@@ -438,12 +468,38 @@ fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
                 }
             }
             let Some(&at) = stops.get(lo) else { return };
+            let finger = e.kind == gui::PointerKind::Touch;
             match e.phase {
+                gui::DragPhase::Start if finger => {
+                    focus.focus();
+                    offer_copy.set(false);
+                    let w = words
+                        .iter()
+                        .find(|w| w.contains(&at))
+                        .or(words.last())
+                        .cloned()
+                        .unwrap_or(at..at);
+                    selection.set((w.start, w.end));
+                    word.set(w);
+                }
                 gui::DragPhase::Start => {
                     focus.focus();
                     selection.set((at, at));
+                    word.set(at..at);
                 }
                 gui::DragPhase::Cancel => selection.set((0, 0)),
+                gui::DragPhase::Move if finger => {
+                    let w = word.get_untracked();
+                    selection.set(if at < w.start {
+                        (w.end, at)
+                    } else {
+                        (w.start, at.max(w.end))
+                    });
+                }
+                gui::DragPhase::End if finger => {
+                    let (a, b) = selection.get_untracked();
+                    offer_copy.set(a != b);
+                }
                 _ => selection.update(|s| s.1 = at),
             }
         })
@@ -455,18 +511,10 @@ fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
                 return false;
             };
             if key.eq_ignore_ascii_case("a") {
-                selection.set((0, body.len()));
+                selection.set((0, all));
                 return true;
             }
-            let (a, b) = selection.get_untracked();
-            if a != b && key.eq_ignore_ascii_case("c") {
-                let Some(selected) = body.get(a.min(b)..a.max(b)) else {
-                    return false;
-                };
-                gui::clipboard::write(selected.to_owned(), (), copied);
-                return true;
-            }
-            false
+            key.eq_ignore_ascii_case("c") && copy()
         })
         .child(gui::text("").spans(spans).text_ref(&layout).marks(move || {
             let (a, b) = selection.get();
@@ -474,6 +522,13 @@ fn formatted(body: String, spans: Vec<gui::Span>) -> Element {
                 return vec![];
             }
             vec![TextMark::new(1, TextRange::new(a.min(b)..a.max(b))).fill(Color::hex(HIGHLIGHT))]
+        }))
+        .child(copy_button.display(move || {
+            if offer_copy.get() && focus.is_focused() {
+                Display::Block
+            } else {
+                Display::None
+            }
         }))
         .into_element()
 }
