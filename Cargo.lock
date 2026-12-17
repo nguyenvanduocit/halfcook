@@ -1154,6 +1154,7 @@ dependencies = [
  "claude-code-agent",
  "cove-net",
  "cove-proto",
+ "cove-term",
  "futures-util",
  "portable-pty",
  "reqwest",

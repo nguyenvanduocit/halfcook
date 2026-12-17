@@ -21,6 +21,7 @@ tracing.workspace = true
 claude-code-agent = { version = "0.17.2", features = ["multi-account"] }
 sysinfo = "0.37"
 cove-net.workspace = true
+cove-term.workspace = true
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rpassword = "7"

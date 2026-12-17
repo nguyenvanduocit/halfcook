@@ -222,7 +222,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "delete_project",
-                "Deletes a project of a host with all its sessions and their history; the folder stays. Refused while one of its sessions is running or waiting for the user.",
+                "Deletes a project of a host with all its sessions and their history, and closes its terminals (their shells are hung up); the folder stays. Refused while one of its sessions is running or waiting for the user.",
                 json!({ "host": host, "project": { "type": "string" } }),
                 &["host", "project"],
             ),

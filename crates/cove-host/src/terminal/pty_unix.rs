@@ -15,15 +15,15 @@ use rustix::io::{Errno, FdFlags};
 use rustix::process::{Pid, Signal, WaitOptions};
 use rustix::termios::Winsize;
 
-use super::{HANGUP_GRACE, TERM_ENV};
+use super::{Ended, HANGUP_GRACE, TERM_ENV};
 
 /// A login shell running in a pseudoterminal; cove-host holds the master side.
 pub struct Pty {
     master: File,
     pid: u32,
     pgid: u32,
-    /// The shell's exit code once [`Pty::wait`] has reaped it; the lock also keeps two callers from reaping at once.
-    exit: Mutex<Option<i32>>,
+    /// How the shell ended once [`Pty::wait`] has reaped it; the lock also keeps two callers from reaping at once.
+    exit: Mutex<Option<Ended>>,
 }
 
 /// Reads what the shell writes. A blocking read; it returns 0 once no process has the terminal open.
@@ -122,11 +122,11 @@ impl Pty {
         self.pgid
     }
 
-    /// The shell's exit code if it has exited (128 + the signal if a signal ended it), without blocking.
+    /// How the shell ended if it has exited, without blocking.
     ///
     /// Keep a [`PtyReader`] draining the output until it reads end of file, after [`Pty::hangup`] too: on macOS a
     /// shell whose output nobody reads cannot finish exiting, and this stays `None`.
-    pub fn wait(&self) -> io::Result<Option<i32>> {
+    pub fn wait(&self) -> io::Result<Option<Ended>> {
         let mut exit = self.exit.lock().unwrap_or_else(PoisonError::into_inner);
         if exit.is_none() {
             let Some((_, status)) =
@@ -134,9 +134,10 @@ impl Pty {
             else {
                 return Ok(None);
             };
-            *exit = status
-                .exit_status()
-                .or_else(|| status.terminating_signal().map(|s| s.saturating_add(128)));
+            // A signal leaves no exit code.
+            *exit = Some(Ended {
+                code: status.exit_status(),
+            });
         }
         Ok(*exit)
     }

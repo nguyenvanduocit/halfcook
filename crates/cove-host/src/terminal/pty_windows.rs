@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
-use super::TERM_ENV;
+use super::{Ended, TERM_ENV};
 
 /// The user's shell (`ComSpec`) running in a pseudoconsole.
 pub struct Pty {
@@ -86,11 +86,11 @@ impl Pty {
         self.pid
     }
 
-    /// The shell's exit code if it has exited, without blocking.
-    pub fn wait(&self) -> io::Result<Option<i32>> {
-        Ok(lock(&self.child)
-            .try_wait()?
-            .map(|status| i32::from_ne_bytes(status.exit_code().to_ne_bytes())))
+    /// How the shell ended if it has exited, without blocking. Windows always has an exit code.
+    pub fn wait(&self) -> io::Result<Option<Ended>> {
+        Ok(lock(&self.child).try_wait()?.map(|status| Ended {
+            code: Some(i32::from_ne_bytes(status.exit_code().to_ne_bytes())),
+        }))
     }
 
     /// Ends the shell at once: Windows has no hang-up signal to give it a grace period with.

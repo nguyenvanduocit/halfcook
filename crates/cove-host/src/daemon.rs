@@ -96,6 +96,8 @@ pub struct Daemon {
     processes: Arc<crate::procscan::ProcessSampler>,
     /// A restart accepted (`Request::RestartHost`); `run` stops and runs the program again.
     restart: watch::Sender<Option<crate::restart::Asked>>,
+    /// The terminals of this host's projects.
+    terminals: Arc<crate::terminal::Terminals>,
 }
 
 /// A running daemon; `stop` closes listeners, the tailnet node and every Claude process.
@@ -165,6 +167,8 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         pushes,
         mcp_base,
     });
+    let terminals =
+        crate::terminal::Terminals::load(&cfg.state_dir, ctx.env.clone(), ctx.pushes.clone());
     let daemon = Arc::new_cyclic(|me| Daemon {
         me: me.clone(),
         ctx,
@@ -179,6 +183,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         watches: crate::agents::Watches::default(),
         processes: Arc::default(),
         restart: watch::Sender::new(None),
+        terminals,
     });
     // What the CLI offers is known before any session starts.
     let probe = daemon.ctx.clone();
@@ -748,6 +753,7 @@ impl Daemon {
                 h.shutdown().await;
             }
         }
+        self.terminals.close_project(project);
         match self.ctx.store().delete_project(project) {
             Ok(()) => Response::Ok,
             Err(e) => store_error(&e).into(),
@@ -1265,12 +1271,70 @@ impl Daemon {
                 };
                 Response::Processes { processes }
             }
-            Request::ListTerminals { .. }
-            | Request::OpenTerminal { .. }
-            | Request::AttachTerminal { .. }
-            | Request::ResizeTerminal { .. }
-            | Request::CloseTerminal { .. }
-            | Request::TerminalProcesses { .. }
+            Request::ListTerminals { project } => {
+                if self.ctx.store().project(&project).is_none() {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("project {project} not found"),
+                    ));
+                }
+                Response::Terminals {
+                    terminals: self.terminals.list(&project),
+                }
+            }
+            Request::OpenTerminal {
+                project,
+                cols,
+                rows,
+            } => {
+                let found = self.ctx.store().project(&project);
+                let Some(found) = found else {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("project {project} not found"),
+                    ));
+                };
+                if found.missing {
+                    return Err(error(
+                        ErrorCode::InvalidPath,
+                        format!("{} no longer exists on this host", found.path),
+                    ));
+                }
+                let terminals = self.terminals.clone();
+                let terminal = tokio::task::spawn_blocking(move || {
+                    terminals.open(&project, Path::new(&found.path), cols, rows)
+                })
+                .await
+                .map_err(|e| error(ErrorCode::Internal, format!("cannot start a terminal: {e}")))?
+                .map_err(|e| error(ErrorCode::Internal, format!("cannot start a terminal: {e}")))?;
+                Response::Terminal { terminal }
+            }
+            Request::AttachTerminal { terminal, .. } => {
+                if !self.terminals.exists(&terminal) {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("terminal {terminal} not found"),
+                    ));
+                }
+                Response::Ok
+            }
+            Request::ResizeTerminal {
+                terminal,
+                cols,
+                rows,
+            } => {
+                self.terminals
+                    .resize(&terminal, caller, cols, rows)
+                    .map_err(|code| error(code, format!("terminal {terminal} not found")))?;
+                Response::Ok
+            }
+            Request::CloseTerminal { terminal } => {
+                self.terminals
+                    .close(&terminal)
+                    .map_err(|code| error(code, format!("terminal {terminal} not found")))?;
+                Response::Ok
+            }
+            Request::TerminalProcesses { .. }
             | Request::TerminalPorts { .. }
             | Request::UploadToTerminal { .. }
             | Request::Download { .. }
@@ -1381,6 +1445,16 @@ impl Handler for Daemon {
             .subscribe(from)
             .await
             .map_err(|_| ErrorCode::NotFound)
+    }
+
+    async fn open_terminal(
+        &self,
+        caller: &Caller,
+        terminal: &cove_proto::TerminalId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<cove_net::Duplex, ErrorCode> {
+        self.terminals.attach(caller, terminal, cols, rows)
     }
 
     fn pushes(&self) -> broadcast::Receiver<ControlPush> {
