@@ -25,7 +25,7 @@ Assumption (not confirmed by the owner): the reason for a separate app is that P
 
 ## Non-goals
 
-In v1: `/` and `@` autocomplete, a folder picker, importing terminal sessions, rewind/fork, context-usage display, search, keyboard switcher (all wanted later). Never: plugins, schedules, heartbeats, worktrees/workspaces, git UI, terminals, file panels, other agent providers, mobile or web clients, multi-user sharing, a self-describing API, synced host lists, ssh endpoints.
+In v1: `/` and `@` autocomplete, a folder picker, importing terminal sessions, rewind/fork, context-usage display, search, keyboard switcher (all wanted later). Never: plugins, schedules, heartbeats, worktrees/workspaces, git UI, file panels, other agent providers, mobile or web clients, multi-user sharing, a self-describing API, synced host lists, ssh endpoints.
 
 ## Anti-goals (a failure even if it works)
 

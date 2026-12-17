@@ -40,7 +40,7 @@ halfcook ships that half finished and leaves the rest as a working, readable app
 - A host daemon that drives the `claude` CLI per project and session, on macOS, Linux and Windows.
 - Agent processes survive a host restart: the daemon hands their open pipes to its new self and takes them over.
 - Several Claude accounts: each new process runs on the least busy one, and a rate-limited session resumes the same conversation on another.
-- In progress: a terminal per project, kept on the host and sent to clients as screen snapshots.
+- Terminals on the host, opened from a project on macOS, Linux and Windows: the shell keeps running while apps come and go, survives a host restart on macOS and Linux, and agents drive it through MCP tools.
 
 **Agent communication**
 - Every session gets MCP tools to find, create, message, watch, wait on and interrupt sessions on any host.
@@ -54,7 +54,7 @@ halfcook ships that half finished and leaves the rest as a working, readable app
 | [`cove-proto`](crates/cove-proto) | Wire protocol: messages and session addresses |
 | [`cove-net`](crates/cove-net) | Transport: embedded tailnet, WebSocket + JSON, direct links and tokens |
 | [`cove-host`](crates/cove-host) | Host daemon: projects, sessions, `claude` processes, accounts, MCP tools |
-| [`cove-term`](crates/cove-term) | Terminal screens and snapshots (in progress) |
+| [`cove-term`](crates/cove-term) | Terminal screens and snapshots |
 | [`cove`](crates/cove) | The app: the part you cook |
 
 The crates, binaries and paths carry the working name `cove`.

@@ -6,7 +6,6 @@
 
 ## Todo
 - [T-024](tasks/T-024-watcher-always-hears-the-end.md) A watcher always hears how its watch ended — high/M
-- [T-020](tasks/T-020-terminal-on-the-host.md) Terminal on the host — high/L
 - [T-019](tasks/T-019-child-sessions.md) Forks and side chats — high/L
 - [T-017](tasks/T-017-ai-session-titles.md) AI session titles — high/S
 - [T-018](tasks/T-018-session-recap.md) Session recap in Details — high/M
@@ -20,6 +19,7 @@
 - [T-005](tasks/T-005-select-chat-text.md) Select chat text — high/M
 
 ## Verify
+- [T-020](tasks/T-020-terminal-on-the-host.md) Terminal on the host — high/L
 - [T-010](tasks/T-010-model-picker-from-claude.md) Model picker lists what each host's Claude Code offers — high/M
 
 ## Done
