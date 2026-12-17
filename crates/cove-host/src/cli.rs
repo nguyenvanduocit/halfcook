@@ -132,7 +132,8 @@ enum AccountCmd {
     },
     /// List the accounts (never their tokens).
     List,
-    /// Remove an account. Sessions already running on it keep it until their `claude` stops.
+    /// Remove an account here and, on the next sync, from every host of the pool group. Sessions already running on
+    /// it keep it until their `claude` stops; `account add` brings it back.
     Remove { id: String },
 }
 
@@ -601,6 +602,12 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
                 accounts::Account::new(&id, &name, token.trim()).map_err(|e| e.to_string())?;
             let replaced = current.iter().any(|a| a.id == id);
             accounts::save(&path, &accounts::upsert(current, added)).map_err(|e| e.to_string())?;
+            let removals_file = accounts::removals_path(&path);
+            let mut removals =
+                accounts::load_removals(&removals_file).map_err(|e| e.to_string())?;
+            if removals.remove(&id).is_some() {
+                accounts::save_removals(&removals_file, &removals).map_err(|e| e.to_string())?;
+            }
             if email.is_some() {
                 roster.save(state).map_err(|e| e.to_string())?;
             }
@@ -628,16 +635,23 @@ fn account(state: &Path, cmd: AccountCmd) -> Result<(), String> {
             }
         }
         AccountCmd::Remove { id } => {
-            let enrolled = roster.seats.remove(&id).is_some();
-            if enrolled {
+            if roster.seats.remove(&id).is_some() {
                 roster.save(state).map_err(|e| e.to_string())?;
             }
-            if !enrolled && !current.iter().any(|a| a.id == id) {
-                return Err(accounts::AccountError::NoSuchAccount(id).to_string());
+            let removals_file = accounts::removals_path(&path);
+            let removals = accounts::load_removals(&removals_file).map_err(|e| e.to_string())?;
+            // Another host of the pool may hold the id, so a removal is recorded even when this host lacks it.
+            if !accounts::valid_id(&id) {
+                return Err(accounts::AccountError::InvalidId.to_string());
             }
-            let rest: Vec<_> = current.into_iter().filter(|a| a.id != id).collect();
+            let (rest, removals) =
+                accounts::remove(current, removals, &id, std::time::SystemTime::now());
+            // The removal first: a crash before the accounts write leaves it for a rerun or the next sync.
+            accounts::save_removals(&removals_file, &removals).map_err(|e| e.to_string())?;
             accounts::save(&path, &rest).map_err(|e| e.to_string())?;
-            println!("removed account `{id}`");
+            println!(
+                "removed account `{id}` from the pool; hosts sharing it drop it on the next sync"
+            );
         }
     }
     Ok(())

@@ -69,7 +69,7 @@ By default `claude` uses the host's own login. To spread sessions over several a
 ~/cove-bin/cove-host account remove work
 ```
 
-Tokens are kept in `accounts.json` (mode 0600) in the state directory, and changes take effect at the next Claude start without a restart. Each new Claude process runs on the least busy account. When an account hits its rate limit, it rests until the reset time and the session's next prompt resumes the same conversation on another account. When an account's token is rejected, it stays unused until you add the account again with a new token.
+Tokens are kept in `accounts.json` (mode 0600) in the state directory, and changes take effect at the next Claude start without a restart. Each new Claude process runs on the least busy account. When an account hits its rate limit, it rests until the reset time and the session's next prompt resumes the same conversation on another account. When an account's token is rejected, it stays unused until you add the account again with a new token. `account remove` (or Remove in the Account Pool panel) removes the account from every host of its pool group: the removal is kept in `accounts-removed.json`, and the token sync drops the account on the other hosts instead of bringing it back. Adding the account again on any host brings it back everywhere.
 
 ### Share an account pool
 

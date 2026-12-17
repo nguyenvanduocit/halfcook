@@ -2,7 +2,9 @@
 //!
 //! `accounts.json` in the state directory (mode 0600) lists each account's id, name and OAuth token
 //! (from `claude setup-token`). It is the source of truth and is read again on every `claude`
-//! start, so `cove-host account add|remove` takes effect without a restart. The file also keeps each
+//! start, so `cove-host account add|remove` takes effect without a restart. `accounts-removed.json` beside it
+//! records when each id was removed, so the pool's token sync spreads a removal instead of bringing the account
+//! back from another host. The accounts file also keeps each
 //! account's health on this host (token rejected, rate limited until), so a daemon restart does not hand
 //! sessions to an account it already found dead; health is never shared with other hosts. Load lives
 //! only in the daemon's memory. With no accounts, `claude` uses the host's own login.
@@ -40,8 +42,6 @@ pub enum AccountError {
     InvalidToken,
     #[error("could not register the local accounts with the Claude SDK")]
     Registration,
-    #[error("no account `{0}`")]
-    NoSuchAccount(String),
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -104,6 +104,7 @@ impl Account {
             token: self.token.clone(),
             updated_at: self.updated_at,
             valid,
+            removed: false,
         }
     }
 
@@ -133,20 +134,65 @@ pub fn upsert(mut accounts: Vec<Account>, account: Account) -> Vec<Account> {
     accounts
 }
 
-/// Takes each incoming token that beats the local one. A token the sender saw rejected never wins;
-/// a working token beats a rejected local one; between two working tokens the newer `updated_at`
+/// Unix seconds each id was removed at. An account stays only while its `updated_at` is later than its
+/// removal, so adding an id again, on any host, brings it back.
+pub type Removals = BTreeMap<String, u64>;
+
+fn outlives(removals: &Removals, id: &str, updated_at: u64) -> bool {
+    removals.get(id).is_none_or(|&at| updated_at > at)
+}
+
+/// Drops `id` and records its removal at `now`.
+#[must_use]
+pub fn remove(
+    accounts: Vec<Account>,
+    mut removals: Removals,
+    id: &str,
+    now: SystemTime,
+) -> (Vec<Account>, Removals) {
+    removals.insert(id.to_owned(), unix_secs(now));
+    let accounts = accounts.into_iter().filter(|a| a.id != id).collect();
+    (accounts, removals)
+}
+
+/// The accounts and removals after a merge; `changed` says whether either differs from the local files.
+pub struct Merged {
+    pub accounts: Vec<Account>,
+    pub removals: Removals,
+    pub changed: bool,
+}
+
+/// Applies the other hosts' removals, then takes each incoming token that beats the local one. A removal
+/// drops every account added before it, here and on later syncs. A token the sender saw rejected never
+/// wins; a working token beats a rejected local one; between two working tokens the newer `updated_at`
 /// wins, with the token's fingerprint breaking ties so every host settles on the same token.
 #[must_use]
 pub fn merge(
     mut local: Vec<Account>,
+    mut removals: Removals,
     incoming: &[cove_proto::SharedAccount],
     rejected: impl Fn(&Account) -> bool,
-) -> (Vec<Account>, bool) {
+) -> Merged {
     let mut changed = false;
-    for shared in incoming.iter().filter(|s| s.valid) {
+    for shared in incoming.iter().filter(|s| s.removed && valid_id(&s.id)) {
+        if removals
+            .get(&shared.id)
+            .is_none_or(|&at| shared.updated_at > at)
+        {
+            removals.insert(shared.id.clone(), shared.updated_at);
+            changed = true;
+        }
+    }
+    let before = local.len();
+    local.retain(|a| outlives(&removals, &a.id, a.updated_at));
+    changed |= local.len() != before;
+    for shared in incoming.iter().filter(|s| s.valid && !s.removed) {
         let Ok(candidate) = Account::from_shared(shared) else {
             continue;
         };
+        if !outlives(&removals, &candidate.id, candidate.updated_at) {
+            continue;
+        }
         let wins = match local.iter().find(|a| a.id == candidate.id) {
             None => true,
             Some(current) if current.token == candidate.token => false,
@@ -161,7 +207,11 @@ pub fn merge(
             changed = true;
         }
     }
-    (local, changed)
+    Merged {
+        accounts: local,
+        removals,
+        changed,
+    }
 }
 
 /// An account as `choose` sees it: load from memory, health from the file and the SDK.
@@ -252,11 +302,40 @@ pub fn load(path: &Path) -> Result<Vec<Account>, AccountError> {
 
 /// Writes the accounts file whole, readable only by its owner (temp file, then rename).
 pub fn save(path: &Path, accounts: &[Account]) -> Result<(), AccountError> {
+    write_private(path, accounts)
+}
+
+/// The removals file beside the accounts file `accounts`.
+#[must_use]
+pub fn removals_path(accounts: &Path) -> PathBuf {
+    accounts.with_file_name("accounts-removed.json")
+}
+
+/// Reads the removals file; a missing file is no removals.
+pub fn load_removals(path: &Path) -> Result<Removals, AccountError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| AccountError::Json {
+            path: path.to_owned(),
+            source,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Removals::new()),
+        Err(source) => Err(AccountError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+pub fn save_removals(path: &Path, removals: &Removals) -> Result<(), AccountError> {
+    write_private(path, removals)
+}
+
+fn write_private(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<(), AccountError> {
     let io = |source| AccountError::Io {
         path: path.to_owned(),
         source,
     };
-    let bytes = serde_json::to_vec_pretty(accounts).map_err(|source| AccountError::Json {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|source| AccountError::Json {
         path: path.to_owned(),
         source,
     })?;
@@ -540,12 +619,26 @@ impl AccountPool {
         let accounts = load(&self.path).map_err(|_| "cannot read accounts")?;
         registry.reconcile(&accounts).map_err(|e| e.to_string())?;
         let usage = registry.snapshot(&accounts, &lock(&self.usage));
+        let removals = load_removals(&removals_path(&self.path))
+            .map_err(|_| "cannot read account removals")?;
         let accounts = accounts
             .iter()
             .map(|a| {
                 let rejected = usage.get(&a.id).and_then(|u| u.rejected) == Some(a.fingerprint());
                 a.shared(!rejected)
             })
+            .chain(
+                removals
+                    .into_iter()
+                    .map(|(id, at)| cove_proto::SharedAccount {
+                        id,
+                        name: String::new(),
+                        token: String::new(),
+                        updated_at: at,
+                        valid: false,
+                        removed: true,
+                    }),
+            )
             .collect();
         Ok(cove_proto::Response::Accounts { accounts })
     }
@@ -563,11 +656,18 @@ impl AccountPool {
         let usage = registry.snapshot(&accounts, &lock(&self.usage));
         let rejected =
             |a: &Account| usage.get(&a.id).and_then(|u| u.rejected) == Some(a.fingerprint());
-        let (merged, changed) = merge(accounts, incoming, rejected);
-        if changed {
-            save(&self.path, &merged).map_err(|_| "cannot write accounts")?;
-            registry.reconcile(&merged).map_err(|e| e.to_string())?;
-            tracing::info!("imported account tokens from the pool");
+        let removals_file = removals_path(&self.path);
+        let removals = load_removals(&removals_file).map_err(|_| "cannot read account removals")?;
+        let merged = merge(accounts, removals, incoming, rejected);
+        if merged.changed {
+            // Removals first: a crash between the writes leaves a removal that the next sync applies.
+            save_removals(&removals_file, &merged.removals)
+                .map_err(|_| "cannot write account removals")?;
+            save(&self.path, &merged.accounts).map_err(|_| "cannot write accounts")?;
+            registry
+                .reconcile(&merged.accounts)
+                .map_err(|e| e.to_string())?;
+            tracing::info!("merged account tokens and removals from the pool");
         }
         Ok(cove_proto::Response::Ok)
     }
@@ -818,6 +918,59 @@ mod tests {
         let json = serde_json::to_string(&first.sync(BTreeMap::new(), None, vec![])?)?;
         assert!(!json.contains("x-new"));
         assert!(first.export("other").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_spreads_over_the_pool_until_the_id_is_added_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let roster = crate::roster::Roster {
+            group: Some("team".into()),
+            ..Default::default()
+        };
+        let group = format!("{:x}", Sha256::digest("team"));
+        for dir in [a.path(), b.path()] {
+            roster.save(dir)?;
+            save(&file_path(dir), &[acct("x", "tx")?, acct("y", "ty")?])?;
+        }
+        let (first, second) = (AccountPool::new(a.path()), AccountPool::new(b.path()));
+        let relay =
+            |from: &AccountPool, to: &AccountPool| -> Result<(), Box<dyn std::error::Error>> {
+                let cove_proto::Response::Accounts { accounts } = from.export(&group)? else {
+                    return Err("export reply".into());
+                };
+                to.import(&group, &accounts)?;
+                Ok(())
+            };
+        let ids = |dir: &Path| -> Result<Vec<String>, AccountError> {
+            Ok(load(&file_path(dir))?.into_iter().map(|x| x.id).collect())
+        };
+        // `account remove x` on a, a second after x was added.
+        let file = file_path(a.path());
+        let (rest, removals) = remove(
+            load(&file)?,
+            Removals::new(),
+            "x",
+            SystemTime::now() + Duration::from_secs(1),
+        );
+        save_removals(&removals_path(&file), &removals)?;
+        save(&file, &rest)?;
+        relay(&second, &first)?;
+        relay(&first, &second)?;
+        relay(&second, &first)?;
+        assert_eq!(ids(a.path())?, ["y"]);
+        assert_eq!(ids(b.path())?, ["y"]);
+        // `account add x` on b, later than the removal.
+        let mut again = acct("x", "tx2")?;
+        again.updated_at = unix_secs(SystemTime::now()) + 5;
+        save(
+            &file_path(b.path()),
+            &upsert(load(&file_path(b.path()))?, again),
+        )?;
+        relay(&second, &first)?;
+        assert_eq!(ids(a.path())?, ["y", "x"]);
         Ok(())
     }
 

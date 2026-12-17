@@ -123,8 +123,10 @@ pub(crate) fn choices(seats: &[Seat], current: Option<&str>) -> Vec<Choice> {
 
 pub(crate) fn panel(app: App, host_name: String) -> Div {
     let (s, isolated) = (app.s, app.local);
+    let syncer = app.clone();
     let query = Signal::new(String::new());
     let selected = Signal::new(None::<(String, String)>);
+    let removing = Signal::new(None::<(String, String)>);
     let adding = Signal::new(false);
     let t = theme();
     column(12.0)
@@ -140,7 +142,7 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                 .child(
                     button(ButtonVariant::Outline, ButtonSize::Xs)
                         .child("Sync accounts")
-                        .on_click(move |_| send(&app, Cmd::SyncAccounts)),
+                        .on_click(move |_| send(&syncer, Cmd::SyncAccounts)),
                 ),
         )
         .child(
@@ -157,9 +159,9 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                         .find(|h| h.name == host && h.up)
                         .map(|h| (h.pool.clone(), h.accounts.clone(), h.platform.clone(), h.label.clone(), h.local))
                 });
-                (host, pool, query.get(), selected.get(), adding.get())
+                (host, pool, query.get(), selected.get(), removing.get(), adding.get())
             },
-            move |(host, pool, q, active, add)| {
+            move |(host, pool, q, active, doomed, add)| {
                 let Some((summary, seats, platform, label, local)) = pool else {
                     return text("Host disconnected. Reconnect to see its accounts.").into_element();
                 };
@@ -193,6 +195,13 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                 {
                     body = body.child(setup(label, *local, seat, platform, isolated, selected));
                 }
+                if let Some((target, id)) = doomed
+                    && target == host
+                    && let Some(seat) = filtered.iter().find(|x| x.id == *id)
+                {
+                    body = body.child(confirm_remove(
+                        app.clone(), label, *local, seat, platform, isolated, removing));
+                }
                 let mut list = column(0.0)
                     .max_height(312.0)
                     .overflow_y(Overflow::Scroll)
@@ -201,6 +210,7 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                     .radius(10.0);
                 for (i, seat) in filtered.into_iter().enumerate() {
                     let key = (host.clone(), seat.id.clone());
+                    let doomed = key.clone();
                     let title = if seat.label.is_empty() {
                         seat.id.clone()
                     } else {
@@ -233,7 +243,14 @@ pub(crate) fn panel(app: App, host_name: String) -> Div {
                                 button(ButtonVariant::Outline, ButtonSize::Xs)
                                     .child(if seat.configured { "Reconnect" } else { "Set up" })
                                     .on_click(move |_| selected.set(Some(key.clone()))),
-                            ),
+                            )
+                            .when(seat.configured, |r| {
+                                r.child(
+                                    button(ButtonVariant::Ghost, ButtonSize::Xs)
+                                        .child("Remove")
+                                        .on_click(move |_| removing.set(Some(doomed.clone()))),
+                                )
+                            }),
                     );
                 }
                 body.child(list).into_element()
@@ -360,6 +377,127 @@ fn setup(
                 })))));
     }
     box_view.into_element()
+}
+
+/// Asks before removing a seat: on this Mac the local CLI removes it, on another host the user runs the command there.
+/// Either way the hosts sharing the pool drop the account on their next sync.
+fn confirm_remove(
+    app: App,
+    label: &str,
+    local: bool,
+    seat: &Seat,
+    platform: &str,
+    isolated: bool,
+    removing: Signal<Option<(String, String)>>,
+) -> Element {
+    let id = seat.id.clone();
+    let title = if seat.label.is_empty() {
+        seat.id.as_str()
+    } else {
+        seat.label.as_str()
+    };
+    let box_view = column(10.0)
+        .padding(14.0)
+        .border(1.0)
+        .border_color(theme().border)
+        .radius(10.0)
+        .child(
+            row(8.0)
+                .child(text(format!("Remove {title}")).text_size(13.0).font_weight(600).flex_grow(1.0).truncate(true))
+                .child(
+                    button(ButtonVariant::Ghost, ButtonSize::Xs)
+                        .child("Cancel")
+                        .on_click(move |_| removing.set(None)),
+                ),
+        )
+        .child(
+            text("Every host sharing this pool drops the account and its token. Sessions running on it finish their current Claude process. Adding the account again brings it back.")
+                .text_size(13.0),
+        );
+    if isolated {
+        return box_view
+            .child(text("Removal is disabled for a custom development socket."))
+            .into_element();
+    }
+    if local {
+        return box_view
+            .child(
+                row(8.0).child(
+                    button(ButtonVariant::Destructive, ButtonSize::Sm)
+                        .child("Remove from pool")
+                        .on_click(move |_| match remove_local(&id) {
+                            Ok(()) => {
+                                removing.set(None);
+                                send(&app, Cmd::SyncAccounts);
+                            }
+                            Err(_) => fail("Could not remove the account. Check the local cove-host installation."),
+                        }),
+                ),
+            )
+            .into_element();
+    }
+    let (shell, command) = match platform {
+        "windows" => (
+            "PowerShell",
+            format!(r#"& "$HOME\cove-bin\cove-host.exe" account remove -- {id}"#),
+        ),
+        "macos" => (
+            "Terminal",
+            format!(r#""$HOME/cove-bin/cove-host" account remove -- {id}"#),
+        ),
+        _ => {
+            return box_view
+                .child(text("Update cove-host on this machine to enable removal."))
+                .into_element();
+        }
+    };
+    let copied = Signal::new(false);
+    box_view
+        .child(text(format!("On {label}, run this command in {shell}.")).text_size(13.0))
+        .child(crate::app::mono(command.clone()))
+        .child(
+            row(8.0).child(
+                button(ButtonVariant::Outline, ButtonSize::Sm)
+                    .child(gui::text_bound(move || {
+                        if copied.get() {
+                            "Copied".to_owned()
+                        } else {
+                            format!("Copy {shell} command")
+                        }
+                    }))
+                    .on_click(move |_| {
+                        gui::clipboard::write(
+                            command.clone(),
+                            (),
+                            gui::port(
+                                move |(wrote, ()): (gui::clipboard::Wrote, ())| match wrote {
+                                    Ok(()) => copied.set(true),
+                                    Err(_) => fail("Could not copy the remove command."),
+                                },
+                            ),
+                        );
+                    }),
+            ),
+        )
+        .into_element()
+}
+
+/// Removes `id` through the installed CLI, which records the removal for the pool's sync.
+fn remove_local(id: &str) -> std::io::Result<()> {
+    use std::io::Error;
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::other("no home"))?;
+    let status =
+        std::process::Command::new(std::path::PathBuf::from(home).join(".cargo/bin/cove-host"))
+            .args(["account", "remove", "--", id])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::other("remove failed"))
+    }
 }
 
 /// An email the add command can carry unquoted in a shell: letters, digits and `._%+-` around one `@`.

@@ -309,6 +309,10 @@ pub struct SharedAccount {
     pub updated_at: u64,
     /// The sending host has not seen the CLI reject this token.
     pub valid: bool,
+    /// A removal: the id was removed at `updated_at`, and `token` is empty. Sent with `valid: false`, so a host
+    /// that predates removals ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 impl std::fmt::Debug for SharedAccount {
@@ -317,6 +321,7 @@ impl std::fmt::Debug for SharedAccount {
             .field("id", &self.id)
             .field("updated_at", &self.updated_at)
             .field("valid", &self.valid)
+            .field("removed", &self.removed)
             .finish_non_exhaustive()
     }
 }
