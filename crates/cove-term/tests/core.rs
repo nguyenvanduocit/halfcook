@@ -50,6 +50,23 @@ fn snapshot_reproduces_the_grid() {
     fresh.scroll(1000);
     assert!(text(&fresh).contains("history 0"));
 
+    // Every way of entering the alternate screen keeps the main screen in the snapshot.
+    for enter in [
+        "\x1b[?1049;1h",
+        "\x1b[?25;1049h",
+        "\x1b[?1;1049h",
+        "\x1b[?47h",
+    ] {
+        let mut live = Screen::new(20, 6, 100);
+        live.feed(b"main text\r\n");
+        live.feed(enter.as_bytes());
+        live.feed(b"alt text");
+        let mut replay = Screen::new(20, 6, 100);
+        replay.feed(&snapshot(&live));
+        replay.feed(b"\x1b[?1049l");
+        assert!(text(&replay).contains("main text"), "{enter:?}");
+    }
+
     // Taking a snapshot leaves the live screen alone, whatever region or origin mode is set.
     for setup in ["\x1b[1;5r", "\x1b[3;8r\x1b[?6h\x1b[2;3H"] {
         let mut live = Screen::new(20, 10, 100);

@@ -185,37 +185,52 @@ impl Screen {
         self.vs16_held = held.to_vec();
     }
 
-    /// Parse bytes, noting the main screen as the program switches to the alternate one.
+    /// Parse bytes, noting the main screen as the program switches to the alternate one. Every
+    /// `CSI ? params h` that names 1049, 1047 or 47 is fed with the main screen dumped first;
+    /// the dump is kept only if the switch happened.
     fn advance(&mut self, bytes: &[u8]) {
         let mut data = std::mem::take(&mut self.alt_held);
         data.extend_from_slice(bytes);
         let mut rest = data.as_slice();
-        while let Some((at, len)) = ALT_ENTER
-            .iter()
-            .filter_map(|m| find(rest, m).map(|at| (at, m.len())))
-            .min()
-        {
-            let (head, tail) = rest.split_at(at);
-            let (marker, tail) = tail.split_at(len);
+        loop {
+            let Some(at) = find(rest, DECSET) else {
+                let held = (1..DECSET.len())
+                    .rev()
+                    .find(|&n| rest.ends_with(DECSET.get(..n).unwrap_or_default()))
+                    .unwrap_or(0);
+                let (body, held) = rest.split_at(rest.len() - held);
+                self.parser.advance(&mut self.term, body);
+                self.alt_held = held.to_vec();
+                break;
+            };
+            let (head, csi_on) = rest.split_at(at);
             self.parser.advance(&mut self.term, head);
-            if !self.term.mode().contains(TermMode::ALT_SCREEN) {
-                self.main_on_alt = Some(crate::snapshot::dump(self).body);
+            let params = csi_on.get(DECSET.len()..).unwrap_or_default();
+            let Some(end) = params
+                .iter()
+                .position(|b| !(b.is_ascii_digit() || *b == b';'))
+            else {
+                // The sequence is not finished: wait for the rest, unless it is not a real one.
+                if csi_on.len() <= MAX_HELD_CSI {
+                    self.alt_held = csi_on.to_vec();
+                } else {
+                    self.parser.advance(&mut self.term, csi_on);
+                }
+                break;
+            };
+            let (nums, tail) = params.split_at(end);
+            let (final_byte, tail) = tail.split_at(1);
+            let csi_len = DECSET.len() + end + 1;
+            let csi = csi_on.get(..csi_len).unwrap_or_default();
+            let enters = final_byte == b"h" && names_alt_screen(nums);
+            let in_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+            let candidate = (enters && !in_alt).then(|| crate::snapshot::dump(self).body);
+            self.parser.advance(&mut self.term, csi);
+            if candidate.is_some() && self.term.mode().contains(TermMode::ALT_SCREEN) {
+                self.main_on_alt = candidate;
             }
-            self.parser.advance(&mut self.term, marker);
             rest = tail;
         }
-        let held = (1..ALT_ENTER_MAX)
-            .rev()
-            .find(|&n| {
-                rest.len() >= n
-                    && ALT_ENTER
-                        .iter()
-                        .any(|m| m.len() > n && rest.ends_with(m.get(..n).unwrap_or_default()))
-            })
-            .unwrap_or(0);
-        let (body, held) = rest.split_at(rest.len() - held);
-        self.parser.advance(&mut self.term, body);
-        self.alt_held = held.to_vec();
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.main_on_alt = None;
         }
@@ -354,9 +369,15 @@ impl GridView<'_> {
     }
 }
 
-/// The sequences that switch to the alternate screen.
-const ALT_ENTER: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
-const ALT_ENTER_MAX: usize = 9;
+const DECSET: &[u8] = b"\x1b[?";
+/// A started `CSI ?` longer than this is not held back for its end.
+const MAX_HELD_CSI: usize = 64;
+
+/// Whether `;`-separated DECSET numbers include a switch to the alternate screen.
+fn names_alt_screen(nums: &[u8]) -> bool {
+    nums.split(|&b| b == b';')
+        .any(|n| matches!(n, b"1049" | b"1047" | b"47"))
+}
 
 const VS16: &[u8] = "\u{fe0f}".as_bytes();
 
