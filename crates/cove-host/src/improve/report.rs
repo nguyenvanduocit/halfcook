@@ -37,7 +37,10 @@ pub fn fit(
     let before: Vec<usize> = parts.iter().map(|p| p.bytes.len()).collect();
     for name in TRIM_ORDER {
         while total(&parts) > budget {
-            let Some(part) = parts.iter_mut().find(|p| p.name == name && !p.bytes.is_empty()) else {
+            let Some(part) = parts
+                .iter_mut()
+                .find(|p| p.name == name && !p.bytes.is_empty())
+            else {
                 break;
             };
             part.bytes = newest_half(&part.bytes);
@@ -68,7 +71,10 @@ fn newest_half(bytes: &[u8]) -> Vec<u8> {
     let mid = bytes.len() / 2;
     let rest = bytes.get(mid..).unwrap_or_default();
     match rest.iter().position(|b| *b == b'\n') {
-        Some(nl) => rest.get(nl.saturating_add(1)..).unwrap_or_default().to_vec(),
+        Some(nl) => rest
+            .get(nl.saturating_add(1)..)
+            .unwrap_or_default()
+            .to_vec(),
         None => Vec::new(),
     }
 }

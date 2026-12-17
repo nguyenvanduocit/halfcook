@@ -7,12 +7,14 @@ mod app;
 mod attach_files;
 mod attach_images;
 mod chat;
+mod child_pane;
 mod chat_parts;
 mod chat_text;
 mod context_tab;
 mod conversation;
 mod dialogs;
 mod diff;
+mod file_view;
 mod hosts;
 mod items;
 mod model_settings;
@@ -28,6 +30,7 @@ mod settings;
 mod side_tabs;
 mod sidebar;
 mod tasks_tab;
+mod terminal_page;
 mod view;
 
 fn main() -> std::process::ExitCode {

@@ -45,7 +45,16 @@ cove = { opt-level = 0 }
 cove-net = { opt-level = 0 }
 
 # tailscale-rs fork: Device::peers (every tailnet peer, for host discovery), the Windows
-# WSAECONNRESET fix (UDP receive keeps running on connection resets), and netstack TCP tuned for
-# lossy links (256 KiB window, 200ms RTO floor). Remove once upstream has all three.
+# WSAECONNRESET fix (UDP receive keeps running on connection resets), netstack TCP tuned for
+# lossy links (256 KiB window, 200ms RTO floor), and no panics or permanent stop when the network
+# drops (control dial backoff, closed transports, DERP with no servers). Remove once upstream has them.
 [patch."https://github.com/tailscale/tailscale-rs"]
-tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "40b2bc451580536a2c4db332b6a3ed738a3491db" }
+tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "06a20639853658d259e74c9cbe8d6346a8e5b8f0" }
+
+# kameo fork (v0.21.1 + fix): forwarding to a full or stopped actor returns the error instead of
+# panicking in its From impl, which took down tailscale-rs's Registry. Remove once upstream has it.
+[patch.crates-io]
+# claude-code-agent 0.17.2 (AgentEvent::Message, the assistant message uuid fork points need): local
+# until it is published to crates.io; then remove this line.
+claude-code-agent = { path = "../claude-code-agent" }
+kameo = { git = "https://github.com/nguyenvanduocit/kameo", rev = "73bd35bd0ea2ad0f3da7fc0a2e151f298e010564" }

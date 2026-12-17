@@ -1,4 +1,4 @@
-//! Host folders for the client's project picker.
+//! Host folders and paths a client names: the project picker's folders, files a reply shows or cites.
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -15,6 +15,30 @@ pub fn home_dir() -> PathBuf {
     #[cfg(windows)]
     let var = "USERPROFILE";
     std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
+}
+
+/// `path` as a reply cites it: itself when it names a file, or else, for a bare name, the one file of that name
+/// in `base`'s repository (see [`crate::gitstate::named`]); `Err` with every such file when there are several.
+pub async fn locate(base: &Path, path: &str) -> Result<String, Vec<String>> {
+    if resolve(base, path).is_file() {
+        return Ok(path.to_owned());
+    }
+    let mut named = crate::gitstate::named(base, path).await;
+    match named.len() {
+        0 => Ok(path.to_owned()),
+        1 => Ok(named.pop().unwrap_or_default()),
+        _ => Err(named),
+    }
+}
+
+/// The file a client names by `path`: absolute, `~/`-relative, a `file://` URL, or relative to `base`.
+#[must_use]
+pub fn resolve(base: &Path, path: &str) -> PathBuf {
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    match path.strip_prefix("~/") {
+        Some(rest) => home_dir().join(rest),
+        None => base.join(path),
+    }
 }
 
 /// Separators after `~`: Windows accepts both `\` and `/`.

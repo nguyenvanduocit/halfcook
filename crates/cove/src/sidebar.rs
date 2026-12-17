@@ -7,13 +7,12 @@ use gui::{Color, Div, Element, Icon, Signal, div, icon, text, text_bound};
 use shadcn::{
     ButtonSize, ButtonVariant, MenuItem, MenuItemVariant, button, context_menu,
     context_menu_content, context_menu_item, context_menu_trigger, dropdown_menu,
-    dropdown_menu_content, dropdown_menu_item, dropdown_menu_trigger, theme, tooltip,
+    dropdown_menu_content, dropdown_menu_item, dropdown_menu_trigger, spinner, theme, tooltip,
 };
 
 use crate::app::{
     AMBER, App, BLUE, GREEN, HostView, ProjectView, archive_session, column, copy_session_link,
-    current_project, dot,
-    shown_session, new_project, new_session, open_session, row,
+    current_project, dot, new_project, new_session, open_session, row, shown_session,
 };
 use crate::net::SignIn;
 use crate::{present, settings};
@@ -125,8 +124,8 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     let name = r.key();
     let key = format!("h:{name}");
     let hovered = Signal::new(false);
-    let (a, host) = (app.clone(), name.clone());
-    let glyph = if r.with_item(|h| h.local) {
+    let (a, host, h2) = (app.clone(), name.clone(), name.clone());
+    let glyph = if r.item_untracked().local {
         Icon::House
     } else {
         Icon::Cloud
@@ -172,7 +171,20 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
                 .named("host-new-project")
                 .on_click(move |_| new_project(&a, &host)),
             text("New project"),
-        ));
+        ))
+        .child(
+            dropdown_menu()
+                .child(dropdown_menu_trigger(
+                    hover_action(hovered, Icon::Ellipsis, "Host actions").named("host-menu"),
+                ))
+                .child(
+                    dropdown_menu_content().child(
+                        dropdown_menu_item("Restart host", MenuItem::default())
+                            .on_select(move |_| s.restarting.set(Some(h2.clone())))
+                            .child("Restart host…"),
+                    ),
+                ),
+        );
     let app = app.clone();
     column(1.0)
         .child(head)
@@ -316,7 +328,7 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
     let (app, host) = (app.clone(), host.to_owned());
     column(1.0)
         .child(show(
-            move || r.with_item(|p| p.sessions.is_empty()),
+            move || r.with_item(|p| p.sessions.iter().all(|x| x.parent.is_some())),
             || {
                 text("No sessions yet")
                     .text_size(12.0)
@@ -326,7 +338,16 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
             },
         ))
         .child(each(
-            move || r.with_item(|p| p.sessions.clone()),
+            // Forks and side chats open in their parent's side panel, not here.
+            move || {
+                r.with_item(|p| {
+                    p.sessions
+                        .iter()
+                        .filter(|x| x.parent.is_none())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            },
             |x: &SessionInfo| x.id.clone(),
             move |x| session_row(&app, &host, x),
         ))
@@ -343,9 +364,11 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
     let hovered = Signal::new(false);
     let (archiver, archived) = (app.clone(), key.clone());
     let copied = key.clone();
+    let sealed = key.clone();
     let (now, at) = (app.s.now, r.item_untracked().created_at);
     let area = row(8.0)
         .named("session-row")
+        .position(Position::Relative)
         .flex_grow(1.0)
         .min_width(0.0)
         .padding_left(6.0)
@@ -377,8 +400,8 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
         })
         .on_click(move |_| open_session(&a, key.0.clone(), key.1.clone()))
         .child(dynamic_view(
-            move || r.with_item(|x| x.status),
-            |status| status_glyph(*status),
+            move || r.with_item(|x| (x.status, x.shells)),
+            |(status, shells)| status_glyph(*status, *shells),
         ))
         .child(
             text_bound(move || {
@@ -391,6 +414,14 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
                 })
             })
             .text_size(13.0)
+            // A session that waits for the user stands out from the rest.
+            .font_weight(move || {
+                if r.with_item(|x| x.status == SessionStatus::WaitingForUser) {
+                    600
+                } else {
+                    400
+                }
+            })
             .truncate(true)
             .min_width(0.0)
             .flex_grow(1.0),
@@ -401,7 +432,11 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
                     .text_size(11.0)
                     .text_color(t.muted_foreground),
             ),
-        );
+        )
+        .child(show(
+            move || st.archiving.with(|a| a.contains(&sealed)),
+            archiving_seal,
+        ));
     context_menu()
         .child(context_menu_trigger(area))
         .child(
@@ -413,45 +448,121 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
                         .child("Copy link"),
                 )
                 .child(
-                context_menu_item("Archive", MenuItem::default())
-                    .on_select(move |_| {
-                        archive_session(&archiver, archived.0.clone(), archived.1.clone())
-                    })
-                    .child(icon(Icon::Archive).size(14.0))
-                    .child("Archive"),
-            ),
+                    context_menu_item("Archive", MenuItem::default())
+                        .on_select(move |_| {
+                            archive_session(&archiver, archived.0.clone(), archived.1.clone())
+                        })
+                        .child(icon(Icon::Archive).size(14.0))
+                        .child("Archive"),
+                ),
         )
         .into_element()
 }
 
-/// The status in front of a session: a ring around a dot while the session is active, a plain dot once it settles.
-fn status_glyph(status: SessionStatus) -> Div {
-    let (color, active) = match status {
-        SessionStatus::Running => (Color::hex(BLUE), true),
-        SessionStatus::WaitingForUser => (Color::hex(AMBER), true),
-        SessionStatus::Idle => (Color::hex(GREEN), false),
-        SessionStatus::Stopped => (theme().muted_foreground, false),
+/// Covers a session's row while its host archives it: the row stays readable underneath and takes no clicks.
+fn archiving_seal() -> Div {
+    let t = theme();
+    row(0.0)
+        .named("archiving-seal")
+        .position(Position::Absolute)
+        .inset(0.0)
+        .radius(8.0)
+        .padding_right(6.0)
+        .justify_content(Justify::End)
+        .background(t.sidebar.opacity(0.6))
+        .cursor(Cursor::Default)
+        .on_click(|_| {})
+        .child(
+            row(5.0)
+                .height(22.0)
+                .padding_left(8.0)
+                .padding_right(8.0)
+                .radius(11.0)
+                .border(1.0)
+                .border_color(t.sidebar_border)
+                .background(t.sidebar)
+                .child(spinner().size(12.0).text_color(t.muted_foreground))
+                .child(
+                    text("Archiving…")
+                        .text_size(11.0)
+                        .text_color(t.muted_foreground),
+                ),
+        )
+}
+
+/// The status in front of a session, one shape per state, named in words on hover:
+/// a blue spinner while it runs, an amber "!" while it waits for the user, a muted check once done
+/// (a terminal with a green dot while its shells still run), a dashed circle once stopped.
+fn status_glyph(status: SessionStatus, shells: u32) -> Div {
+    let muted = theme().muted_foreground;
+    let (glyph, label) = match status {
+        SessionStatus::Running => (
+            spinner()
+                .size(15.0)
+                .text_color(Color::hex(BLUE))
+                .into_element(),
+            "Running".to_owned(),
+        ),
+        SessionStatus::WaitingForUser => (
+            icon(Icon::CircleAlert)
+                .size(15.0)
+                .text_color(Color::hex(AMBER))
+                .into_element(),
+            "Waiting for you".to_owned(),
+        ),
+        SessionStatus::Idle if shells > 0 => (
+            live_shells_glyph().into_element(),
+            format!("Done · {}", shells_running(shells)),
+        ),
+        SessionStatus::Idle => (
+            icon(Icon::CircleCheck)
+                .size(15.0)
+                .text_color(muted)
+                .into_element(),
+            "Done".to_owned(),
+        ),
+        SessionStatus::Stopped => (
+            icon(Icon::CircleDashed)
+                .size(15.0)
+                .text_color(muted)
+                .into_element(),
+            "Stopped".to_owned(),
+        ),
     };
     let frame = div()
         .size(20.0)
         .flex_shrink(0.0)
         .display(Display::Flex)
         .align_items(Align::Center)
-        .justify_content(Justify::Center);
-    if active {
-        frame.child(
-            div()
-                .size(14.0)
-                .radius(7.0)
-                .border(1.5)
-                .border_color(color)
-                .display(Display::Flex)
-                .align_items(Align::Center)
-                .justify_content(Justify::Center)
-                .child(dot(color, 6.0)),
+        .justify_content(Justify::Center)
+        .child(glyph);
+    div().flex_shrink(0.0).child(tooltip(frame, text(label)))
+}
+
+/// A terminal with a green live dot: Claude is done, the session's shells still run.
+fn live_shells_glyph() -> Div {
+    let t = theme();
+    div()
+        .position(Position::Relative)
+        .child(
+            icon(Icon::SquareTerminal)
+                .size(15.0)
+                .text_color(t.muted_foreground),
         )
+        .child(
+            dot(Color::hex(GREEN), 6.0)
+                .position(Position::Absolute)
+                .right(-1.0)
+                .bottom(-1.0),
+        )
+}
+
+/// "1 shell running", "2 shells running".
+fn shells_running(n: u32) -> String {
+    if n == 1 {
+        "1 shell running".to_owned()
     } else {
-        frame.child(dot(color, 8.0))
+        format!("{n} shells running")
     }
 }
 

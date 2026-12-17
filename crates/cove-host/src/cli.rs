@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use cove_net::{Control, Dialer};
+use cove_net::{Control, Dialer, DirectRoute, Tokens};
 use cove_proto::{NodeAuth, NodeState, Request, Response};
 
 use crate::daemon::{DaemonConfig, key_expiry_hint, socket_path};
@@ -42,6 +42,10 @@ enum Cmd {
         /// Stop an idle Claude process after this many minutes.
         #[arg(long, default_value_t = 5)]
         idle_minutes: u64,
+        /// Also listen on ADDR (e.g. 0.0.0.0:7445) for direct connections: plain HTTP for a reverse proxy
+        /// that terminates TLS, admitting only callers with a token from `cove-host token add`.
+        #[arg(long, value_name = "ADDR")]
+        direct: Option<std::net::SocketAddr>,
         /// Append the log to this file instead of stderr (the Scheduled Task runs the daemon without a
         /// visible console).
         #[cfg(windows)]
@@ -64,16 +68,40 @@ enum Cmd {
         #[arg(long)]
         no_tailnet: bool,
     },
-    /// Restart the daemon so it captures the login-shell environment again.
-    Reload,
+    /// Restart the daemon so it runs the installed program and captures the login-shell environment again. Claude
+    /// Code processes keep running and the restarted daemon takes them over (macOS, Linux).
+    Reload {
+        /// Stop every Claude Code process instead, so each starts again on its next prompt (a new `claude`
+        /// version, changed MCP config or environment).
+        #[arg(long)]
+        fresh: bool,
+    },
     /// Start Claude Code in a project the way cove does and print what it loaded.
     Doctor { project_path: PathBuf },
     /// Claude accounts sessions are spread over; with none, `claude` uses this Mac's own login.
     #[command(subcommand)]
     Account(AccountCmd),
+    /// Tokens that admit a client on the direct listener (`run --direct`).
+    #[command(subcommand)]
+    Token(TokenCmd),
     /// Take Cove problem reports (the `self_improve` tool) as new sessions in the project at PATH; `off` stops.
     /// With no argument, prints the project reports go to.
     SelfImprove { path: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Issue a token to NAME (replacing its old one) and print the connect link to paste into cove.
+    Add {
+        name: String,
+        /// The address clients reach the direct listener at, e.g. wss://cove.example.dev.
+        #[arg(long)]
+        url: String,
+    },
+    /// List the names holding a token (never the tokens).
+    List,
+    /// Revoke NAME's token: its next connection is refused.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -142,13 +170,15 @@ pub async fn main() -> ExitCode {
         Cmd::Run {
             no_tailnet,
             idle_minutes,
-        } => run(&state, no_tailnet, idle_minutes).await,
+            direct,
+        } => run(&state, no_tailnet, idle_minutes, direct).await,
         #[cfg(windows)]
         Cmd::Run {
             no_tailnet,
             idle_minutes,
+            direct,
             log_file,
-        } => run(&state, no_tailnet, idle_minutes, log_file.as_deref()).await,
+        } => run(&state, no_tailnet, idle_minutes, direct, log_file.as_deref()).await,
         Cmd::Status => status(&state).await,
         Cmd::Login { auth_key_file } => login(&state, auth_key_file.as_deref()).await,
         Cmd::Logout => node_call(&state, Request::NodeLogout)
@@ -164,16 +194,15 @@ pub async fn main() -> ExitCode {
             })
             .map_err(|e| e.to_string()),
         #[cfg(not(windows))]
-        Cmd::Reload => autostart::reload()
-            .map(|()| println!("restarted cove-host"))
-            .map_err(|e| e.to_string()),
+        Cmd::Reload { fresh } => reload(&state, fresh).await,
         #[cfg(windows)]
-        Cmd::Reload => autostart::reload(&state)
+        Cmd::Reload { .. } => autostart::reload(&state)
             .map(|()| println!("restarted cove-host"))
             .map_err(|e| e.to_string()),
         Cmd::Doctor { project_path } => doctor(&project_path).await,
         Cmd::Account(cmd) => account(&state, cmd),
         Cmd::SelfImprove { path } => self_improve(&state, path.as_deref()),
+        Cmd::Token(cmd) => token(&state, cmd),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -185,14 +214,19 @@ pub async fn main() -> ExitCode {
 }
 
 #[cfg(not(windows))]
-async fn run(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), String> {
+async fn run(
+    state: &Path,
+    no_tailnet: bool,
+    idle_minutes: u64,
+    direct: Option<std::net::SocketAddr>,
+) -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    serve(state, no_tailnet, idle_minutes).await
+    serve(state, no_tailnet, idle_minutes, direct).await
 }
 
 #[cfg(windows)]
@@ -200,6 +234,7 @@ async fn run(
     state: &Path,
     no_tailnet: bool,
     idle_minutes: u64,
+    direct: Option<std::net::SocketAddr>,
     log_file: Option<&Path>,
 ) -> Result<(), String> {
     if no_tailnet {
@@ -228,10 +263,15 @@ async fn run(
             .with_env_filter(filter())
             .init(),
     }
-    serve(state, no_tailnet, idle_minutes).await
+    serve(state, no_tailnet, idle_minutes, direct).await
 }
 
-async fn serve(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), String> {
+async fn serve(
+    state: &Path,
+    no_tailnet: bool,
+    idle_minutes: u64,
+    direct: Option<std::net::SocketAddr>,
+) -> Result<(), String> {
     let env = crate::envcap::capture_login_env().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not capture the login-shell environment; using the daemon's");
         vec![]
@@ -244,6 +284,7 @@ async fn serve(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), 
         idle: Duration::from_secs(idle_minutes.saturating_mul(60)),
         host_name: machine_name(),
         node_name: (!no_tailnet).then(node_name),
+        direct,
         discovery: if no_tailnet {
             crate::peers::Discovery::Fixed(vec![])
         } else {
@@ -252,7 +293,77 @@ async fn serve(state: &Path, no_tailnet: bool, idle_minutes: u64) -> Result<(), 
         reach_timeout: crate::peers::REACH_TIMEOUT,
         mcp_addr: Some(crate::agents::MCP_ADDR),
     };
-    crate::daemon::run(cfg).await.map_err(|e| e.to_string())
+    match crate::daemon::run(cfg).await.map_err(|e| e.to_string())? {
+        crate::restart::Exit::Stop => Ok(()),
+        crate::restart::Exit::Restart => Err(format!(
+            "cannot run cove-host again: {}",
+            crate::restart::run_again()
+        )),
+    }
+}
+
+fn token(state: &Path, cmd: TokenCmd) -> Result<(), String> {
+    let path = cove_net::tokens_file(state);
+    let mut tokens = Tokens::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let save = |t: &Tokens| t.save(&path).map_err(|e| format!("{}: {e}", path.display()));
+    match cmd {
+        TokenCmd::Add { name, url } => {
+            let token = tokens.issue(&name);
+            let link = DirectRoute::new(&url, &token).map_err(|e| e.to_string())?;
+            save(&tokens)?;
+            println!("{link}");
+            eprintln!("Paste this link into cove (Settings → Connect with a link). It is a password: share it only with {name}.");
+        }
+        TokenCmd::List => tokens.names().for_each(|n| println!("{n}")),
+        TokenCmd::Remove { name } => {
+            if !tokens.revoke(&name) {
+                return Err(format!("{name} holds no token"));
+            }
+            save(&tokens)?;
+            println!("revoked {name}");
+        }
+    }
+    Ok(())
+}
+
+/// Asks the running daemon to run its program again (`exec`): the Claude Code processes keep running unless `fresh`.
+/// A daemon that is not running, or too old to take the request, is restarted by its service manager instead.
+#[cfg(not(windows))]
+async fn reload(state: &Path, fresh: bool) -> Result<(), String> {
+    let asked = match connect(state).await {
+        Ok(control) => control
+            .call(Request::RestartHost { notify: None, fresh })
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = asked {
+        eprintln!("cove-host: {e}; restarting it through the service manager, which stops its Claude processes");
+        return autostart::reload()
+            .map(|()| println!("restarted cove-host"))
+            .map_err(|e| e.to_string());
+    }
+    // The daemon answers first, then stops serving, then runs again: wait for the socket to go and come back.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut went = false;
+    while tokio::time::Instant::now() < deadline {
+        let up = connect(state).await.is_ok();
+        if !up {
+            went = true;
+        } else if went {
+            println!(
+                "restarted cove-host{}",
+                if fresh { "" } else { "; Claude processes kept running" }
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(if went {
+        "cove-host did not come back within 90 s; see its log".to_owned()
+    } else {
+        "cove-host accepted the restart but kept running for 90 s".to_owned()
+    })
 }
 
 async fn connect(state: &Path) -> Result<Control, String> {
@@ -387,9 +498,10 @@ async fn doctor(project: &Path) -> Result<(), String> {
 fn self_improve(state: &Path, path: Option<&str>) -> Result<(), String> {
     let store = crate::store::Store::open(state).map_err(|e| e.to_string())?;
     let shown = |id: &cove_proto::ProjectId| {
-        store
-            .project(id)
-            .map_or_else(|| id.to_string(), |p| format!("{} ({}, {})", p.path, p.name, p.id))
+        store.project(id).map_or_else(
+            || id.to_string(),
+            |p| format!("{} ({}, {})", p.path, p.name, p.id),
+        )
     };
     match path {
         None => {

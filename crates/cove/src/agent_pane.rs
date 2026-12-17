@@ -49,26 +49,34 @@ pub(crate) fn agent_pane(app: App, pane: Pane, tool_id: String) -> Element {
 /// groups Claude's.
 fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
     let s = pane;
+    let st = app.s;
     let (turns_id, busy_id, todos_id, send_id, stop_id) = (
         tool_id.clone(),
         tool_id.clone(),
         tool_id.clone(),
         tool_id.clone(),
-        tool_id,
+        tool_id.clone(),
     );
+    let (sending_id, stopping_id) = (tool_id.clone(), tool_id);
     let turns = move || {
         let running = running_task(s, &turns_id).is_some();
         s.transcript.with(|t| match t.tool(&turns_id) {
             Some(Item::Tool {
-                input, children, at, ..
+                input,
+                children,
+                at,
+                ..
             }) => {
                 let asked = Item::User {
                     text: input["prompt"].as_str().unwrap_or_default().to_owned(),
                     images: Vec::new(),
                     files: vec![],
                     at: *at,
+                    from: None,
                 };
-                let items: Vec<Item> = std::iter::once(asked).chain(children.iter().cloned()).collect();
+                let items: Vec<Item> = std::iter::once(asked)
+                    .chain(children.iter().cloned())
+                    .collect();
                 chat_parts::turns(&items, running)
             }
             _ => Vec::new(),
@@ -117,6 +125,22 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
         },
         turns: Rc::new(turns),
         busy: Rc::new(move || running_task(s, &busy_id).is_some()),
+        sending: Rc::new(move || {
+            let Some(agent) = agent_id(s, &sending_id) else {
+                return Vec::new();
+            };
+            let head = forward_prompt(&agent, "");
+            crate::conversation::outgoing(st, s, |text| {
+                text.strip_prefix(&head).map(str::to_owned)
+            })
+        }),
+        stopping: Rc::new(move || {
+            running_task(s, &stopping_id).is_some_and(|task| {
+                crate::app::waiting_for(st, |r| {
+                    matches!(r, Request::StopTask { task_id, .. } if *task_id == task.id)
+                })
+            })
+        }),
         actions: ChatActions {
             send: Rc::new(send),
             stop: Rc::new(stop),
@@ -133,7 +157,6 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
                 _ => Vec::new(),
             })
         }),
-        context: Rc::new(|| None),
         modes: Vec::new(),
         mode: Rc::new(String::new),
         on_mode: Callback::new(|_: String| {}),
@@ -142,7 +165,7 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
         header: none.clone(),
         before_thread: none.clone(),
         banner: none.clone(),
-        settings: none.clone(),
+        settings: Rc::new(|_| Element::Empty),
         attachments: none.clone(),
         has_attachments: Rc::new(|| false),
         focus_request: Signal::new(false),
@@ -160,7 +183,9 @@ const FORWARD: &str = "Send this message to background agent ";
 
 /// The main-session prompt that hands `words` to background agent `agent` unchanged.
 fn forward_prompt(agent: &str, words: &str) -> String {
-    format!("{FORWARD}{agent} with the SendMessage tool, word for word, and do nothing else:\n\n{words}")
+    format!(
+        "{FORWARD}{agent} with the SendMessage tool, word for word, and do nothing else:\n\n{words}"
+    )
 }
 
 /// A prompt `forward_prompt` wrote: the user's words show in the agent's view, so the main thread hides it.

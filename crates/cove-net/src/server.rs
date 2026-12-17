@@ -1,10 +1,11 @@
-//! One axum router served on the unix socket (caller = local) and on the tailnet listener
-//! (caller = the peer, admitted only from the host's own tailnet).
+//! One axum router served on each of a host's endpoints: the unix socket (caller = local), the tailnet
+//! listener (caller = the peer, admitted only from the host's own tailnet) and the direct listener
+//! (caller = the holder of a token, for a reverse proxy in front).
 use std::collections::HashMap;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -25,7 +26,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::tickets::Tickets;
-use crate::{CONTROL_PROTOCOL, Caller, DATA_PROTOCOL, NetError, Node, PORT};
+use crate::{CONTROL_PROTOCOL, Caller, DATA_PROTOCOL, NetError, Node, PORT, Tokens};
 
 /// What the server asks of the program behind it (the host daemon, or a test double).
 #[async_trait]
@@ -52,19 +53,38 @@ pub trait Handler: Send + Sync + 'static {
 struct Shared {
     handler: Arc<dyn Handler>,
     tickets: Mutex<Tickets>,
-    gate: Option<Gate>,
     stop: watch::Receiver<bool>,
 }
 
-struct Gate {
-    node: Arc<Node>,
-    tailnet: Option<String>,
+/// Where a host listens.
+#[derive(Clone)]
+pub enum Endpoint {
+    /// The unix socket at this path (on Windows, the named pipe `host_socket` names): same machine, same user.
+    Local(PathBuf),
+    /// The node's tailnet address, port [`PORT`]: devices of the node's own tailnet.
+    Tailnet(Arc<Node>),
+    /// Plain HTTP on `addr` for a reverse proxy that terminates TLS: callers holding a token from `tokens`
+    /// (read on every connection, so issuing and revoking need no restart).
+    Direct { addr: SocketAddr, tokens: PathBuf },
+}
+
+/// How one endpoint tells who is calling.
+#[derive(Clone)]
+enum Admit {
+    Local,
+    Tailnet {
+        node: Arc<Node>,
+        tailnet: Option<String>,
+    },
+    Direct {
+        tokens: Arc<PathBuf>,
+    },
 }
 
 #[derive(Clone)]
 struct Ctx {
     shared: Arc<Shared>,
-    tailnet: bool,
+    admit: Admit,
 }
 
 pub struct ServerHandle {
@@ -82,87 +102,98 @@ impl ServerHandle {
     }
 }
 
-/// Serves the control and data endpoints on `unix_path` when given and, when `node` is given, on its
-/// tailnet address. A host serves the socket at once and the tailnet once its node is signed in.
-/// On Windows `unix_path` names a pipe (`host_socket`) and the endpoint is that named pipe.
+/// Serves the control and data endpoints on every one of `endpoints`. A ticket issued on one endpoint is
+/// redeemed by the same caller, so the endpoints share one ticket book.
 pub async fn serve(
     handler: Arc<dyn Handler>,
-    node: Option<Arc<Node>>,
-    unix_path: Option<&Path>,
+    endpoints: Vec<Endpoint>,
 ) -> Result<ServerHandle, NetError> {
     let (stop_tx, stop_rx) = watch::channel(false);
-    let gate = match &node {
-        Some(n) => Some(Gate {
-            node: n.clone(),
-            tailnet: n.tailnet().await?,
-        }),
-        None => None,
-    };
     let shared = Arc::new(Shared {
         handler,
         tickets: Mutex::new(Tickets::new()),
-        gate,
         stop: stop_rx,
     });
     let mut tasks = Vec::new();
-
-    #[cfg(unix)]
-    if let Some(unix_path) = unix_path {
-        if let Some(dir) = unix_path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        match tokio::fs::remove_file(unix_path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let unix = tokio::net::UnixListener::bind(unix_path)?;
-        tokio::fs::set_permissions(unix_path, std::fs::Permissions::from_mode(0o600)).await?;
-        let local = router(Ctx {
-            shared: shared.clone(),
-            tailnet: false,
-        });
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = axum::serve(unix, local).await {
-                tracing::error!(error = %e, "unix listener stopped");
-            }
-        }));
-    }
-
-    #[cfg(windows)]
-    if let Some(pipe) = unix_path {
-        let listener = crate::pipe::PipeListener::bind(&pipe.to_string_lossy()).await?;
-        let local = router(Ctx {
-            shared: shared.clone(),
-            tailnet: false,
-        });
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, local).await {
-                tracing::error!(error = %e, "pipe listener stopped");
-            }
-        }));
-    }
-
-    if let Some(n) = node {
-        let ip = n.ipv4().await?;
-        let listener: tailscale::axum::Listener =
-            n.device().tcp_listen((ip, PORT).into()).await?.into();
-        let remote = router(Ctx {
-            shared,
-            tailnet: true,
-        })
-        .into_make_service_with_connect_info::<PeerAddr>();
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, remote).await {
-                tracing::error!(error = %e, "tailnet listener stopped");
-            }
-        }));
-        tracing::info!(%ip, port = PORT, "listening on the tailnet");
+    for endpoint in endpoints {
+        tasks.push(listen(shared.clone(), endpoint).await?);
     }
     Ok(ServerHandle {
         stop: stop_tx,
         tasks,
     })
+}
+
+async fn listen(shared: Arc<Shared>, endpoint: Endpoint) -> Result<JoinHandle<()>, NetError> {
+    match endpoint {
+        #[cfg(unix)]
+        Endpoint::Local(path) => {
+            if let Some(dir) = path.parent() {
+                tokio::fs::create_dir_all(dir).await?;
+            }
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let unix = tokio::net::UnixListener::bind(&path)?;
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+            let app = router(Ctx {
+                shared,
+                admit: Admit::Local,
+            });
+            Ok(tokio::spawn(async move {
+                if let Err(e) = axum::serve(unix, app).await {
+                    tracing::error!(error = %e, "unix listener stopped");
+                }
+            }))
+        }
+        #[cfg(windows)]
+        Endpoint::Local(pipe) => {
+            let listener = crate::pipe::PipeListener::bind(&pipe.to_string_lossy()).await?;
+            let app = router(Ctx {
+                shared,
+                admit: Admit::Local,
+            });
+            Ok(tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, app).await {
+                    tracing::error!(error = %e, "pipe listener stopped");
+                }
+            }))
+        }
+        Endpoint::Tailnet(node) => {
+            let ip = node.ipv4().await?;
+            let tailnet = node.tailnet().await?;
+            let listener: tailscale::axum::Listener =
+                node.device().tcp_listen((ip, PORT).into()).await?.into();
+            let app = router(Ctx {
+                shared,
+                admit: Admit::Tailnet { node, tailnet },
+            })
+            .into_make_service_with_connect_info::<PeerAddr>();
+            tracing::info!(%ip, port = PORT, "listening on the tailnet");
+            Ok(tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, app).await {
+                    tracing::error!(error = %e, "tailnet listener stopped");
+                }
+            }))
+        }
+        Endpoint::Direct { addr, tokens } => {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let app = router(Ctx {
+                shared,
+                admit: Admit::Direct {
+                    tokens: Arc::new(tokens),
+                },
+            });
+            tracing::info!(%addr, "listening for direct connections");
+            Ok(tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, app).await {
+                    tracing::error!(error = %e, "direct listener stopped");
+                }
+            }))
+        }
+    }
 }
 
 /// Remote address of a tailnet connection, as axum connect info.
@@ -180,8 +211,8 @@ impl
 }
 
 fn router(ctx: Ctx) -> Router {
-    if ctx.tailnet {
-        Router::new()
+    match ctx.admit {
+        Admit::Tailnet { .. } => Router::new()
             .route(
                 "/api/control",
                 get(|ConnectInfo(PeerAddr(a)): ConnectInfo<PeerAddr>, s, h, w| {
@@ -196,12 +227,11 @@ fn router(ctx: Ctx) -> Router {
                     },
                 ),
             )
-            .with_state(ctx)
-    } else {
-        Router::new()
+            .with_state(ctx),
+        Admit::Local | Admit::Direct { .. } => Router::new()
             .route("/api/control", get(|s, h, w| control(s, None, h, w)))
             .route("/api/data", get(|s, h, q, w| data(s, None, h, q, w)))
-            .with_state(ctx)
+            .with_state(ctx),
     }
 }
 
@@ -217,24 +247,52 @@ fn requested(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-async fn caller_of(ctx: &Ctx, addr: Option<SocketAddr>) -> Result<Caller, HttpResponse> {
-    if !ctx.tailnet {
-        return Ok(Caller::Local);
-    }
-    let forbidden = || (StatusCode::FORBIDDEN, "not a device of this tailnet").into_response();
-    let (Some(gate), Some(addr)) = (&ctx.shared.gate, addr) else {
-        return Err(forbidden());
-    };
-    match gate.node.peer_by_ip(addr.ip()).await {
-        Ok(Some(peer)) if peer.tailnet.is_some() && peer.tailnet == gate.tailnet => {
-            Ok(Caller::Tailnet {
-                hostname: peer.hostname,
-            })
+async fn caller_of(
+    ctx: &Ctx,
+    addr: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> Result<Caller, HttpResponse> {
+    match &ctx.admit {
+        Admit::Local => Ok(Caller::Local),
+        Admit::Tailnet { node, tailnet } => {
+            let forbidden =
+                || (StatusCode::FORBIDDEN, "not a device of this tailnet").into_response();
+            let Some(addr) = addr else {
+                return Err(forbidden());
+            };
+            match node.peer_by_ip(addr.ip()).await {
+                Ok(Some(peer)) if peer.tailnet.is_some() && peer.tailnet == *tailnet => {
+                    Ok(Caller::Tailnet {
+                        hostname: peer.hostname,
+                    })
+                }
+                Ok(_) => Err(forbidden()),
+                Err(e) => {
+                    tracing::warn!(error = %e, %addr, "peer lookup failed");
+                    Err(forbidden())
+                }
+            }
         }
-        Ok(_) => Err(forbidden()),
-        Err(e) => {
-            tracing::warn!(error = %e, %addr, "peer lookup failed");
-            Err(forbidden())
+        Admit::Direct { tokens } => {
+            let unauthorized =
+                |why: &'static str| (StatusCode::UNAUTHORIZED, why).into_response();
+            let Some(token) = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+            else {
+                return Err(unauthorized("a bearer token is required"));
+            };
+            let known = Tokens::load(tokens).map_err(|e| {
+                tracing::error!(error = %e, path = %tokens.display(), "cannot read the tokens");
+                (StatusCode::INTERNAL_SERVER_ERROR, "cannot read the tokens").into_response()
+            })?;
+            match known.name_of(token.trim()) {
+                Some(name) => Ok(Caller::Token {
+                    name: name.to_owned(),
+                }),
+                None => Err(unauthorized("unknown or revoked token")),
+            }
         }
     }
 }
@@ -245,7 +303,7 @@ async fn control(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> HttpResponse {
-    let caller = match caller_of(&ctx, addr).await {
+    let caller = match caller_of(&ctx, addr, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -269,8 +327,17 @@ async fn control_session(socket: WebSocket, caller: Caller, shared: Arc<Shared>)
             let text = match encode(&msg) {
                 Ok(t) => t,
                 Err(e) => {
-                    tracing::error!(error = %e, "dropping an unencodable message");
-                    continue;
+                    tracing::error!(error = %e, "cannot encode a message");
+                    // A reply still answers its request, so the caller sees the failure instead of waiting forever.
+                    let ServerMsg::Reply { id, .. } = msg else { continue };
+                    let body = Response::Error {
+                        code: ErrorCode::Internal,
+                        message: format!("the host's reply is too large to send: {e}"),
+                    };
+                    match encode(&ServerMsg::Reply { id, body }) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    }
                 }
             };
             if sink.send(Message::Text(text.into())).await.is_err() {
@@ -413,7 +480,7 @@ async fn data(
     Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> HttpResponse {
-    let caller = match caller_of(&ctx, addr).await {
+    let caller = match caller_of(&ctx, addr, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };

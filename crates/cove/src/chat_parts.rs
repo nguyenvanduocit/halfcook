@@ -1,5 +1,6 @@
 //! A session's transcript as turns (pure): what a pane's chat draws. Each turn is a prompt or an answer. In an
-//! answer, consecutive tool calls and finished thoughts group into one run; its replies stay in sight between runs.
+//! answer, consecutive tool calls and earlier thoughts group into one run; its replies and its latest thought stay in
+//! sight between runs.
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -26,19 +27,65 @@ pub(crate) struct Turn {
     /// When the prompt was sent and when the answer ended, in unix seconds.
     pub started: Option<i64>,
     pub ended: Option<i64>,
+    /// A prompt the host does not show yet: the chat shows it as on its way.
+    pub sending: Option<Outgoing>,
+}
+
+/// A prompt on its way to its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Outgoing {
+    pub id: u64,
+    pub text: String,
+    /// When it was sent, in unix seconds.
+    pub since: i64,
+    /// What its host is called on screen.
+    pub to: String,
+}
+
+/// Prompt `o` as a turn of its own, after the transcript's.
+pub(crate) fn sending_turn(o: &Outgoing) -> Turn {
+    Turn {
+        key: format!("sending/{}", o.id),
+        role: Role::User,
+        parts: vec![Part::One {
+            key: "prompt".to_owned(),
+            item: Box::new(Item::User {
+                text: o.text.clone(),
+                images: Vec::new(),
+                files: Vec::new(),
+                at: Some(o.since),
+                from: None,
+            }),
+            stand: Stand::Plain,
+        }],
+        cost: None,
+        live: false,
+        started: Some(o.since),
+        ended: None,
+        sending: Some(o.clone()),
+    }
 }
 
 /// What a turn shows, each named by what it is (a tool call by its id), never by where it sits.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Part {
-    /// One item; `streaming` for the thought Claude is still writing, shown open.
+    /// One item, and how it stands: the answer's latest thought stays open.
     One {
         key: String,
         item: Box<Item>,
-        streaming: bool,
+        stand: Stand,
     },
     /// Two or more tool calls and finished thoughts in a row, grouped into one line that opens to them.
     Run { key: String, steps: Vec<Item> },
+}
+
+/// How an item stands in its answer. The latest thought, one no later thought or reply follows, stands open:
+/// the steps after it carry it out. Claude may still be writing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stand {
+    Plain,
+    Open,
+    Writing,
 }
 
 /// Compared whole to skip a redraw. Its only floats are costs, never NaN, so equality is total.
@@ -76,12 +123,13 @@ pub(crate) fn turns(items: &[Item], running: bool) -> Vec<Turn> {
                 parts: vec![Part::One {
                     key: format!("user/{i}"),
                     item: Box::new(item.clone()),
-                    streaming: false,
+                    stand: Stand::Plain,
                 }],
                 cost: None,
                 live: false,
                 started: *at,
                 ended: None,
+                sending: None,
             });
             prompt = Some(*at);
             answering = false;
@@ -99,7 +147,10 @@ pub(crate) fn turns(items: &[Item], running: bool) -> Vec<Turn> {
             answering = false;
         }
     }
-    if answering {
+    // A running session whose last item is a prompt (a new one, or one steered into the turn) is answering it,
+    // though nothing has come back yet.
+    let awaiting = running && matches!(items.last(), Some(Item::User { .. }));
+    if answering || awaiting {
         out.push(answer_turn(out.len(), &answer, prompt, running));
     }
     out
@@ -117,8 +168,17 @@ fn answer_turn(
     // The grouped steps waiting for the next item that is not one.
     let mut steps: Vec<(String, Item)> = Vec::new();
     let last = items.len().saturating_sub(1);
+    // The latest thought: the last thought or reply, when it is a thought.
+    let latest = items
+        .iter()
+        .rposition(|(_, it)| matches!(it, Item::Thinking { .. } | Item::Assistant { .. }))
+        .filter(|&pos| matches!(items.get(pos), Some((_, Item::Thinking { .. }))));
     for (pos, (i, item)) in items.iter().enumerate() {
-        let streaming = live && pos == last && matches!(item, Item::Thinking { .. });
+        let stand = match latest {
+            Some(l) if l == pos && live && pos == last => Stand::Writing,
+            Some(l) if l == pos => Stand::Open,
+            _ => Stand::Plain,
+        };
         match item {
             Item::Done { usd, at } => {
                 cost = *usd;
@@ -130,7 +190,7 @@ fn answer_turn(
                 steps.push((format!("tool/{id}"), (*item).clone()));
                 continue;
             }
-            Item::Thinking { .. } if !streaming => {
+            Item::Thinking { .. } if stand == Stand::Plain => {
                 steps.push((format!("thinking/{i}"), (*item).clone()));
                 continue;
             }
@@ -140,7 +200,7 @@ fn answer_turn(
         parts.push(Part::One {
             key: item_key(*i, item),
             item: Box::new((*item).clone()),
-            streaming,
+            stand,
         });
     }
     flush(&mut parts, &mut steps);
@@ -152,6 +212,7 @@ fn answer_turn(
         live,
         started: prompt.flatten(),
         ended,
+        sending: None,
     }
 }
 
@@ -164,7 +225,7 @@ fn flush(parts: &mut Vec<Part>, steps: &mut Vec<(String, Item)>) {
                 parts.push(Part::One {
                     key,
                     item: Box::new(item),
-                    streaming: false,
+                    stand: Stand::Plain,
                 });
             }
         }
@@ -415,6 +476,7 @@ mod tests {
                 images: vec![],
                 files: vec![],
                 at: Some(100),
+                from: None,
             },
             thought(),
             said("one"),
@@ -456,10 +518,34 @@ mod tests {
         assert!(matches!(
             live.parts.last(),
             Some(Part::One {
-                streaming: true,
+                stand: Stand::Writing,
                 ..
             })
         ));
+        // Steps after the latest thought carry it out: it stays open beside them, out of their run.
+        let mut acting = items.to_vec();
+        acting.extend([tool("d"), tool("e")]);
+        let stands: Vec<(String, Option<Stand>)> = turns(&acting, true)
+            .last()
+            .map(|t| {
+                t.parts
+                    .iter()
+                    .map(|p| match p {
+                        Part::One { key, stand, .. } => (key.clone(), Some(*stand)),
+                        Part::Run { key, .. } => (key.clone(), None),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            stands,
+            [
+                ("text/8".to_owned(), Some(Stand::Plain)),
+                ("tool/c".to_owned(), Some(Stand::Plain)),
+                ("thinking/10".to_owned(), Some(Stand::Open)),
+                ("run/tool/d".to_owned(), None)
+            ]
+        );
         assert_eq!(duration(185), "3m 5s");
         assert_eq!(duration(180), "3m");
         assert_eq!(duration(7440), "2h 4m");

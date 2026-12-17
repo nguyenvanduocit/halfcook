@@ -1,17 +1,21 @@
-//! cove networking: the embedded Tailscale node, the WebSocket server on the tailnet and unix
+//! cove networking: the embedded Tailscale node, the WebSocket server on the unix, tailnet and direct
 //! listeners, and the client side (control connection, ticketed data connections, reconnect).
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod direct;
 pub mod node;
 #[cfg(windows)]
 mod pipe;
 pub mod server;
 pub mod tickets;
+pub mod tokens;
 
+pub use direct::{DirectRoute, LinkError};
 pub use client::{Attachment, CONNECT_TIMEOUT, Control, Dialer, Link, Resilient, UPGRADE_EVERY, backoff};
 pub use node::{AuthState, Node, Peer};
-pub use server::{Handler, ServerHandle, serve};
+pub use server::{Endpoint, Handler, ServerHandle, serve};
+pub use tokens::{Tokens, tokens_file};
 
 use cove_proto::ErrorCode;
 
@@ -88,6 +92,8 @@ pub enum Caller {
     Local,
     /// A device of the host's tailnet.
     Tailnet { hostname: String },
+    /// A client of the direct listener, by the name its token was issued to.
+    Token { name: String },
 }
 
 impl Caller {
@@ -97,6 +103,7 @@ impl Caller {
         match self {
             Caller::Local => "local".to_owned(),
             Caller::Tailnet { hostname } => hostname.clone(),
+            Caller::Token { name } => name.clone(),
         }
     }
 }

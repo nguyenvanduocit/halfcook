@@ -1,7 +1,7 @@
 //! Pure filtering, sorting and paging of the query results gathered from every host.
 use std::cmp::Ordering;
 
-use cove_proto::{Project, ProjectId, SessionInfo, SessionStatus};
+use cove_proto::{Project, ProjectId, SessionId, SessionInfo, SessionStatus};
 use serde::{Deserialize, Serialize};
 
 /// Page size when the caller gives none, and the largest it may ask for.
@@ -106,6 +106,8 @@ pub struct SessionQuery {
     pub archived: Archived,
     /// Case-insensitive substring of the title or the project name.
     pub text: Option<String>,
+    /// `None`: top-level sessions, as the sidebar lists them. `Some`: only that session's direct children.
+    pub parent: Option<SessionId>,
     pub sort: SessionSort,
     /// `None`: newest first for `created_at`, ascending otherwise.
     pub order: Option<Order>,
@@ -197,6 +199,7 @@ pub fn sessions(mut all: Vec<SessionEntry>, q: &SessionQuery) -> Vec<SessionEntr
             && q.text
                 .as_ref()
                 .is_none_or(|t| contains(&i.title, t) || contains(&s.project_name, t))
+            && i.parent.as_ref().map(|p| &p.session) == q.parent.as_ref()
     });
     let order = q.order.unwrap_or(match q.sort {
         SessionSort::CreatedAt => Order::Desc,
@@ -252,6 +255,8 @@ mod tests {
                 mode: PermissionMode::Default,
                 model: None,
                 effort: None,
+                shells: 0,
+                parent: None,
             },
         }
     }

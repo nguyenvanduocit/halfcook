@@ -25,6 +25,8 @@ Open the sign-in link and approve the node `cove-host-<machine>`. Then, in the T
 
 Signing in without a browser: `cove-host login --auth-key-file <file>` (or `-` to read the key from stdin). The key is never passed on the command line.
 
+To update a host built from this checkout, run `scripts/install-host.sh` (`COVE_HOST_BIN` names the installed path). It moves the new program over the old one as a new file: macOS kills every start of a program file overwritten in place.
+
 Other commands: `cove-host reload` (restart), `cove-host logout`, `cove-host doctor <project path>` (what `claude` sees there: MCP servers, login).
 
 State lives in `~/Library/Application Support/cove/host`; the log is `cove-host.log` there.

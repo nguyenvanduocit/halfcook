@@ -18,8 +18,8 @@ use cove_host::launcher::{LaunchError, Launcher};
 use cove_host::procscan::{Holder, ProcScan};
 use cove_net::{Attachment, Control, Dialer, Resilient};
 use cove_proto::{
-    AttachFrom, Envelope, ErrorCode, EventKind, PermissionMode, Request, Response, ServerMsg,
-    SessionEvent, SessionId,
+    AttachFrom, Envelope, ErrorCode, EventKind, PermissionMode, Priority, Request, Response,
+    ServerMsg, SessionEvent, SessionId,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc;
@@ -57,6 +57,7 @@ async fn start(state: &Path, sim: &Simulator) -> DaemonHandle {
         idle: Duration::from_secs(3600),
         host_name: "testhost".into(),
         node_name: None,
+        direct: None,
         discovery: cove_host::peers::Discovery::Fixed(vec![]),
         reach_timeout: cove_host::peers::REACH_TIMEOUT,
         mcp_addr: None,
@@ -84,6 +85,7 @@ async fn new_session(control: &Control, work: &Path) -> SessionId {
             mode: PermissionMode::Default,
             model: None,
             effort: None,
+            parent: None,
         })
         .await
         .unwrap()
@@ -301,6 +303,7 @@ async fn deliver_queues_a_prompt_with_from_line() {
             from: "other/01X".parse().unwrap(),
             text: "hi".into(),
             files: vec![],
+            priority: Priority::Later,
         })
         .await
         .unwrap();
@@ -317,6 +320,7 @@ async fn deliver_queues_a_prompt_with_from_line() {
             from: "other/01X".parse().unwrap(),
             text: "hi".into(),
             files: vec![],
+            priority: Priority::Later,
         })
         .await;
     assert!(
@@ -359,6 +363,7 @@ async fn launched_with(mcp_addr: Option<std::net::SocketAddr>) -> (SessionId, Se
         idle: Duration::from_secs(3600),
         host_name: "testhost".into(),
         node_name: None,
+        direct: None,
         discovery: cove_host::peers::Discovery::Fixed(vec![]),
         reach_timeout: cove_host::peers::REACH_TIMEOUT,
         mcp_addr,

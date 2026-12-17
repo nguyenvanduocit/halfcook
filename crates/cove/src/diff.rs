@@ -25,7 +25,10 @@ pub struct FileDiff {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolBody {
     Diff(FileDiff),
-    NewFile { path: String, text: String },
+    NewFile {
+        path: String,
+        text: String,
+    },
     /// An AskUserQuestion call: what Claude asked and what the user picked.
     Asked(Vec<crate::present::Asked>),
     Raw(Value),

@@ -1,12 +1,15 @@
-//! The Processes tab of a session's side panel: its CLI and every process under it, with what each uses, and
-//! Interrupt and Restart CLI where they act.
+//! The Processes tab of a session's side panel: its CLI and every process under it, with what each uses; a
+//! right click on a process copies its command or pid, restarts the CLI or kills a process under it.
 use std::time::Duration;
 
 use cove_proto::{Request, SessionProcesses, SessionStatus};
 use gui::component::dynamic_view;
 use gui::prelude::*;
-use gui::{Color, Element, Signal, div, text};
-use shadcn::{ButtonSize, ButtonVariant, button, theme};
+use gui::{Color, Element, Icon, Signal, div, icon, text};
+use shadcn::{
+    MenuItem, MenuItemVariant, Toast, ToastKind, context_menu, context_menu_content,
+    context_menu_item, context_menu_separator, context_menu_trigger, theme, toast,
+};
 
 use crate::app::{App, Pane, column, dot, row, send, send_open};
 use crate::conversation::status_of;
@@ -59,17 +62,19 @@ struct ProcessView {
     rows: Vec<ProcessRow>,
     /// Total CPU and memory, `3.1% CPU · 218 MB`; empty without rows.
     totals: String,
-    /// `Claude Code 2.1.348`, or empty.
-    version: String,
 }
 
 /// One process's cells.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProcessRow {
     depth: u8,
+    /// The tree lines left of the name, one per level under the CLI.
+    guides: Vec<Guide>,
+    /// Has processes under it: a line drops from under its name to theirs.
+    parent: bool,
     name: String,
     args: String,
-    pid: String,
+    pid: u32,
     cpu: String,
     memory: String,
     running: String,
@@ -81,49 +86,78 @@ impl ProcessView {
             note: Some(note.to_owned()),
             rows: Vec::new(),
             totals: String::new(),
-            version: String::new(),
         };
         let x = match procs {
             None => return empty("Reading…"),
             Some(Err(e)) => return empty(e),
             Some(Ok(x)) => x,
         };
-        let version = x
-            .cli_version
-            .as_ref()
-            .map(|v| format!("Claude Code {v}"))
-            .unwrap_or_default();
         if x.processes.is_empty() {
-            return ProcessView {
-                version,
-                ..empty(crate::net::NOT_RUNNING)
-            };
+            return empty(crate::net::NOT_RUNNING);
         }
         let cpu: f32 = x.processes.iter().map(|p| p.cpu_percent).sum();
         let mem: u64 = x.processes.iter().map(|p| p.memory_bytes).sum();
+        let depths: Vec<u8> = x.processes.iter().map(|p| p.depth).collect();
         ProcessView {
             note: None,
             rows: x
                 .processes
                 .iter()
-                .map(|p| ProcessRow {
+                .enumerate()
+                .map(|(i, p)| ProcessRow {
                     depth: p.depth,
+                    guides: guides(&depths, i),
+                    parent: depths
+                        .get(i.saturating_add(1))
+                        .is_some_and(|&next| next > p.depth),
                     name: p.name.clone(),
                     args: p.args.clone(),
-                    pid: p.pid.to_string(),
+                    pid: p.pid,
                     cpu: present::percent(p.cpu_percent),
                     memory: present::memory(p.memory_bytes),
                     running: present::duration(p.running_secs),
                 })
                 .collect(),
             totals: format!("{} CPU · {}", present::percent(cpu), present::memory(mem)),
-            version,
         }
     }
 }
 
+/// One level of tree line left of a process name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Guide {
+    /// An ancestor with no later sibling: empty space.
+    Blank,
+    /// An ancestor with a later sibling: a line passing through, `│`.
+    Pass,
+    /// The process itself with a later sibling, `├`.
+    Tee,
+    /// The process itself as the last child, `└`.
+    Last,
+}
+
+/// The tree lines of row `i` in a depth-first list of `depths`: for each level from 1 to its depth, whether a
+/// later row at that level follows before the tree climbs above it.
+fn guides(depths: &[u8], i: usize) -> Vec<Guide> {
+    let Some(&d) = depths.get(i) else {
+        return Vec::new();
+    };
+    let later = depths.get(i.saturating_add(1)..).unwrap_or_default();
+    (1..=d)
+        .map(|level| {
+            let continues = later.iter().find(|&&x| x <= level) == Some(&level);
+            match (level == d, continues) {
+                (true, true) => Guide::Tee,
+                (true, false) => Guide::Last,
+                (false, true) => Guide::Pass,
+                (false, false) => Guide::Blank,
+            }
+        })
+        .collect()
+}
+
 /// The session's CLI and the processes under it: whether it works, how many there are and what they use, one
-/// row each, then the CLI's version with Interrupt and Restart CLI.
+/// row each.
 fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element {
     let t = theme();
     let n = view.rows.len();
@@ -148,9 +182,9 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
             } else {
                 format!("{n} process{}", if n == 1 { "" } else { "es" })
             })
-                .text_size(12.0)
-                .text_color(t.muted_foreground)
-                .flex_grow(1.0),
+            .text_size(12.0)
+            .text_color(t.muted_foreground)
+            .flex_grow(1.0),
         )
         .child(
             text(view.totals.clone())
@@ -159,53 +193,17 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
         );
     let body = match &view.note {
         Some(words) => note(words),
-        None => process_table(&view.rows),
+        None => process_table(app, p, &view.rows),
     };
-    let (interrupt_app, restart_app) = (app.clone(), app.clone());
-    let cli_runs = !view.rows.is_empty();
-    let footer = working || cli_runs || !view.version.is_empty();
     column(8.0)
         .named("processes")
         .child(header)
         .child(body)
-        .when(footer, |c| c.child(
-            row(8.0)
-                .padding_top(4.0)
-                .child(
-                    text(view.version.clone())
-                        .text_size(11.0)
-                        .text_color(t.muted_foreground)
-                        .truncate(true)
-                        .min_width(0.0)
-                        .flex_grow(1.0),
-                )
-                // Each button only where it acts: Interrupt during a turn, Restart CLI while a CLI runs.
-                .when(working, |r| {
-                    r.child(
-                        button(ButtonVariant::Outline, ButtonSize::Sm)
-                            .named("process-interrupt")
-                            .child("Interrupt")
-                            .on_click(move |_| {
-                                send_open(&interrupt_app, p, |session| Request::Interrupt { session });
-                            }),
-                    )
-                })
-                .when(cli_runs, |r| {
-                    r.child(
-                        button(ButtonVariant::Outline, ButtonSize::Sm)
-                            .named("process-restart")
-                            .child("Restart CLI")
-                            .on_click(move |_| {
-                                send_open(&restart_app, p, |session| Request::RestartCli { session });
-                            }),
-                    )
-                }),
-        ))
         .into_element()
 }
 
-/// The process tree as a table: Process, PID, CPU, Memory, Running.
-fn process_table(rows: &[ProcessRow]) -> Element {
+/// The process tree as a table: Process, CPU, Memory, Running.
+fn process_table(app: &App, p: Pane, rows: &[ProcessRow]) -> Element {
     let t = theme();
     let head = |v: &str, w: f32| {
         text(v.to_owned())
@@ -226,17 +224,51 @@ fn process_table(rows: &[ProcessRow]) -> Element {
                         .text_color(t.muted_foreground)
                         .flex_grow(1.0),
                 )
-                .child(head("PID", 52.0))
                 .child(head("CPU", 44.0))
                 .child(head("Memory", 60.0))
                 .child(head("Running", 52.0)),
         )
-        .children(rows.iter().map(proc_row))
+        .children(rows.iter().map(|x| process_menu(app, p, x)))
         .into_element()
 }
 
-/// One process: its name and muted arguments, indented under its parent, then pid, CPU, memory and age.
-fn proc_row(x: &ProcessRow) -> Element {
+/// Width of one tree level. Names follow their lines with no gap, so a level's line sits at its parent's first
+/// letter; the branch stops `GUIDE_GAP` short of the name.
+const GUIDE_WIDTH: f32 = 8.0;
+const GUIDE_GAP: f32 = 3.0;
+/// Where a parent's line starts: just under its name, so it reads as one stroke into the rows below.
+const DROP_TOP: f32 = 21.0;
+
+/// One tree level as lines through the row's full height: the upper half carries `│`, `├` and `└` down to the
+/// branch, the lower half carries `│` and `├` on to the next row.
+fn guide(g: Guide) -> Element {
+    let line = theme().border;
+    let up = g != Guide::Blank;
+    let down = matches!(g, Guide::Pass | Guide::Tee);
+    let branch = matches!(g, Guide::Tee | Guide::Last);
+    column(0.0)
+        .width(GUIDE_WIDTH)
+        .height(pct(100.0))
+        .flex_shrink(0.0)
+        .padding_right(GUIDE_GAP)
+        .child(
+            div()
+                .height(pct(50.0))
+                .border_left(if up { 1.0 } else { 0.0 })
+                .border_bottom(if branch { 1.0 } else { 0.0 })
+                .border_color(line),
+        )
+        .child(
+            div()
+                .flex_grow(1.0)
+                .border_left(if down { 1.0 } else { 0.0 })
+                .border_color(line),
+        )
+        .into_element()
+}
+
+/// One process: its tree lines, name and muted arguments, then CPU, memory and age.
+fn proc_row(x: &ProcessRow) -> gui::Div {
     let t = theme();
     let num = |v: &str, w: f32| {
         text(v.to_owned())
@@ -248,36 +280,108 @@ fn proc_row(x: &ProcessRow) -> Element {
     };
     row(0.0)
         .height(28.0)
+        .min_width(0.0)
         .child(
-            row(6.0)
+            row(0.0)
                 .flex_grow(1.0)
+                .height(pct(100.0))
                 .min_width(0.0)
                 .overflow(Overflow::Hidden)
                 .padding_right(4.0)
-                .padding_left(f32::from(x.depth.min(6)) * 14.0)
-                .when(x.depth > 0, |r| {
-                    r.child(text("└").text_size(12.0).text_color(t.muted_foreground))
+                .position(Position::Relative)
+                .children(x.guides.iter().map(|g| guide(*g)))
+                .when(x.parent, |r| {
+                    r.child(
+                        div()
+                            .position(Position::Absolute)
+                            .left(f32::from(x.depth) * GUIDE_WIDTH)
+                            .top(DROP_TOP)
+                            .bottom(0.0)
+                            .border_left(1.0)
+                            .border_color(t.border),
+                    )
                 })
                 .child(
-                    text(x.name.clone())
-                        .text_size(12.0)
-                        .font_weight(600)
-                        .nowrap(true)
-                        .flex_shrink(0.0),
-                )
-                .child(
-                    text(x.args.clone())
-                        .text_size(12.0)
-                        .text_color(t.muted_foreground)
-                        .truncate(true)
-                        .min_width(0.0),
+                    row(6.0)
+                        .flex_grow(1.0)
+                        .min_width(0.0)
+                        .child(
+                            text(x.name.clone())
+                                .text_size(12.0)
+                                .font_weight(600)
+                                .truncate(true)
+                                .min_width(0.0)
+                                .flex_shrink(0.0),
+                        )
+                        .child(
+                            text(x.args.clone())
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground)
+                                .truncate(true)
+                                .min_width(0.0),
+                        ),
                 ),
         )
-        .child(num(&x.pid, 52.0))
         .child(num(&x.cpu, 44.0))
         .child(num(&x.memory, 60.0))
         .child(num(&x.running, 52.0))
+}
+
+/// A process row with its right-click menu: copy its command or pid, then Restart CLI on the CLI itself or Kill
+/// on a process under it.
+fn process_menu(app: &App, p: Pane, x: &ProcessRow) -> Element {
+    let command = if x.args.is_empty() {
+        x.name.clone()
+    } else {
+        format!("{} {}", x.name, x.args)
+    };
+    let pid = x.pid;
+    let end = if x.depth == 0 {
+        let app = app.clone();
+        context_menu_item("Restart CLI", MenuItem::default())
+            .on_select(move |_| send_open(&app, p, |session| Request::RestartCli { session }))
+            .child(icon(Icon::RotateCcw).size(14.0))
+            .child("Restart CLI")
+    } else {
+        let app = app.clone();
+        context_menu_item(
+            "Kill",
+            MenuItem::default().variant(MenuItemVariant::Destructive),
+        )
+        .on_select(move |_| send_open(&app, p, |session| Request::KillProcess { session, pid }))
+        .child(icon(Icon::X).size(14.0))
+        .child("Kill")
+    };
+    context_menu()
+        .child(context_menu_trigger(proc_row(x)))
+        .child(
+            context_menu_content()
+                .child(
+                    context_menu_item("Copy command", MenuItem::default())
+                        .on_select(move |_| copy("Command copied", command.clone()))
+                        .child(icon(Icon::Copy).size(14.0))
+                        .child("Copy command"),
+                )
+                .child(
+                    context_menu_item("Copy PID", MenuItem::default())
+                        .on_select(move |_| copy("PID copied", pid.to_string()))
+                        .child(icon(Icon::Copy).size(14.0))
+                        .child("Copy PID"),
+                )
+                .child(context_menu_separator())
+                .child(end),
+        )
         .into_element()
+}
+
+/// Puts `value` on the clipboard and says so.
+fn copy(said: &str, value: String) {
+    gui::clipboard::write(
+        value.clone(),
+        (),
+        gui::port(|_: (gui::clipboard::Wrote, ())| {}),
+    );
+    toast(Toast::new(ToastKind::Success, said).description(value));
 }
 
 /// A muted line in place of the table, for when there is no table to show.

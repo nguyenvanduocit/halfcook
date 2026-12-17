@@ -42,6 +42,8 @@ pub enum Item {
         files: Vec<cove_proto::FileRef>,
         /// When it was sent, in unix seconds; `None` when the event's time does not parse.
         at: Option<i64>,
+        /// Who wrote it when the owner did not: Claude Code started the turn on it.
+        from: Option<cove_proto::PromptFrom>,
     },
     Assistant {
         markdown: String,
@@ -83,6 +85,18 @@ pub struct Header {
     pub running_tasks: Vec<TaskInfo>,
     pub rate_limit_until: Option<String>,
     pub last_error: Option<(ErrorKind, String)>,
+    /// The newest recap; it stays until a newer one replaces it.
+    pub recap: Option<Recap>,
+}
+
+/// Where the session stood when a recap was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recap {
+    pub text: String,
+    /// When it was made, RFC 3339.
+    pub at: String,
+    /// A prompt came after it, so it tells of an earlier point than now.
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +141,13 @@ impl Transcript {
                     tasks.into_iter().filter(TaskInfo::is_running).collect();
             }
             EventKind::RateLimited { resets_at } => self.header.rate_limit_until = resets_at,
+            EventKind::Recap { text } => {
+                self.header.recap = Some(Recap {
+                    text,
+                    at: ev.at.clone(),
+                    stale: false,
+                });
+            }
             EventKind::StatusChanged { status, account } => {
                 if account.is_some() {
                     self.header.account = account;
@@ -148,6 +169,9 @@ impl Transcript {
                     EventKind::UserPrompt { .. } => {
                         self.header.account = None;
                         self.header.last_error = None;
+                        if let Some(r) = &mut self.header.recap {
+                            r.stale = true;
+                        }
                         self.header.rate_limit_until = None;
                     }
                     EventKind::Error { kind, message } => {
@@ -167,6 +191,7 @@ impl Transcript {
                         images: Vec::new(),
                         files: Vec::new(),
                         at,
+                        from: None,
                     });
                 }
                 if ev.truncated {
@@ -256,6 +281,21 @@ impl Transcript {
         }
     }
 
+    /// The name a peer session at `address` gave when it last wrote to this one.
+    pub fn peer_name(&self, address: &str) -> Option<&str> {
+        self.items.iter().rev().find_map(|i| match i {
+            Item::User {
+                from:
+                    Some(cove_proto::PromptFrom::Peer {
+                        name: Some(name),
+                        address: a,
+                    }),
+                ..
+            } if a == address => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// The `Agent`/`Task` call that launched the agent with id `agent` (its task id while it runs, else the id its
     /// launch result names).
     pub fn agent(&self, agent: &str) -> Option<&Item> {
@@ -278,7 +318,9 @@ impl Transcript {
                 name,
                 result: Some(r),
                 ..
-            } if is_agent(name) && named_agent(&r.content).as_deref() == Some(agent) => Some(id.clone()),
+            } if is_agent(name) && named_agent(&r.content).as_deref() == Some(agent) => {
+                Some(id.clone())
+            }
             _ => None,
         })
     }
@@ -303,11 +345,13 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
             text,
             images,
             files,
+            from,
         } => items.push(Item::User {
             text,
             images,
             files,
             at,
+            from,
         }),
         EventKind::Text { text } => match items.last_mut() {
             Some(Item::Assistant { markdown }) => markdown.push_str(&text),
@@ -424,7 +468,10 @@ fn apply_to(items: &mut Vec<Item>, kind: EventKind, at: Option<i64>) {
         | EventKind::BackgroundTasks { .. }
         | EventKind::RateLimited { .. }
         | EventKind::StatusChanged { .. }
-        | EventKind::Draft { .. } => {}
+        | EventKind::Draft { .. }
+        | EventKind::Recap { .. }
+        | EventKind::ClaudeMessage { .. }
+        | EventKind::ForkedFrom { .. } => {}
     }
 }
 
@@ -456,7 +503,10 @@ fn sent_to(kind: &EventKind) -> Option<(String, String)> {
     if name != "SendMessage" {
         return None;
     }
-    Some((input.get("to")?.as_str()?.to_owned(), input.get("message")?.as_str()?.to_owned()))
+    Some((
+        input.get("to")?.as_str()?.to_owned(),
+        input.get("message")?.as_str()?.to_owned(),
+    ))
 }
 
 /// The tool call with `id`, searched newest first, including subagent calls.
@@ -533,6 +583,7 @@ mod tests {
                 text: "hi".into(),
                 images: vec![],
                 files: vec![],
+                from: None,
             },
         ));
         t.apply(ev(2, text("Hel")));
@@ -544,7 +595,8 @@ mod tests {
                     text: "hi".into(),
                     images: vec![],
                     files: vec![],
-                    at: None
+                    at: None,
+                    from: None
                 },
                 Item::Assistant {
                     markdown: "Hello".into()
@@ -693,6 +745,7 @@ mod tests {
                 text: "two".into(),
                 images: vec![],
                 files: vec![],
+                from: None,
             },
         ));
         t.apply(ev(4, text("B")));
@@ -703,6 +756,7 @@ mod tests {
                     text: "one".into(),
                     images: vec![],
                     files: vec![],
+                    from: None,
                 },
             ),
             ev(2, text("A")),
@@ -714,7 +768,8 @@ mod tests {
                     text: "one".into(),
                     images: vec![],
                     files: vec![],
-                    at: None
+                    at: None,
+                    from: None
                 },
                 Item::Assistant {
                     markdown: "A".into()
@@ -723,7 +778,8 @@ mod tests {
                     text: "two".into(),
                     images: vec![],
                     files: vec![],
-                    at: None
+                    at: None,
+                    from: None
                 },
                 Item::Assistant {
                     markdown: "B".into()

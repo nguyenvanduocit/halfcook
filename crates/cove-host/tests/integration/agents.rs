@@ -22,7 +22,7 @@ use cove_host::peers::Discovery;
 use cove_host::procscan::{Holder, ProcScan};
 use cove_net::{Dialer, Resilient};
 use cove_proto::{
-    AgentAddr, AttachFrom, EventKind, PermissionMode, Request, Response, SessionEvent,
+    AgentAddr, AttachFrom, EventKind, PermissionMode, Priority, Request, Response, SessionEvent,
     SessionStatus,
 };
 use tempfile::TempDir;
@@ -115,6 +115,7 @@ async fn host_with(
         idle: Duration::from_secs(3600),
         host_name: name.into(),
         node_name: None,
+        direct: None,
         discovery: Discovery::Fixed(vec![(
             peer.0.to_owned(),
             Dialer::local(cove_net::host_socket(peer.1)),
@@ -160,6 +161,7 @@ impl Host {
                 mode: PermissionMode::Default,
                 model: None,
                 effort: None,
+                parent: None,
             })
             .await
             .unwrap()
@@ -204,7 +206,10 @@ async fn send_reaches_a_session_on_another_host() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let mut rx = b.attach(&s2);
-    a.agents().send(&s1, &s2, "hi", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "hi", &[], Priority::Later, false)
+        .await
+        .unwrap();
     assert_eq!(prompt_text(&mut rx).await, format!("From: {s1}\n\nhi"));
 }
 
@@ -217,7 +222,10 @@ async fn send_with_files_reaches_the_other_host() {
     let log = a.work.path().join("a.log");
     std::fs::write(&log, "line\n").unwrap();
     let files = cove_host::files::read_attachments(&[log.to_str().unwrap().to_owned()]).unwrap();
-    a.agents().send(&s1, &s2, "see log", &files, false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "see log", &files, Priority::Later, false)
+        .await
+        .unwrap();
     let refs = loop {
         let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
@@ -240,7 +248,8 @@ async fn send_with_files_reaches_the_other_host() {
     assert_eq!(std::fs::read(stored).unwrap(), b"line\n");
 
     let missing = a.work.path().join("gone.txt");
-    let err = cove_host::files::read_attachments(&[missing.to_str().unwrap().to_owned()]).unwrap_err();
+    let err =
+        cove_host::files::read_attachments(&[missing.to_str().unwrap().to_owned()]).unwrap_err();
     assert!(err.to_string().contains("gone.txt"), "{err}");
 }
 
@@ -256,10 +265,16 @@ async fn send_to_a_running_session_is_accepted_at_once() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let mut rx = b.attach(&s2);
-    a.agents().send(&s1, &s2, "first", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "first", &[], Priority::Later, false)
+        .await
+        .unwrap();
     assert_eq!(prompt_text(&mut rx).await, format!("From: {s1}\n\nfirst"));
     let started = Instant::now();
-    a.agents().send(&s1, &s2, "again", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "again", &[], Priority::Later, false)
+        .await
+        .unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "{:?}",
@@ -277,7 +292,10 @@ async fn wait_returns_when_the_turn_ends() {
     .await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "go", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "go", &[], Priority::Later, false)
+        .await
+        .unwrap();
     let out = a
         .agents()
         .wait(&s2, vec![SessionStatus::Idle], Duration::from_secs(10))
@@ -311,7 +329,10 @@ async fn wait_errors_when_the_peer_goes_away() {
     .await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "go", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "go", &[], Priority::Later, false)
+        .await
+        .unwrap();
     let agents = a.agents();
     let target = s2.clone();
     let waiting = tokio::spawn(async move {
@@ -335,7 +356,10 @@ async fn unreachable_host_fails_fast() {
     let s1 = a.new_session().await;
     let to: AgentAddr = "ghost/01X".parse().unwrap();
     let started = Instant::now();
-    let r = a.agents().send(&s1, &to, "hi", &[], false).await;
+    let r = a
+        .agents()
+        .send(&s1, &to, "hi", &[], Priority::Later, false)
+        .await;
     assert!(matches!(r, Err(AgentError::Unreachable(_))), "{r:?}");
     assert!(started.elapsed() < REACH * 2);
 }
@@ -345,7 +369,10 @@ async fn result_and_transcript_read_a_remote_session() {
     let (a, b) = pair(Script::new(), Script::new().turn(Turn::reply("done: 42"))).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "work", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "work", &[], Priority::Later, false)
+        .await
+        .unwrap();
     wait_idle(&a.agents(), &s2).await;
     assert_eq!(a.agents().result(&s2).await.unwrap(), "done: 42");
     let t = a.agents().transcript(&s2, 1, None).await.unwrap();
@@ -381,7 +408,10 @@ async fn send_then_wait_waits_for_the_turn() {
     let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "question", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "question", &[], Priority::Later, false)
+        .await
+        .unwrap();
     wait_idle(&a.agents(), &s2).await;
     assert_eq!(a.agents().result(&s2).await.unwrap(), "answer");
 }
@@ -400,7 +430,10 @@ async fn send_to_a_slow_starting_session_is_not_reported_unreachable() {
     let b = host_with(sb, "B", ("A", &pa), Arc::new(slow)).await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "hello", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "hello", &[], Priority::Later, false)
+        .await
+        .unwrap();
 }
 
 fn all_sessions() -> SessionQuery {
@@ -484,6 +517,7 @@ async fn manage_projects_and_sessions_on_another_host() {
             project.project.id.clone(),
             None,
             PermissionMode::Default,
+            None,
         )
         .await
         .unwrap();
@@ -570,7 +604,10 @@ async fn send_with_watch_notifies_when_the_turn_ends() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let mut rx = a.attach(&s1);
-    a.agents().send(&s1, &s2, "go", &[], true).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "go", &[], Priority::Later, true)
+        .await
+        .unwrap();
     assert_eq!(
         prompt_text(&mut rx).await,
         format!("From: A\n\n{s2} finished.\n\ndone")
@@ -589,8 +626,14 @@ async fn send_with_watch_to_a_busy_session_waits_for_its_queue() {
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
     let mut rx = a.attach(&s1);
-    a.agents().send(&s1, &s2, "first", &[], false).await.unwrap();
-    a.agents().send(&s1, &s2, "second", &[], true).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "first", &[], Priority::Later, false)
+        .await
+        .unwrap();
+    a.agents()
+        .send(&s1, &s2, "second", &[], Priority::Later, true)
+        .await
+        .unwrap();
     // No notice between the two turns: the session stays running until its queue is empty.
     assert_eq!(
         prompt_text(&mut rx).await,
@@ -607,7 +650,10 @@ async fn watch_notifies_a_lost_connection() {
     .await;
     let s1 = a.new_session().await;
     let s2 = b.new_session().await;
-    a.agents().send(&s1, &s2, "go", &[], false).await.unwrap();
+    a.agents()
+        .send(&s1, &s2, "go", &[], Priority::Later, false)
+        .await
+        .unwrap();
     let mut rx = a.attach(&s1);
     let w = a.agents().watch(&s1, &s2).await.unwrap();
     assert_eq!(w.status, SessionStatus::Running);
@@ -645,21 +691,39 @@ async fn self_improve_opens_a_report_session() {
     let paths = [note.to_str().unwrap().to_owned()];
 
     // Nobody takes reports yet.
-    let err = a.agents().self_improve(&s1, "send hangs", None, &paths).await.unwrap_err();
+    let err = a
+        .agents()
+        .self_improve(&s1, "send hangs", None, &paths)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("cove-host self-improve"), "{err}");
 
     // B takes them in its project.
     let b_project = b.agents().status(&s2).await.unwrap().project_id;
     cove_host::improve::save(b._state.path(), Some(&b_project)).unwrap();
-    let to = a.agents().self_improve(&s1, "send hangs\nmore detail", None, &paths).await.unwrap();
+    let to = a
+        .agents()
+        .self_improve(&s1, "send hangs\nmore detail", None, &paths)
+        .await
+        .unwrap();
     assert_eq!(to.host, "B");
     let info = b.agents().status(&to).await.unwrap();
     assert_eq!(info.title, "self-improve: send hangs");
     assert_eq!(info.mode, PermissionMode::BypassPermissions);
     let (text, files) = first_prompt_with_files(&mut b.attach(&to)).await;
-    assert!(text.starts_with(&format!("From: {s1}\n\nsend hangs")), "{text}");
+    assert!(
+        text.starts_with(&format!("From: {s1}\n\nsend hangs")),
+        "{text}"
+    );
     let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-    for want in ["host.txt", "cove-host.log", "session.json", "transcript.txt", "metrics.json", "note.txt"] {
+    for want in [
+        "host.txt",
+        "cove-host.log",
+        "session.json",
+        "transcript.txt",
+        "metrics.json",
+        "note.txt",
+    ] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
     assert!(!names.contains(&"trimmed.txt"), "{names:?}");
@@ -683,7 +747,14 @@ async fn self_improve_opens_a_report_session() {
     // Two hosts taking reports is refused, naming both.
     let a_project = a.agents().status(&s1).await.unwrap().project_id;
     cove_host::improve::save(a._state.path(), Some(&a_project)).unwrap();
-    let err = a.agents().self_improve(&s1, "x", None, &paths).await.unwrap_err();
+    let err = a
+        .agents()
+        .self_improve(&s1, "x", None, &paths)
+        .await
+        .unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains('A') && msg.contains('B') && msg.contains("more than one"), "{msg}");
+    assert!(
+        msg.contains('A') && msg.contains('B') && msg.contains("more than one"),
+        "{msg}"
+    );
 }

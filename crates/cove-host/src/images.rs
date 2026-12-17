@@ -79,11 +79,7 @@ impl ImageStore {
 /// The image file at `path` (absolute, `~/`-relative or relative to `base`) and its media type, told by its first
 /// bytes; refused unless it is a PNG, JPEG, GIF or WebP of at most [`MAX_IMAGE_BYTES`].
 pub fn read_file(base: &Path, path: &str) -> Result<(String, Vec<u8>), StoreError> {
-    let path = path.strip_prefix("file://").unwrap_or(path);
-    let full = match path.strip_prefix("~/") {
-        Some(rest) => crate::folders::home_dir().join(rest),
-        None => base.join(path),
-    };
+    let full = crate::folders::resolve(base, path);
     let not_found = || StoreError::NotFound(format!("image {path}"));
     let meta = match std::fs::metadata(&full) {
         Ok(meta) if meta.is_file() => meta,

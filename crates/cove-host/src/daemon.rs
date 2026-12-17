@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use cove_net::{AuthState, Caller, Handler, NetError, Node, ServerHandle, serve};
+use cove_net::{AuthState, Caller, Endpoint, Handler, NetError, Node, ServerHandle, serve};
 use cove_proto::{
-    AttachFrom, ControlPush, ErrorCode, HostInfo, NodeAuth, NodeState, Request, Response,
+    AttachFrom, ChildKind, ControlPush, ErrorCode, EventKind, HostInfo, NodeAuth, NodeState, Parent,
+    PermissionMode, Request, Response,
     SessionEvent, SessionId, SessionProcesses, SessionStatus, TitleSource,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::eventlog::EventLog;
@@ -20,7 +21,7 @@ use crate::images::ImageStore;
 use crate::launcher::Launcher;
 use crate::peers::{Discovery, Peers};
 use crate::procscan::ProcScan;
-use crate::session::{HostCtx, SessionError, SessionHandle};
+use crate::session::{HostCtx, SessionError, SessionHandle, Survivor};
 use crate::store::{Store, StoreError};
 
 pub struct DaemonConfig {
@@ -31,8 +32,10 @@ pub struct DaemonConfig {
     pub idle: Duration,
     /// This machine's name in messages to the owner.
     pub host_name: String,
-    /// Tailscale node name (`cove-host-<machine>`); `None` serves the unix socket only.
+    /// Tailscale node name (`cove-host-<machine>`); `None` serves no tailnet listener.
     pub node_name: Option<String>,
+    /// Address of the direct listener (plain HTTP for a reverse proxy, callers with a token); `None` serves none.
+    pub direct: Option<SocketAddr>,
     /// Where the other cove hosts come from.
     pub discovery: Discovery,
     /// How long another host may take to answer before it counts as unreachable.
@@ -91,6 +94,8 @@ pub struct Daemon {
     watches: crate::agents::Watches,
     /// Samples the process trees of the sessions' CLIs.
     processes: Arc<crate::procscan::ProcessSampler>,
+    /// A restart accepted (`Request::RestartHost`); `run` stops and runs the program again.
+    restart: watch::Sender<Option<crate::restart::Asked>>,
 }
 
 /// A running daemon; `stop` closes listeners, the tailnet node and every Claude process.
@@ -120,9 +125,9 @@ impl DaemonHandle {
         self.server.stop();
         self.daemon.stop_tailnet().await;
         let handles: Vec<SessionHandle> = self.daemon.sessions().drain().map(|(_, h)| h).collect();
-        for h in handles {
-            h.shutdown().await;
-        }
+        // Together: closing one CLI can take 15 s (stdin, then SIGTERM, then SIGKILL), and a supervisor that
+        // stops the host kills it before a queue of them ends, leaving their CLIs running with no host.
+        futures_util::future::join_all(handles.iter().map(SessionHandle::shutdown)).await;
     }
 }
 
@@ -173,6 +178,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         tailnet: tokio::sync::Mutex::new(Tailnet::default()),
         watches: crate::agents::Watches::default(),
         processes: Arc::default(),
+        restart: watch::Sender::new(None),
     });
     // What the CLI offers is known before any session starts.
     let probe = daemon.ctx.clone();
@@ -181,19 +187,29 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
             probe.keep_claude_models(&init);
         }
     });
+    let mut survivors = take_survivors(&cfg.state_dir);
     let records = daemon.ctx.store().all_sessions();
     for record in records {
         let id = record.info.id.clone();
         match EventLog::open(&cfg.state_dir, &id) {
             Ok(log) => {
-                daemon
-                    .sessions()
-                    .insert(id, SessionHandle::spawn(daemon.ctx.clone(), record, log));
+                let survivor = survivors.remove(&id);
+                daemon.sessions().insert(
+                    id,
+                    SessionHandle::spawn(daemon.ctx.clone(), record, log, survivor),
+                );
             }
             Err(e) => tracing::error!(session = %id, error = %e, "cannot open the session log"),
         }
     }
-    let server = serve(daemon.clone(), None, Some(&socket_path(&cfg.state_dir))).await?;
+    let mut endpoints = vec![Endpoint::Local(socket_path(&cfg.state_dir))];
+    if let Some(addr) = cfg.direct {
+        endpoints.push(Endpoint::Direct {
+            addr,
+            tokens: cove_net::tokens_file(&cfg.state_dir),
+        });
+    }
+    let server = serve(daemon.clone(), endpoints).await?;
     if daemon.node_name.is_some() {
         daemon.start_tailnet(None).await?;
     }
@@ -204,6 +220,9 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         )?),
         None => None,
     };
+    if let Some(pending) = crate::restart::take(&cfg.state_dir) {
+        crate::agents::Agents::new(Arc::downgrade(&daemon)).announce_restart(pending);
+    }
     Ok(DaemonHandle {
         daemon,
         server,
@@ -211,13 +230,131 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     })
 }
 
-/// Runs until SIGINT or SIGTERM (Ctrl+C, Ctrl+Break or the console closing on Windows).
-pub async fn run(cfg: DaemonConfig) -> Result<(), DaemonError> {
+/// Runs until SIGINT or SIGTERM (Ctrl+C, Ctrl+Break or the console closing on Windows), or until a restart is
+/// accepted: then it records what the restart owes in the state dir, for the next run to settle.
+pub async fn run(cfg: DaemonConfig) -> Result<crate::restart::Exit, DaemonError> {
+    let state_dir = cfg.state_dir.clone();
     let handle = start(cfg).await?;
-    stop_signal().await?;
-    tracing::info!("stopping");
+    let mut asked = handle.daemon.restart.subscribe();
+    let restart = tokio::select! {
+        r = stop_signal() => { r?; None }
+        a = asked.wait_for(Option::is_some) => a.ok().and_then(|a| a.clone()),
+    };
+    let Some(restart) = restart else {
+        tracing::info!("stopping");
+        handle.stop().await;
+        return Ok(crate::restart::Exit::Stop);
+    };
+    tracing::info!(notify = ?restart.notify, fresh = restart.fresh, "restarting");
+    let asked_ms = crate::restart::now_ms();
+    tokio::time::sleep(crate::restart::REPLY_GRACE).await;
+    // Before the busy sessions are counted: a CLI that keeps running cuts nobody off.
+    let survivors = if restart.fresh {
+        vec![]
+    } else {
+        handle.daemon.detach_all().await
+    };
+    let mut cut_off = handle.daemon.busy_sessions().await;
+    cut_off.retain(|id| !survivors.iter().any(|(s, _)| s == id));
+    let pending = crate::restart::Pending {
+        notify: restart.notify,
+        cut_off,
+        old_pid: std::process::id(),
+        asked_ms,
+    };
+    if let Err(e) = crate::restart::save(&state_dir, &pending) {
+        tracing::error!(error = %e, "cannot record the restart; nobody hears when the host is back");
+    }
     handle.stop().await;
+    if !survivors.is_empty() {
+        let kept = survivors.len();
+        match hand_over(&state_dir, survivors) {
+            Ok(()) => tracing::info!(sessions = kept, "claude keeps running across the restart"),
+            // The fds close with this process: each CLI sees its stdin end, and the new host marks the turn cut.
+            Err(e) => tracing::error!(error = %e, "cannot hand the running claude processes over"),
+        }
+    }
+    Ok(crate::restart::Exit::Restart)
+}
+
+/// Where a restart that keeps `claude` running writes each session's state, in the order its fds are handed over.
+fn survivors_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("survivors.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSession {
+    id: SessionId,
+    saved: crate::session::Saved,
+}
+
+/// Writes the survivors' state, then queues their fds for the program the restart `exec`s. The file appears only
+/// once the fds are queued: the started host reads fd 0 only when it finds the file.
+#[cfg(unix)]
+fn hand_over(state_dir: &Path, survivors: Vec<(SessionId, Survivor)>) -> std::io::Result<()> {
+    use std::os::fd::AsFd as _;
+    let mut saved = Vec::with_capacity(survivors.len());
+    let mut fds = Vec::with_capacity(survivors.len());
+    for (id, survivor) in survivors {
+        saved.push(SavedSession { id, saved: survivor.saved });
+        fds.push(survivor.fds);
+    }
+    let path = survivors_path(state_dir);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
+    let borrowed: Vec<_> = fds.iter().flat_map(|f| f.iter().map(|fd| fd.as_fd())).collect();
+    if let Err(e) = crate::handover::give(&borrowed) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, &path)
+}
+
+#[cfg(not(unix))]
+fn hand_over(_: &Path, _: Vec<(SessionId, Survivor)>) -> std::io::Result<()> {
     Ok(())
+}
+
+/// The sessions whose `claude` the host before this `exec` handed over. Read once: the file is removed, so a later
+/// start (a crash, a reboot) does not look for fds that are gone.
+#[cfg(unix)]
+fn take_survivors(state_dir: &Path) -> HashMap<SessionId, Survivor> {
+    let path = survivors_path(state_dir);
+    let Ok(text) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    let _ = std::fs::remove_file(&path);
+    let saved: Vec<SavedSession> = match serde_json::from_slice(&text) {
+        Ok(saved) => saved,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read the sessions the restart kept running");
+            return HashMap::new();
+        }
+    };
+    let fds = match crate::handover::take() {
+        Ok(fds) => fds,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot take over the claude processes the restart kept running");
+            return HashMap::new();
+        }
+    };
+    if fds.len() != saved.len() * 3 {
+        tracing::error!(fds = fds.len(), sessions = saved.len(), "the handed-over files do not match the sessions");
+        return HashMap::new();
+    }
+    let mut fds = fds.into_iter();
+    let mut out = HashMap::new();
+    for s in saved {
+        if let (Some(stdin), Some(stdout), Some(stderr)) = (fds.next(), fds.next(), fds.next()) {
+            out.insert(s.id, Survivor { saved: s.saved, fds: [stdin, stdout, stderr] });
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn take_survivors(_: &Path) -> HashMap<SessionId, Survivor> {
+    HashMap::new()
 }
 
 #[cfg(not(windows))]
@@ -245,14 +382,30 @@ async fn stop_signal() -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn error(code: ErrorCode, message: impl Into<String>) -> Response {
-    Response::Error {
+/// A refused request, answered as `Response::Error`. Kept apart from `Response` so an `Err` stays small.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    code: ErrorCode,
+    message: String,
+}
+
+impl From<Refusal> for Response {
+    fn from(r: Refusal) -> Self {
+        Response::Error {
+            code: r.code,
+            message: r.message,
+        }
+    }
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> Refusal {
+    Refusal {
         code,
         message: message.into(),
     }
 }
 
-fn store_error(e: &StoreError) -> Response {
+fn store_error(e: &StoreError) -> Refusal {
     let code = match e {
         StoreError::InvalidPath { .. } => ErrorCode::InvalidPath,
         // Clients older than files know no code of their own for a bad attachment.
@@ -263,7 +416,7 @@ fn store_error(e: &StoreError) -> Response {
     error(code, e.to_string())
 }
 
-fn session_error(e: &SessionError) -> Response {
+fn session_error(e: &SessionError) -> Refusal {
     match e {
         SessionError::NoSuchRequest(_)
         | SessionError::WrongKind(..)
@@ -272,23 +425,65 @@ fn session_error(e: &SessionError) -> Response {
             error(ErrorCode::InvalidImage, e.to_string())
         }
         SessionError::Store(s) => store_error(s),
-        SessionError::Account(_) => error(ErrorCode::Forbidden, e.to_string()),
+        SessionError::Account(_) | SessionError::Busy => error(ErrorCode::Forbidden, e.to_string()),
         SessionError::Claude(_) | SessionError::Closed => error(ErrorCode::Internal, e.to_string()),
     }
 }
 
 fn done(r: Result<(), SessionError>) -> Response {
-    r.map_or_else(|e| session_error(&e), |()| Response::Ok)
+    r.map_or_else(|e| session_error(&e).into(), |()| Response::Ok)
 }
 
 impl Daemon {
+    /// Detaches every session's running `claude`, together, for a restart that keeps them running.
+    #[cfg(unix)]
+    async fn detach_all(&self) -> Vec<(SessionId, Survivor)> {
+        let handles: Vec<(SessionId, SessionHandle)> = self
+            .sessions()
+            .iter()
+            .map(|(id, h)| (id.clone(), h.clone()))
+            .collect();
+        futures_util::future::join_all(
+            handles
+                .iter()
+                .map(|(id, h)| async move { h.detach().await.map(|s| (id.clone(), s)) }),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    #[cfg(not(unix))]
+    async fn detach_all(&self) -> Vec<(SessionId, Survivor)> {
+        vec![]
+    }
+
+    /// Sessions running a turn or waiting for an answer: a stop cuts them off.
+    async fn busy_sessions(&self) -> Vec<SessionId> {
+        let handles: Vec<(SessionId, SessionHandle)> = self
+            .sessions()
+            .iter()
+            .map(|(id, h)| (id.clone(), h.clone()))
+            .collect();
+        let mut busy = Vec::new();
+        for (id, h) in handles {
+            if let Ok((SessionStatus::Running | SessionStatus::WaitingForUser, _)) =
+                h.status().await
+            {
+                busy.push(id);
+            }
+        }
+        busy
+    }
+
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionHandle>> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn handle(&self, id: &SessionId) -> Result<SessionHandle, Response> {
+    fn handle(&self, id: &SessionId) -> Result<SessionHandle, Refusal> {
         self.sessions()
             .get(id)
             .cloned()
@@ -346,19 +541,20 @@ impl Daemon {
         &self.watches
     }
 
-    /// Queues a delivered prompt. When the session was idle, answers once its status has moved
-    /// (the turn started, or failed to), so a status read right after `send` never sees the idle
-    /// state from before the message. A busy session answers at once.
+    /// Takes a delivered prompt in as `priority` says. When the session was idle, answers once its
+    /// status has moved (the turn started, or failed to), so a status read right after `send` never
+    /// sees the idle state from before the message. A busy session answers at once.
     async fn deliver(
         &self,
         session: &SessionId,
         prompt: String,
         files: Vec<cove_proto::FileInput>,
-    ) -> Result<Response, Response> {
+        priority: cove_proto::Priority,
+    ) -> Result<Response, Refusal> {
         let handle = self.handle(session)?;
         let mut pushes = self.ctx.pushes.subscribe();
         handle
-            .prompt(prompt, vec![], files)
+            .send(prompt, vec![], files, priority)
             .await
             .map_err(|e| session_error(&e))?;
         let moved = async {
@@ -395,7 +591,7 @@ impl Daemon {
                 return;
             }
             let Some(daemon) = me.upgrade() else { return };
-            match serve(daemon.clone(), Some(waiting), None).await {
+            match serve(daemon.clone(), vec![Endpoint::Tailnet(waiting)]).await {
                 Ok(server) => daemon.tailnet.lock().await.server = Some(server),
                 Err(e) => tracing::error!(error = %e, "tailnet listener failed"),
             }
@@ -475,13 +671,14 @@ impl Daemon {
             return error(
                 ErrorCode::Forbidden,
                 "the tailnet is off (cove-host run --no-tailnet)",
-            );
+            )
+            .into();
         }
         let state = self.node_state().await;
         if let (NodeAuth::NeedsLogin, Some(key)) = (state.state, auth_key) {
             self.stop_tailnet().await;
             if let Err(e) = self.start_tailnet(Some(key)).await {
-                return error(ErrorCode::Internal, e.to_string());
+                return error(ErrorCode::Internal, e.to_string()).into();
             }
             return Response::Node {
                 node: self.node_state().await,
@@ -495,16 +692,17 @@ impl Daemon {
             return error(
                 ErrorCode::Forbidden,
                 "the tailnet is off (cove-host run --no-tailnet)",
-            );
+            )
+            .into();
         }
         self.stop_tailnet().await;
         if let Err(e) = std::fs::remove_file(Node::key_file(&self.state_dir))
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            return error(ErrorCode::Internal, e.to_string());
+            return error(ErrorCode::Internal, e.to_string()).into();
         }
         if let Err(e) = self.start_tailnet(None).await {
-            return error(ErrorCode::Internal, e.to_string());
+            return error(ErrorCode::Internal, e.to_string()).into();
         }
         Response::Node {
             node: self.node_state().await,
@@ -522,7 +720,8 @@ impl Daemon {
             return error(
                 ErrorCode::Forbidden,
                 "a turn is running in this project; stop it first",
-            );
+            )
+            .into();
         }
         for r in &records {
             let handle = self.sessions().remove(&r.info.id);
@@ -532,7 +731,7 @@ impl Daemon {
         }
         match self.ctx.store().delete_project(project) {
             Ok(()) => Response::Ok,
-            Err(e) => store_error(&e),
+            Err(e) => store_error(&e).into(),
         }
     }
 
@@ -540,7 +739,7 @@ impl Daemon {
         &self,
         caller: &Caller,
         req: Request,
-    ) -> Result<Response, Response> {
+    ) -> Result<Response, Refusal> {
         let by = caller.name();
         Ok(match req {
             Request::Hello { .. } => Response::Ok,
@@ -635,18 +834,82 @@ impl Daemon {
                 mode,
                 model,
                 effort,
+                parent: None,
             } => {
                 let record = self
                     .ctx
                     .store()
-                    .create_session(&project, title, mode, model, effort)
+                    .create_session(&project, title, mode, model, effort, None, None)
                     .map_err(|e| store_error(&e))?;
                 let log = EventLog::open(&self.state_dir, &record.info.id)
                     .map_err(|e| store_error(&e))?;
                 let info = record.info.clone();
                 self.sessions().insert(
                     info.id.clone(),
-                    SessionHandle::spawn(self.ctx.clone(), record, log),
+                    SessionHandle::spawn(self.ctx.clone(), record, log, None),
+                );
+                self.push(ControlPush::SessionsChanged { project });
+                Response::Session { session: info }
+            }
+            Request::CreateSession {
+                title,
+                mode,
+                model,
+                effort,
+                parent: Some(child),
+                ..
+            } => {
+                let parent = self
+                    .ctx
+                    .store()
+                    .session(&child.session)
+                    .ok_or_else(|| error(ErrorCode::NotFound, format!("session {} not found", child.session)))?;
+                let Some(claude_session) = parent.claude_session_id.clone() else {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "this session has no conversation to fork yet",
+                    ));
+                };
+                let point = crate::children::fork_point(
+                    &self.state_dir,
+                    &child.session,
+                    child.at,
+                    &claude_session,
+                )
+                .map_err(|e| store_error(&e))?;
+                let project = parent.info.project_id.clone();
+                let link = Parent {
+                    session: child.session.clone(),
+                    at: point.at,
+                    kind: child.kind,
+                };
+                // A child left on the default mode runs in its parent's.
+                let mode = if mode == PermissionMode::Default { parent.info.mode } else { mode };
+                let record = self
+                    .ctx
+                    .store()
+                    .create_session(
+                        &project,
+                        title,
+                        mode,
+                        model.or(parent.info.model),
+                        effort.or(parent.info.effort),
+                        Some(link.clone()),
+                        Some(point.start),
+                    )
+                    .map_err(|e| store_error(&e))?;
+                let mut log = EventLog::open(&self.state_dir, &record.info.id)
+                    .map_err(|e| store_error(&e))?;
+                log.append(EventKind::ForkedFrom {
+                    session: link.session,
+                    at: link.at,
+                    kind: link.kind,
+                })
+                .map_err(|e| store_error(&e))?;
+                let info = record.info.clone();
+                self.sessions().insert(
+                    info.id.clone(),
+                    SessionHandle::spawn(self.ctx.clone(), record, log, None),
                 );
                 self.push(ControlPush::SessionsChanged { project });
                 Response::Session { session: info }
@@ -668,24 +931,83 @@ impl Daemon {
                 }
             }
             Request::ArchiveSession { session, archived } => {
-                done(self.handle(&session)?.archive(archived).await)
+                self.handle(&session)?;
+                // A session's children (forks and side chats) are archived and restored with it.
+                let family = self.ctx.store().family(&session);
+                let mut result = Ok(());
+                for id in family {
+                    if let Ok(handle) = self.handle(&id) {
+                        result = result.and(handle.archive(archived).await);
+                    }
+                }
+                done(result)
             }
             Request::DeleteSession { session } => {
-                let handle = self.handle(&session)?;
-                handle.shutdown().await;
-                self.sessions().remove(&session);
+                self.handle(&session)?;
                 let project = self
                     .ctx
                     .store()
                     .session(&session)
                     .map(|r| r.info.project_id);
-                self.ctx
-                    .store()
-                    .delete_session(&session)
-                    .map_err(|e| store_error(&e))?;
+                // Children go first, then the session: none is left pointing at a parent that is gone.
+                let family = self.ctx.store().family(&session);
+                for id in family {
+                    let handle = self.sessions().remove(&id);
+                    if let Some(handle) = handle {
+                        handle.shutdown().await;
+                    }
+                    self.ctx
+                        .store()
+                        .delete_session(&id)
+                        .map_err(|e| store_error(&e))?;
+                }
                 if let Some(project) = project {
                     self.push(ControlPush::SessionsChanged { project });
                 }
+                Response::Ok
+            }
+            Request::MoveToSidebar { session } => {
+                let record = self
+                    .ctx
+                    .store()
+                    .session(&session)
+                    .ok_or_else(|| error(ErrorCode::NotFound, format!("session {session} not found")))?;
+                let Some(parent) = record.info.parent.clone().filter(|p| p.kind == ChildKind::Fork) else {
+                    return Err(error(ErrorCode::Forbidden, "only a fork can move to the sidebar"));
+                };
+                let record_project = record.info.project_id.clone();
+                if record.info.status == SessionStatus::Running {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "the fork is working; move it once its turn ends",
+                    ));
+                }
+                // The log is rewritten under the session, so its actor stops first and a fresh one reads the result.
+                let handle = self.sessions().remove(&session);
+                if let Some(handle) = handle {
+                    handle.shutdown().await;
+                }
+                let moved = crate::children::take_parent_history(
+                    &self.state_dir,
+                    &parent.session,
+                    parent.at,
+                    &session,
+                )
+                .and_then(|()| {
+                    self.ctx
+                        .store()
+                        .update_session(&session, |r| r.info.parent = None)
+                });
+                let record = self.ctx.store().session(&session);
+                if let Some(record) = record {
+                    let log = EventLog::open(&self.state_dir, &session).map_err(|e| store_error(&e))?;
+                    self.sessions()
+                        .insert(session.clone(), SessionHandle::spawn(self.ctx.clone(), record, log, None));
+                }
+                moved.map_err(|e| store_error(&e))?;
+                self.push(ControlPush::SessionsChanged {
+                    project: record_project,
+                });
                 Response::Ok
             }
             Request::Attach { session, .. } => done(self.handle(&session)?.announce_live().await),
@@ -740,12 +1062,38 @@ impl Daemon {
                         })?
                         .path
                 };
-                let (media_type, bytes) =
-                    crate::images::read_file(std::path::Path::new(&project), &path)
-                        .map_err(|e| store_error(&e))?;
-                Response::Image {
-                    media_type,
-                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                match crate::folders::locate(std::path::Path::new(&project), &path).await {
+                    Err(paths) => Response::Named { paths },
+                    Ok(path) => {
+                        let (media_type, bytes) =
+                            crate::images::read_file(std::path::Path::new(&project), &path)
+                                .map_err(|e| store_error(&e))?;
+                        Response::Image {
+                            media_type,
+                            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                        }
+                    }
+                }
+            }
+            Request::ReadFile { session, path } => {
+                let project = {
+                    let store = self.ctx.store();
+                    store
+                        .session(&session)
+                        .and_then(|r| store.project(&r.info.project_id))
+                        .ok_or_else(|| {
+                            error(ErrorCode::NotFound, format!("session {session} not found"))
+                        })?
+                        .path
+                };
+                match crate::folders::locate(std::path::Path::new(&project), &path).await {
+                    Err(paths) => Response::Named { paths },
+                    Ok(path) => {
+                        let (text, truncated) =
+                            crate::text_file::read(std::path::Path::new(&project), &path)
+                                .map_err(|e| store_error(&e))?;
+                        Response::Text { text, truncated }
+                    }
                 }
             }
             Request::Prompt {
@@ -760,6 +1108,7 @@ impl Daemon {
                 from,
                 text,
                 files,
+                priority,
             } => {
                 if !crate::deliver::allowed(caller, &from) {
                     return Err(error(
@@ -768,7 +1117,7 @@ impl Daemon {
                     ));
                 }
                 let prompt = crate::deliver::prompt_text(&from, &text);
-                self.deliver(&session, prompt, files).await?
+                self.deliver(&session, prompt, files, priority).await?
             }
             Request::StopTask { session, task_id } => {
                 done(self.handle(&session)?.stop_task(task_id).await)
@@ -878,10 +1227,7 @@ impl Daemon {
                             }
                             None => Vec::new(),
                         };
-                        SessionProcesses {
-                            cli_version: cli.version,
-                            processes,
-                        }
+                        SessionProcesses { processes }
                     }
                     None => SessionProcesses::default(),
                 };
@@ -903,6 +1249,73 @@ impl Daemon {
                 ));
             }
             Request::RestartCli { session } => done(self.handle(&session)?.restart_cli().await),
+            Request::Recap { session, owner } => done(self.handle(&session)?.recap(owner).await),
+            Request::RestartHost { notify, fresh } => {
+                if let Some(to) = &notify
+                    && !crate::deliver::allowed(caller, to)
+                {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        format!("{by} may not ask to notify {to}"),
+                    ));
+                }
+                // A program that cannot start would leave no host behind the restart.
+                tokio::task::spawn_blocking(crate::restart::check_program)
+                    .await
+                    .map_err(|e| {
+                        error(
+                            ErrorCode::Internal,
+                            format!("cannot check the program: {e}"),
+                        )
+                    })?
+                    .map_err(|e| error(ErrorCode::Internal, e))?;
+                self.restart
+                    .send_replace(Some(crate::restart::Asked { notify, fresh }));
+                Response::Ok
+            }
+            Request::KillProcess { session, pid } => {
+                let cli = self
+                    .handle(&session)?
+                    .cli_process()
+                    .await
+                    .map_err(|e| session_error(&e))?
+                    .and_then(|c| c.pid);
+                let Some(cli) = cli else {
+                    return Err(error(ErrorCode::NotFound, "no CLI runs for this session"));
+                };
+                if pid == cli {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "this is the session's CLI; restart it instead",
+                    ));
+                }
+                let sampler = self.processes.clone();
+                let scan = Arc::clone(&self.ctx.procscan);
+                let gone = tokio::task::spawn_blocking(move || {
+                    // Only a process under this session's CLI: the client names a pid, the host decides.
+                    if !sampler.tree(cli).iter().any(|p| p.pid == pid) {
+                        return None;
+                    }
+                    Some(scan.end(pid))
+                })
+                .await
+                .map_err(|e| error(ErrorCode::Internal, format!("cannot end the process: {e}")))?;
+                match gone {
+                    None => {
+                        return Err(error(
+                            ErrorCode::NotFound,
+                            format!("process {pid} is not under this session's CLI"),
+                        ));
+                    }
+                    Some(false) => {
+                        return Err(error(
+                            ErrorCode::Internal,
+                            format!("process {pid} did not end"),
+                        ));
+                    }
+                    Some(true) => Response::Ok,
+                }
+            }
             Request::ListFolders { path } => {
                 let home = crate::folders::home_dir();
                 crate::folders::list(path.as_deref(), &home)
@@ -920,7 +1333,9 @@ impl Daemon {
 #[async_trait]
 impl Handler for Daemon {
     async fn call(&self, caller: &Caller, req: Request) -> Response {
-        self.dispatch(caller, req).await.unwrap_or_else(|e| e)
+        self.dispatch(caller, req)
+            .await
+            .unwrap_or_else(Response::from)
     }
 
     async fn open_events(

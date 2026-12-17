@@ -1,15 +1,19 @@
 //! The right side of a session, VS Code style: a bar of icons on the window's edge (the session's details, its
-//! context window, its background tasks, its processes, then one icon per background agent the user opened)
-//! that opens the panel beside the chat on one of them.
+//! context window, its background tasks, its processes, then one icon per background agent and per fork or side
+//! chat the user opened, and a button that starts a new one) that opens the panel beside the chat on one of them.
 use std::collections::BTreeMap;
 
+use cove_proto::{ChildKind, SessionId, SessionInfo, SessionStatus};
 use gui::component::dynamic_view;
 use gui::prelude::*;
 use gui::{Color, Element, Icon, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, button, theme, tooltip};
+use shadcn::{
+    ButtonSize, ButtonVariant, MenuItem, button, dropdown_menu, dropdown_menu_content,
+    dropdown_menu_item, dropdown_menu_trigger, theme, tooltip,
+};
 
 use crate::agent_pane;
-use crate::app::{App, Pane, column, row, title_row_height};
+use crate::app::{App, Pane, State, column, find_session, new_child, row, title_row_height};
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,14 +24,28 @@ pub(crate) enum SideTab {
     Processes,
     /// The background agent launched by this `Agent`/`Task` tool call.
     Agent(String),
+    /// A file on the session's host that a reply cites, by its path.
+    File(String),
+    /// A fork or side chat of the session.
+    Child(SessionId),
 }
 
 /// The four views the bar always offers, in its order: icon, devtools name, label.
 const FIXED: [(SideTab, Icon, &str, &str); 4] = [
     (SideTab::Details, Icon::Info, "side-details", "Details"),
     (SideTab::Context, Icon::PieChart, "side-context", "Context"),
-    (SideTab::Tasks, Icon::Layers, "side-tasks", "Background tasks"),
-    (SideTab::Processes, Icon::Activity, "side-processes", "Processes"),
+    (
+        SideTab::Tasks,
+        Icon::Layers,
+        "side-tasks",
+        "Background tasks",
+    ),
+    (
+        SideTab::Processes,
+        Icon::Activity,
+        "side-processes",
+        "Processes",
+    ),
 ];
 
 /// A session, as the pane names it: its host and id.
@@ -42,6 +60,8 @@ pub(crate) struct SideTabs {
     /// The view of a session without one of its own: the last fixed view chosen, `None` after the panel closed.
     fallback: Option<SideTab>,
     agents: BTreeMap<SessionKey, Vec<String>>,
+    /// The forks and side chats on each session's bar, in the order they were opened.
+    children: BTreeMap<SessionKey, Vec<SessionId>>,
 }
 
 impl Default for SideTabs {
@@ -51,6 +71,7 @@ impl Default for SideTabs {
             views: BTreeMap::new(),
             fallback: Some(SideTab::Details),
             agents: BTreeMap::new(),
+            children: BTreeMap::new(),
         }
     }
 }
@@ -71,10 +92,20 @@ impl SideTabs {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The forks and side chats on `session`'s bar, in the order they were opened.
+    pub(crate) fn children(&self, session: Option<&SessionKey>) -> &[SessionId] {
+        session
+            .and_then(|k| self.children.get(k))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Shows `view` (`None`: closes the panel) in `session`; a fixed view or a closed panel also becomes what a
     /// session without a view of its own shows.
     fn set(&mut self, session: Option<&SessionKey>, view: Option<SideTab>) {
-        if !matches!(view, Some(SideTab::Agent(_))) {
+        if !matches!(
+            view,
+            Some(SideTab::Agent(_) | SideTab::File(_) | SideTab::Child(_))
+        ) {
             self.fallback = view.clone();
         }
         if let Some(k) = session {
@@ -84,11 +115,20 @@ impl SideTabs {
 
     /// Opens the panel on `tab` in `session`, adding an agent to the session's bar unless it is there already.
     pub(crate) fn open(&mut self, session: Option<&SessionKey>, tab: SideTab) {
-        if let (Some(k), SideTab::Agent(id)) = (session, &tab) {
-            let agents = self.agents.entry(k.clone()).or_default();
-            if !agents.contains(id) {
-                agents.push(id.clone());
+        match (session, &tab) {
+            (Some(k), SideTab::Agent(id)) => {
+                let agents = self.agents.entry(k.clone()).or_default();
+                if !agents.contains(id) {
+                    agents.push(id.clone());
+                }
             }
+            (Some(k), SideTab::Child(id)) => {
+                let children = self.children.entry(k.clone()).or_default();
+                if !children.contains(id) {
+                    children.push(id.clone());
+                }
+            }
+            _ => {}
         }
         self.set(session, Some(tab));
     }
@@ -111,6 +151,48 @@ impl SideTabs {
             self.set(session, None);
         }
     }
+
+    /// Takes the fork or side chat `id` off `session`'s bar, closing the panel if it showed it.
+    pub(crate) fn remove_child(&mut self, session: Option<&SessionKey>, id: &SessionId) {
+        if let Some(children) = session.and_then(|k| self.children.get_mut(k)) {
+            children.retain(|c| c != id);
+        }
+        if matches!(self.shown(session), Some(SideTab::Child(c)) if c == id) {
+            self.set(session, None);
+        }
+    }
+}
+
+/// `pane`'s session's children (forks and side chats) as its host lists them, oldest first. Tracks `hosts`.
+fn children_of(s: State, pane: Pane) -> Vec<SessionInfo> {
+    let Some((host, parent)) = pane.open.get() else {
+        return Vec::new();
+    };
+    let mut all: Vec<SessionInfo> = s.hosts.with(|hs| {
+        hs.iter()
+            .filter(|h| h.name == host)
+            .flat_map(|h| h.projects.iter())
+            .flat_map(|p| p.sessions.iter())
+            .filter(|x| x.parent.as_ref().is_some_and(|p| p.session == parent) && !x.archived)
+            .cloned()
+            .collect()
+    });
+    all.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    all
+}
+
+/// Child session `id` of `pane`'s host, as its host lists it. Tracks `hosts`.
+pub(crate) fn child_info(s: State, pane: Pane, id: &SessionId) -> Option<SessionInfo> {
+    let (host, _) = pane.open.get()?;
+    s.hosts.with(|hs| find_session(hs, &host, id)).map(|(x, _)| x)
+}
+
+/// The icon a child of `kind` shows on the bar.
+fn child_icon(kind: Option<ChildKind>) -> Icon {
+    match kind {
+        Some(ChildKind::Fork) => Icon::GitBranch,
+        _ => Icon::MessageCircleDashed,
+    }
 }
 
 /// Opens the agent of tool call `tool_id` in the panel, adding it to the open session's bar.
@@ -126,10 +208,11 @@ pub(crate) fn shown(pane: Pane) -> Option<SideTab> {
     pane.side.with(|s| s.shown(session.as_ref()).cloned())
 }
 
-/// The bar on the window's right edge: the four fixed views, then the agents the user opened, a blue dot on
-/// those still running.
-pub(crate) fn rail(pane: Pane) -> Element {
+/// The bar on the window's right edge: the four fixed views, then the agents, forks and side chats the user
+/// opened, a blue dot on those still running, then the button that starts a fork or side chat.
+pub(crate) fn rail(app: App, pane: Pane) -> Element {
     let t = theme();
+    let st = app.s;
     column(6.0)
         .named("side-rail")
         .width(44.0)
@@ -150,10 +233,23 @@ pub(crate) fn rail(pane: Pane) -> Element {
                         .iter()
                         .map(|id| (id.clone(), agent_pane::running_task(pane, id).is_some()))
                         .collect();
-                    (s.shown(session.as_ref()).cloned(), agents)
+                    let children: Vec<(SessionId, Icon, bool)> = s
+                        .children(session.as_ref())
+                        .iter()
+                        .filter_map(|id| child_info(st, pane, id))
+                        .map(|x| {
+                            let kind = x.parent.as_ref().map(|p| p.kind);
+                            (x.id, child_icon(kind), x.status == SessionStatus::Running)
+                        })
+                        .collect();
+                    (s.shown(session.as_ref()).cloned(), agents, children)
                 })
             },
-            move |(shown, agents): &(Option<SideTab>, Vec<(String, bool)>)| {
+            move |(shown, agents, children): &(
+                Option<SideTab>,
+                Vec<(String, bool)>,
+                Vec<(SessionId, Icon, bool)>,
+            )| {
                 let on = |tab: &SideTab| shown.as_ref() == Some(tab);
                 column(6.0)
                     .align_items(Align::Center)
@@ -167,18 +263,101 @@ pub(crate) fn rail(pane: Pane) -> Element {
                             .margin_y(2.0)
                             .background(t.border)
                     }))
+                    .children(children.iter().map(|(id, ic, running)| {
+                        let tab = SideTab::Child(id.clone());
+                        let tip = {
+                            let id = id.clone();
+                            text_bound(move || {
+                                child_info(st, pane, &id).map(|x| x.title).unwrap_or_default()
+                            })
+                            .max_width(260.0)
+                        };
+                        rail_icon(pane, tab.clone(), *ic, "side-child", on(&tab), *running, tip)
+                    }))
                     .children(agents.iter().map(|(id, running)| {
                         let tab = SideTab::Agent(id.clone());
                         let tip = {
                             let id = id.clone();
                             text_bound(move || agent_pane::title(pane, &id)).max_width(260.0)
                         };
-                        rail_icon(pane, tab.clone(), Icon::Bot, "side-agent", on(&tab), *running, tip)
+                        rail_icon(
+                            pane,
+                            tab.clone(),
+                            Icon::Bot,
+                            "side-agent",
+                            on(&tab),
+                            *running,
+                            tip,
+                        )
                     }))
                     .into_element()
             },
         ))
+        .child(new_child_menu(app, pane))
         .into_element()
+}
+
+/// The bar's + button: starts a side chat or a fork of the session from its latest point, or reopens one of its
+/// children that is not on the bar.
+fn new_child_menu(app: App, pane: Pane) -> Element {
+    let st = app.s;
+    let (side_app, fork_app) = (app.clone(), app);
+    dropdown_menu()
+        .child(dropdown_menu_trigger(
+            div()
+                .named("side-new-child")
+                .width(32.0)
+                .height(32.0)
+                .radius(8.0)
+                .display(Display::Flex)
+                .align_items(Align::Center)
+                .justify_content(Justify::Center)
+                .cursor(Cursor::Pointer)
+                .aria_label("New side chat or fork")
+                .child(icon(Icon::Plus).size(16.0).text_color(theme().muted_foreground)),
+        ))
+        .child(
+            dropdown_menu_content()
+                .child(
+                    dropdown_menu_item("New side chat", MenuItem::default())
+                        .on_select(move |_| new_child(&side_app, pane, ChildKind::SideChat, None))
+                        .child("New side chat  ⌘;"),
+                )
+                .child(
+                    dropdown_menu_item("New fork", MenuItem::default())
+                        .on_select(move |_| new_child(&fork_app, pane, ChildKind::Fork, None))
+                        .child("New fork"),
+                )
+                .child(dynamic_view(
+                    move || {
+                        let session = pane.open.get();
+                        let on_bar = pane.side.with(|s| s.children(session.as_ref()).to_vec());
+                        children_of(st, pane)
+                            .into_iter()
+                            .filter(|x| !on_bar.contains(&x.id))
+                            .map(|x| (x.id, x.title))
+                            .collect::<Vec<_>>()
+                    },
+                    move |closed: &Vec<(SessionId, String)>| {
+                        column(0.0)
+                            .children(closed.iter().map(|(id, title)| {
+                                let id = id.clone();
+                                dropdown_menu_item(title.as_str(), MenuItem::default())
+                                    .on_select(move |_| open_child(pane, id.clone()))
+                                    .child(title.clone())
+                            }))
+                            .into_element()
+                    },
+                )),
+        )
+        .into_element()
+}
+
+/// Opens fork or side chat `id` of the open session in the panel, adding it to the session's bar.
+pub(crate) fn open_child(pane: Pane, id: SessionId) {
+    let session = pane.open.get_untracked();
+    pane.side
+        .update(|s| s.open(session.as_ref(), SideTab::Child(id)));
 }
 
 /// One icon of the bar, highlighted while the panel shows its view; a click opens or closes it.
@@ -216,9 +395,14 @@ fn rail_icon(
             .background(if on { t.muted } else { Color::TRANSPARENT })
             .on_click(move |_| {
                 let session = pane.open.get_untracked();
-                pane.side.update(|s| s.toggle(session.as_ref(), tab.clone()));
+                pane.side
+                    .update(|s| s.toggle(session.as_ref(), tab.clone()));
             })
-            .child(icon(ic).size(16.0).text_color(if on { t.foreground } else { t.muted_foreground }))
+            .child(icon(ic).size(16.0).text_color(if on {
+                t.foreground
+            } else {
+                t.muted_foreground
+            }))
             .children(dot),
         tip,
     )
@@ -230,6 +414,8 @@ fn rail_icon(
 /// agent's top row has an X that takes it off the bar.
 pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
     let t = theme();
+    let heading_app = app.clone();
+    let st = app.s;
     let heading = row(8.0)
         .named("side-heading")
         .window_drag(true)
@@ -242,6 +428,10 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
         .child(
             text_bound(move || match shown(pane) {
                 Some(SideTab::Agent(id)) => agent_pane::title(pane, &id),
+                Some(SideTab::Child(id)) => child_info(st, pane, &id)
+                    .map(|x| x.title)
+                    .unwrap_or_default(),
+                Some(SideTab::File(path)) => path,
                 Some(tab) => FIXED
                     .iter()
                     .find(|(f, ..)| *f == tab)
@@ -257,11 +447,12 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
         )
         .child(dynamic_view(
             move || match shown(pane) {
-                Some(SideTab::Agent(id)) => Some(id),
+                tab @ Some(SideTab::Agent(_) | SideTab::File(_) | SideTab::Child(_)) => tab,
                 _ => None,
             },
-            move |agent: &Option<String>| match agent {
-                Some(id) => {
+            move |tab: &Option<SideTab>| match tab {
+                Some(SideTab::Child(id)) => crate::child_pane::heading_actions(&heading_app, pane, id),
+                Some(SideTab::Agent(id)) => {
                     let id = id.clone();
                     tooltip(
                         button(ButtonVariant::Ghost, ButtonSize::IconSm)
@@ -276,7 +467,19 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
                     )
                     .into_element()
                 }
-                None => Element::Empty,
+                Some(file @ SideTab::File(_)) => {
+                    let file = file.clone();
+                    button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                        .named("side-close-file")
+                        .aria_label("Close")
+                        .child(icon(Icon::X).size(14.0))
+                        .on_click(move |_| {
+                            let session = pane.open.get_untracked();
+                            pane.side.update(|s| s.toggle(session.as_ref(), file.clone()));
+                        })
+                        .into_element()
+                }
+                _ => Element::Empty,
             },
         ));
     column(0.0)
@@ -295,15 +498,21 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
                         Some(SideTab::Agent(id)) => {
                             agent_pane::agent_pane(app.clone(), pane, id.clone())
                         }
+                        Some(SideTab::Child(id)) => {
+                            crate::child_pane::child_pane(app.clone(), pane, id.clone())
+                        }
                         Some(SideTab::Details) => {
                             scrolled(crate::session_details::session_details(app.clone(), pane))
                         }
                         Some(SideTab::Context) => {
                             scrolled(crate::context_tab::context_tab(app.clone(), pane))
                         }
-                        Some(SideTab::Tasks) => scrolled(crate::tasks_tab::tasks_tab(pane)),
+                        Some(SideTab::Tasks) => scrolled(crate::tasks_tab::tasks_tab(app.clone(), pane)),
                         Some(SideTab::Processes) => {
                             scrolled(crate::processes_tab::processes_tab(app.clone(), pane))
+                        }
+                        Some(SideTab::File(path)) => {
+                            scrolled(crate::file_view::file_view(app.clone(), pane, path.clone()))
                         }
                         None => Element::Empty,
                     },
@@ -339,23 +548,51 @@ mod tests {
 
         s.toggle(Some(&a), SideTab::Context);
         s.toggle(Some(&b), SideTab::Tasks);
-        assert_eq!(s.shown(Some(&a)), Some(&SideTab::Context), "a keeps its view");
+        assert_eq!(
+            s.shown(Some(&a)),
+            Some(&SideTab::Context),
+            "a keeps its view"
+        );
         assert_eq!(s.shown(Some(&b)), Some(&SideTab::Tasks));
-        assert_eq!(s.shown(Some(&c)), Some(&SideTab::Tasks), "a new session: the view chosen last");
+        assert_eq!(
+            s.shown(Some(&c)),
+            Some(&SideTab::Tasks),
+            "a new session: the view chosen last"
+        );
 
         s.toggle(Some(&b), SideTab::Tasks);
-        assert_eq!(s.shown(Some(&b)), None, "a click on the shown view's icon closes the panel");
-        assert_eq!(s.shown(Some(&a)), Some(&SideTab::Context), "only in that session");
+        assert_eq!(
+            s.shown(Some(&b)),
+            None,
+            "a click on the shown view's icon closes the panel"
+        );
+        assert_eq!(
+            s.shown(Some(&a)),
+            Some(&SideTab::Context),
+            "only in that session"
+        );
 
         let agent = SideTab::Agent("t1".into());
         s.open(Some(&a), agent.clone());
         s.open(Some(&a), agent.clone());
-        assert_eq!(s.agents(Some(&a)), ["t1"], "an agent joins its session's bar once");
+        assert_eq!(
+            s.agents(Some(&a)),
+            ["t1"],
+            "an agent joins its session's bar once"
+        );
         assert!(s.agents(Some(&b)).is_empty());
-        assert_eq!(s.shown(Some(&c)), None, "an agent never becomes another session's view");
+        assert_eq!(
+            s.shown(Some(&c)),
+            None,
+            "an agent never becomes another session's view"
+        );
 
         s.remove_agent(Some(&a), "t1");
         assert!(s.agents(Some(&a)).is_empty());
-        assert_eq!(s.shown(Some(&a)), None, "removing the shown agent closes the panel");
+        assert_eq!(
+            s.shown(Some(&a)),
+            None,
+            "removing the shown agent closes the panel"
+        );
     }
 }

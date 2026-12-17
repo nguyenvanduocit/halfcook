@@ -12,7 +12,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use claude_code_agent::{SdkMcpServer, SdkTool, ToolDef, ToolResult};
-use cove_proto::{AgentAddr, PermissionMode, ProjectId, SessionId, SessionLink, SessionStatus};
+use cove_proto::{
+    AgentAddr, ChildKind, NewChild, PermissionMode, Priority, ProjectId, SessionId, SessionLink,
+    SessionStatus,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -159,20 +162,30 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "query_sessions",
-                "Sessions of every cove host (or of `hosts`), each with its address (<host>/<session>), project, title, status and creation time. Filters: `projects` (ids), `status`, `archived` (false: hide archived, the default; true: only archived; \"any\"), and `query` (a substring of the title or project name). Sorted by `sort` (created_at, title, status or host; default created_at) in `order` (default: newest first for created_at, asc otherwise). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
+                "Sessions of every cove host (or of `hosts`), each with its address (<host>/<session>), project, title, status, creation time and, on a child (fork or side chat), its `parent`. Lists top-level sessions; `parent` (a session address) lists that session's children instead. Filters: `projects` (ids), `status`, `archived` (false: hide archived, the default; true: only archived; \"any\"), and `query` (a substring of the title or project name). Sorted by `sort` (created_at, title, status or host; default created_at) in `order` (default: newest first for created_at, asc otherwise). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
                 json!({
                     "hosts": hosts,
                     "projects": { "type": "array", "items": { "type": "string" } },
                     "status": { "type": "array", "items": status },
                     "archived": { "oneOf": [{ "type": "boolean" }, { "type": "string", "enum": ["any"] }] },
                     "query": { "type": "string" },
+                    "parent": { "type": "string" },
                     "sort": { "type": "string", "enum": ["created_at", "title", "status", "host"] },
                     "order": order, "limit": limit, "cursor": cursor
                 }),
                 &[],
             ),
             |a, _, args| async move {
+                let parent = match args.get("parent") {
+                    Some(Value::String(_)) => Some(addr(&a, &args, "parent").await?),
+                    _ => None,
+                };
+                let hosts = match &parent {
+                    Some(p) => vec![p.host.clone()],
+                    None => opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(),
+                };
                 let q = SessionQuery {
+                    parent: parent.and_then(|p| p.session),
                     projects: opt::<Vec<String>>(&args, "projects")?
                         .unwrap_or_default()
                         .into_iter()
@@ -184,7 +197,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                     sort: opt(&args, "sort")?.unwrap_or_default(),
                     order: opt(&args, "order")?,
                 };
-                a.query_sessions(&opt::<Vec<String>>(&args, "hosts")?.unwrap_or_default(), &q, &page_request(&args)?).await
+                a.query_sessions(&hosts, &q, &page_request(&args)?).await
             },
         ))
         .tool(tool(
@@ -225,20 +238,40 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "create_session",
-                "Creates a session in a project of a host and returns its address.",
+                "Creates a session in a project of a host and returns its address. With `parent` (a session address) it creates a child of that session instead, on its host and in its project: both kinds have every tool and work in the parent's folder; `kind` \"side_chat\" (the default) always goes with its parent, \"fork\" can become a session of its own with `move_to_sidebar`. The child knows the parent's conversation up to `parent_at` (a seq from the parent's transcript; default its latest point), including a turn still running. Children are listed by `query_sessions` with `parent`.",
                 json!({
                     "host": host, "project": { "type": "string" }, "title": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["default", "accept_edits", "plan", "bypass_permissions"] }
+                    "mode": { "type": "string", "enum": ["default", "accept_edits", "plan", "bypass_permissions"] },
+                    "parent": { "type": "string" },
+                    "parent_at": { "type": "integer", "minimum": 1 },
+                    "kind": { "type": "string", "enum": ["side_chat", "fork"] }
                 }),
-                &["host", "project"],
+                &[],
             ),
             |a, _, args| async move {
-                let host: String = arg(&args, "host")?;
-                let project = ProjectId(arg(&args, "project")?);
                 let mode = opt::<PermissionMode>(&args, "mode")?.unwrap_or_default();
-                a.create_session(&host, project, opt(&args, "title")?, mode)
-                    .await
-                    .map(|addr| json!({ "address": addr.to_string() }))
+                let title = opt(&args, "title")?;
+                let created = match args.get("parent") {
+                    Some(Value::String(_)) => {
+                        let parent = addr(&a, &args, "parent").await?;
+                        let session = parent
+                            .session
+                            .clone()
+                            .ok_or_else(|| AgentError::BadInput("`parent` must name a session".into()))?;
+                        let child = NewChild {
+                            session,
+                            at: opt(&args, "parent_at")?,
+                            kind: opt(&args, "kind")?.unwrap_or(ChildKind::SideChat),
+                        };
+                        a.create_session(&parent.host, ProjectId(String::new()), title, mode, Some(child)).await
+                    }
+                    _ => {
+                        let host: String = arg(&args, "host")?;
+                        let project = ProjectId(arg(&args, "project")?);
+                        a.create_session(&host, project, title, mode, None).await
+                    }
+                };
+                created.map(|addr| json!({ "address": addr.to_string() }))
             },
         ))
         .tool(tool(
@@ -253,7 +286,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
-            def("archive_session", "Archives a session: `query_sessions` hides it unless asked. It can still be messaged and read.", json!({ "target": target }), &["target"]),
+            def("archive_session", "Archives a session and its children: `query_sessions` hides them unless asked. They can still be messaged and read.", json!({ "target": target }), &["target"]),
             |a, _, args| async move { a.archive_session(&addr(&a, &args, "target").await?, true).await.map(|()| json!({ "archived": true })) },
         ))
         .tool(tool(
@@ -265,17 +298,24 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
-            def("delete_session", "Stops a session and deletes it with its history.", json!({ "target": target }), &["target"]),
+            def("delete_session", "Stops a session and deletes it with its history, and its children (forks and side chats) with it.", json!({ "target": target }), &["target"]),
             |a, _, args| async move { a.delete_session(&addr(&a, &args, "target").await?).await.map(|()| json!({ "deleted": true })) },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("move_to_sidebar", "Makes a fork a session of its own: it gains its parent's conversation up to the fork point, is listed with the top-level sessions, and is no longer archived or deleted with its parent. Refused for a side chat, and while the fork's turn runs.", json!({ "target": target }), &["target"]),
+            |a, _, args| async move { a.move_to_sidebar(&addr(&a, &args, "target").await?).await.map(|()| json!({ "moved": true })) },
         ))
         .tool(tool(
             agents,
             me,
             def(
                 "send",
-                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`: at once if the session is idle, after its current turn otherwise. Returns only that it was accepted. With `watch`, you get notices as prompts (from your own host) until the session next has nothing running: when it finishes (with its last turn's text), ends with an error, waits for an answer, stops, or its host's connection drops and comes back.",
+                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`, at once if the session is idle. Into a running turn it goes as `priority` says: `later` (default) waits until the turn ends, `next` goes into the turn and Claude reads it at its next step, `now` aborts the turn and starts on the message (prompts already queued stay queued). Returns only that it was accepted. With `watch`, you get notices as prompts (from your own host) until the session next has nothing running: when it finishes (with its last turn's text), ends with an error, waits for an answer, stops, or its host's connection drops and comes back.",
                 json!({
                     "to": target, "text": { "type": "string" }, "watch": { "type": "boolean" },
+                    "priority": { "type": "string", "enum": ["later", "next", "now"], "description": "How the message enters a running turn; `later` when omitted" },
                     "files": { "type": "array", "items": { "type": "string" }, "description": "Paths on your host to attach (absolute or ~/), at most 12 MB in total. They arrive as paths the receiver can read." }
                 }),
                 &["to", "text"],
@@ -284,8 +324,9 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                 let to = addr(&a, &args, "to").await?;
                 let text: String = arg(&args, "text")?;
                 let watch = opt(&args, "watch")?.unwrap_or(false);
+                let priority = opt::<Priority>(&args, "priority")?.unwrap_or_default();
                 let files = read_attachments(&opt::<Vec<String>>(&args, "files")?.unwrap_or_default())?;
-                a.send(&me, &to, &text, &files, watch).await.map(|()| json!({ "accepted": true }))
+                a.send(&me, &to, &text, &files, priority, watch).await.map(|()| json!({ "accepted": true }))
             },
         ))
         .tool(tool(
@@ -307,6 +348,24 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
                 a.self_improve(&me, &text, opt(&args, "title")?, &files)
                     .await
                     .map(|addr| json!({ "address": addr.to_string() }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "restart_host",
+                "Restarts cove-host on `host` (this host when omitted), so a newly installed cove-host takes over. It runs its program again; every Claude process on it keeps running and its turn goes on (macOS, Linux), yours too when it is your host. `fresh: true` stops them instead, for a Claude Code that must start again (a new `claude` version, changed MCP config or environment); a host on Windows or one that predates this always stops them. Once it is back it sends you a message with the old and new pid and the program it now runs; every session it cut off mid-turn is told to continue. Returns as soon as the host accepted.",
+                json!({ "host": host, "fresh": { "type": "boolean", "description": "Stop every Claude process instead of keeping it running." } }),
+                &[],
+            ),
+            |a, me, args| async move {
+                let host = match opt::<String>(&args, "host")? {
+                    Some(h) => h,
+                    None => a.self_name().await?,
+                };
+                let fresh = opt::<bool>(&args, "fresh")?.unwrap_or(false);
+                a.restart_host(&me, &host, fresh).await.map(|()| json!({ "restarting": host }))
             },
         ))
         .tool(tool(

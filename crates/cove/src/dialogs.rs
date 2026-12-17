@@ -11,6 +11,7 @@ use shadcn::{ButtonSize, ButtonVariant, alert_dialog, button, dialog, input, the
 use crate::app::{App, Listing, State, column, mono, row, send};
 use crate::net::Cmd;
 use crate::present;
+use cove_proto::{Request, SessionStatus};
 
 /// The height of a folder row in a column and the gap and padding around rows, fixed so a column can scroll
 /// its selected row into view.
@@ -622,6 +623,48 @@ fn path_bar(app: App) -> Element {
         .border_color(theme().border)
         .child(crumbs)
         .into_element()
+}
+
+/// Asks before restarting the host `restarting` names: every Claude process on it stops, and the sessions it
+/// cuts off are told to continue once it is back.
+pub(crate) fn restart_host(app: App) -> Element {
+    let s = app.s;
+    dynamic_view(move || s.restarting.get(), move |h: &Option<String>| {
+        let Some(host) = h.clone() else { return div().into_element() };
+        let a = app.clone();
+        let busy = s.statuses.with(|m| {
+            m.iter()
+                .filter(|((h, _), st)| {
+                    *h == host && matches!(st, SessionStatus::Running | SessionStatus::WaitingForUser)
+                })
+                .count()
+        });
+        let cut = match busy {
+            0 => "No session is running on it now.".to_owned(),
+            1 => "The running session keeps going. A host on Windows, or one older than this app, cuts it off and tells it to continue once it is back.".to_owned(),
+            n => format!("The {n} running sessions keep going. A host on Windows, or one older than this app, cuts them off and tells each to continue once it is back."),
+        };
+        alert_dialog(format!("Restart {}?", crate::app::host_label(s, &host)), |p| {
+            p.named("restart-host-dialog")
+                .media(Icon::RotateCw)
+                .description(format!(
+                    "cove-host starts again, running the cove-host installed there now. {cut}"
+                ))
+                .footer(|f| {
+                    f.cancel("Cancel").action("Restart host", move |()| {
+                        crate::app::request(&a, host.clone(), Request::RestartHost { notify: None, fresh: false });
+                    })
+                })
+        })
+        .default_open(true)
+        .on_open_change(move |open: bool| {
+            if !open {
+                s.restarting.set(None);
+            }
+        })
+        .into_element()
+    })
+    .into_element()
 }
 
 /// Asks before deleting the project `deleting` names: its sessions and their history go with it.

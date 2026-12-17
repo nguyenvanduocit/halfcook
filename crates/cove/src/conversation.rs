@@ -5,14 +5,14 @@ use std::rc::Rc;
 use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
-use gui::{Callback, Div, Element, Icon, Signal, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, theme, toast};
+use gui::{Callback, Computed, Div, Element, Icon, Signal, div, icon, text, text_bound};
+use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, spinner, theme, toast};
 
 use crate::agent_pane::is_forward;
 use crate::app::{
-    App, HostView, Pane, State, Undelivered, column, default_host, fail, find_session, load_older,
-    new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode, status_color,
-    title_row_height,
+    App, HostView, Pane, Sending, State, Undelivered, column, default_host, fail, find_session, load_older,
+    new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
+    status_color, title_row_height,
 };
 use crate::attach_files;
 use crate::attach_images::{self, Attached};
@@ -32,9 +32,10 @@ use crate::view::Item;
 /// The start page under its title row, or the open session's chat with its title row and side panel; the side
 /// bar's icons on the window's edge while a session is open.
 pub(crate) fn page(app: App) -> Element {
-    let pane = app.s.pane;
+    let (s, pane) = (app.s, app.s.pane);
     row(0.0)
         .named("page")
+        .position(Position::Relative)
         .size(pct(100.0))
         .align_items(Align::Stretch)
         .child(
@@ -51,14 +52,68 @@ pub(crate) fn page(app: App) -> Element {
                             column(0.0)
                                 .size(pct(100.0))
                                 .child(title_row(app.s, pane))
-                                .child(div().flex_grow(1.0).min_height(0.0).child(home(app.clone())))
+                                .child(
+                                    div()
+                                        .flex_grow(1.0)
+                                        .min_height(0.0)
+                                        .child(home(app.clone())),
+                                )
                                 .into_element()
                         }
                     },
                 )),
         )
-        .child(show(move || pane.open.with(Option::is_some), move || rail(pane)))
+        .child(show(
+            move || pane.open.with(Option::is_some),
+            {
+                let app = app.clone();
+                move || rail(app.clone(), pane)
+            },
+        ))
+        .child(show(
+            move || {
+                pane.open.with(|o| {
+                    o.as_ref()
+                        .is_some_and(|k| s.archiving.with(|a| a.contains(k)))
+                })
+            },
+            archiving_seal,
+        ))
         .into_element()
+}
+
+/// Covers the open session while its host archives it: the chat stays visible underneath and takes no input.
+fn archiving_seal() -> Div {
+    let t = theme();
+    div()
+        .named("archiving-page")
+        .position(Position::Absolute)
+        .inset(0.0)
+        .display(Display::Flex)
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
+        .background(t.background.opacity(0.7))
+        .on_click(|_| {})
+        .child(
+            column(6.0)
+                .align_items(Align::Center)
+                .padding(20.0)
+                .min_width(260.0)
+                .radius(12.0)
+                .border(1.0)
+                .border_color(t.border)
+                .background(t.card)
+                .child(
+                    row(8.0)
+                        .child(spinner().size(16.0).text_color(t.foreground))
+                        .child(text("Archiving session").text_size(14.0)),
+                )
+                .child(
+                    text("Stopping Claude Code…")
+                        .text_size(12.0)
+                        .text_color(t.muted_foreground),
+                ),
+        )
 }
 
 /// The open session's status and title, on the window buttons' line, over the thread; the side panel's top row
@@ -172,7 +227,8 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
                 .filter_map(|x| present::unix_seconds(&x.created_at))
                 .max()
                 .unwrap_or(i64::MIN);
-            (newest, h, p.project.clone(), p.sessions.len())
+            let count = p.sessions.iter().filter(|x| x.parent.is_none()).count();
+            (newest, h, p.project.clone(), count)
         })
         .collect();
     all.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -246,10 +302,14 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
                         .min_width(0.0)
                         .child(text(p.name.clone()).font_weight(500).truncate(true))
                         .child(
-                            text(format!("{} · {}", crate::app::host_label(app.s, &host), p.path))
-                                .text_size(12.0)
-                                .text_color(t.muted_foreground)
-                                .truncate(true),
+                            text(format!(
+                                "{} · {}",
+                                crate::app::host_label(app.s, &host),
+                                p.path
+                            ))
+                            .text_size(12.0)
+                            .text_color(t.muted_foreground)
+                            .truncate(true),
                         ),
                 )
                 .child(
@@ -278,6 +338,11 @@ fn recent_projects(app: &App, hosts: &[HostView]) -> Element {
 /// `pane`'s session as a chat: the thread, the composer with the host's queue, and the session's tabs (details,
 /// context, background tasks, its agents) in the side panel.
 pub(crate) fn conversation(app: App, pane: Pane) -> Element {
+    chat::chat(chat_props(app, pane))
+}
+
+/// What `pane`'s session's chat shows and does, with its title row and side panel.
+pub(crate) fn chat_props(app: App, pane: Pane) -> ChatProps {
     let st = app.s;
     let running = move || status_of(st, pane) == Some(SessionStatus::Running);
     let turns = move || {
@@ -318,7 +383,10 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         let report = what.map(self_improve::prompt);
         let reporting = report.is_some();
         if what == Some("") {
-            toast(Toast::new(ToastKind::Warning, "Nothing sent").description("Say what went wrong after /self-improve"));
+            toast(
+                Toast::new(ToastKind::Warning, "Nothing sent")
+                    .description("Say what went wrong after /self-improve"),
+            );
             return false;
         }
         if text.is_empty() && images.is_empty() && files.is_empty() {
@@ -342,7 +410,10 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         if reporting {
             self_improve::start(&send_app, p, files);
         } else {
-            let files = files.into_iter().map(attach_files::AttachedFile::into_input).collect();
+            let files = files
+                .into_iter()
+                .map(attach_files::AttachedFile::into_input)
+                .collect();
             send_prompt(&send_app, Undelivered { files, ..p });
         }
         pane.attached.set(Vec::new());
@@ -429,9 +500,10 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         )
         .into_element()
     });
-    let settings: Slot = Rc::new(move || model_settings(settings_app.clone(), pane));
+    let settings: Rc<dyn Fn(Computed<bool>) -> Element> =
+        Rc::new(move |compact| model_settings(settings_app.clone(), pane, compact));
     let attachments: Slot = Rc::new(move || attachment_tray(pane));
-    chat::chat(ChatProps {
+    ChatProps {
         cx: Cx {
             app: app.clone(),
             pane,
@@ -439,6 +511,18 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         },
         turns: Rc::new(turns),
         busy: Rc::new(running),
+        sending: Rc::new(move || {
+            outgoing(st, pane, |text| (!is_forward(text)).then(|| text.to_owned()))
+        }),
+        stopping: Rc::new(move || {
+            pane.open.with(|o| {
+                o.as_ref().is_some_and(|(_, open)| {
+                    crate::app::waiting_for(st, |r| {
+                        matches!(r, Request::Interrupt { session } if session == open)
+                    })
+                })
+            })
+        }),
         actions,
         draft: pane.composer,
         queue: Rc::new(move || {
@@ -463,12 +547,6 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
             pane.transcript
                 .with(|t| chat_parts::latest_todos(t.items()))
         }),
-        context: Rc::new(move || {
-            pane.live.with(|l| {
-                let c = l.context?;
-                Some((c.used, c.window?))
-            })
-        }),
         modes,
         mode: Rc::new(move || present::mode_value(open_mode(st, pane)).to_owned()),
         on_mode: Callback::new(move |v: String| {
@@ -488,19 +566,19 @@ pub(crate) fn conversation(app: App, pane: Pane) -> Element {
         }),
         focus_request: pane.focus_composer,
         side_panel: side,
-        // An agent the user opened shows even in a narrow page; the other tabs wait for room beside the thread.
-        side: Rc::new(move || {
-            match crate::side_tabs::shown(pane) {
-                Some(SideTab::Agent(_)) => Side::Always,
-                Some(_) => Side::IfRoom,
-                None => Side::Closed,
-            }
+        // An agent the user opened shows even in a narrow page, and so does any tab on a phone-wide screen, which
+        // never has room beside the thread; elsewhere the other tabs wait for room.
+        side: Rc::new(move || match crate::side_tabs::shown(pane) {
+            Some(SideTab::Agent(_)) => Side::Always,
+            Some(_) if crate::app::narrow() => Side::Always,
+            Some(_) => Side::IfRoom,
+            None => Side::Closed,
         }),
         placeholder: "Message Claude…".to_owned(),
         queue_placeholder: "Queue a message for after this turn…".to_owned(),
         empty_title: "No messages yet".to_owned(),
         empty_description: "Ask Claude something below.".to_owned(),
-    })
+    }
 }
 
 /// `pane`'s session's status: the transcript's, else the session list's. Tracks both.
@@ -545,7 +623,10 @@ pub(crate) fn add_file(s: Pane, next: &Cell<u64>, name: String, bytes: Vec<u8>) 
             .sum::<usize>()
     });
     let refused = if count >= cove_proto::MAX_FILES {
-        Some(format!("At most {} files per prompt.", cove_proto::MAX_FILES))
+        Some(format!(
+            "At most {} files per prompt.",
+            cove_proto::MAX_FILES
+        ))
     } else if files.saturating_add(images).saturating_add(bytes.len()) > cove_proto::FILE_BUDGET {
         Some(format!(
             "Files and images of one prompt are at most {} together.",
@@ -580,18 +661,17 @@ fn pick_images(app: &App) {
 
 /// Hands the clipboard's image, if it holds one, to `app.picked`; `true` when it did (the paste is then taken).
 fn paste_image(app: &App) -> bool {
-    match attach_images::clipboard_png() {
-        Ok(Some(png)) => {
-            // The window closed: nothing to attach to.
-            let _ = app.picked.send(Ok(vec![("pasted.png".to_owned(), png)]));
-            true
-        }
-        Ok(None) => false,
-        Err(e) => {
-            fail(e);
-            false
-        }
-    }
+    let Some(image) = gui::clipboard::paste_image() else {
+        return false;
+    };
+    let name = if image.mime == "image/jpeg" {
+        "pasted.jpg"
+    } else {
+        "pasted.png"
+    };
+    // The window closed: nothing to attach to.
+    let _ = app.picked.send(Ok(vec![(name.to_owned(), image.bytes)]));
+    true
 }
 
 /// The composer's files, then its images, each with a remove button.
@@ -601,7 +681,10 @@ fn attachment_tray(s: Pane) -> Element {
             move || !s.attached_files.with(Vec::is_empty),
             move || file_chips(s),
         ))
-        .child(show(move || !s.attached.with(Vec::is_empty), move || image_thumbs(s)))
+        .child(show(
+            move || !s.attached.with(Vec::is_empty),
+            move || image_thumbs(s),
+        ))
         .into_element()
 }
 
@@ -661,18 +744,56 @@ fn image_thumbs(s: Pane) -> Element {
         .into_element()
 }
 
-/// Sends prompt `p` (its `error` unused). A host that is not connected would hold it until it is, with
-/// nothing on screen, so it stays undelivered at once, offered for a retry.
+/// The prompts on their way to `pane`'s session, as its chat shows them: `shown` gives the words for a prompt's
+/// text, `None` for one this chat leaves out.
+pub(crate) fn outgoing(
+    s: State,
+    pane: Pane,
+    shown: impl Fn(&str) -> Option<String>,
+) -> Vec<chat_parts::Outgoing> {
+    let Some((host, session)) = pane.open.get() else {
+        return Vec::new();
+    };
+    let to = crate::app::host_label(s, &host);
+    s.sending.with(|v| {
+        v.iter()
+            .filter(|p| p.prompt.host == host && p.prompt.session == session)
+            .filter_map(|p| {
+                Some(chat_parts::Outgoing {
+                    id: p.id,
+                    text: shown(&p.prompt.text)?,
+                    since: p.since,
+                    to: to.clone(),
+                })
+            })
+            .collect()
+    })
+}
+
+/// Sends prompt `p` (its `error` unused); its chat shows it as sending until the host shows it. A host that is
+/// not connected would hold it until it is, so it stays undelivered at once, offered for a retry.
 pub(crate) fn send_prompt(app: &App, p: Undelivered) {
     let s = app.s;
     let up = s
         .hosts
         .with_untracked(|hs| hs.iter().any(|h| h.name == p.host && h.up));
     if up {
-        s.undelivered.set(None);
+        let id = crate::app::next_id(app);
+        gui::batch(|| {
+            s.undelivered.set(None);
+            s.sending.update(|v| {
+                v.push(Sending {
+                    id,
+                    prompt: p.clone(),
+                    since: crate::app::now_unix(),
+                    delivered: false,
+                });
+            });
+        });
         send(
             app,
             Cmd::Prompt {
+                id,
                 host: p.host,
                 session: p.session,
                 text: p.text,

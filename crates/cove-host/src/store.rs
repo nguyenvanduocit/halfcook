@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cove_proto::{
-    Effort, PermissionMode, Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource,
+    ChildKind, Effort, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,18 @@ pub struct SessionRecord {
     #[serde(flatten)]
     pub info: SessionInfo,
     pub claude_session_id: Option<String>,
+    /// A child's first start: the parent's Claude conversation to fork, until the child has its own id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkStart>,
+}
+
+/// The Claude conversation a child forks on its first start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkStart {
+    /// The parent's Claude session id.
+    pub claude_session: String,
+    /// The assistant message to fork at (`--resume-session-at`); `None` forks the latest state.
+    pub uuid: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -200,14 +212,21 @@ impl Store {
         mode: PermissionMode,
         model: Option<String>,
         effort: Option<Effort>,
+        parent: Option<Parent>,
+        fork: Option<ForkStart>,
     ) -> Result<SessionRecord, StoreError> {
         if !self.state.projects.contains_key(project) {
             return Err(StoreError::NotFound(format!("project {project}")));
         }
+        let untitled = match parent.as_ref().map(|p| p.kind) {
+            None => "New session",
+            Some(ChildKind::Fork) => "Fork",
+            Some(ChildKind::SideChat) => "Side chat",
+        };
         let (title, title_source) =
             match title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
                 Some(t) => (t, TitleSource::User),
-                None => ("New session".to_owned(), TitleSource::Auto),
+                None => (untitled.to_owned(), TitleSource::Auto),
             };
         let record = SessionRecord {
             info: SessionInfo {
@@ -221,8 +240,11 @@ impl Store {
                 mode,
                 model,
                 effort,
+                shells: 0,
+                parent,
             },
             claude_session_id: None,
+            fork,
         };
         self.state
             .sessions
@@ -239,6 +261,28 @@ impl Store {
             .filter(|s| &s.info.project_id == project && (include_archived || !s.info.archived))
             .cloned()
             .collect()
+    }
+
+    /// The sessions made from `id` (forks and side chats), not their own children.
+    #[must_use]
+    pub fn children(&self, id: &SessionId) -> Vec<SessionRecord> {
+        self.state
+            .sessions
+            .values()
+            .filter(|s| s.info.parent.as_ref().is_some_and(|p| &p.session == id))
+            .cloned()
+            .collect()
+    }
+
+    /// `id` and every session made from it, children before their parent.
+    #[must_use]
+    pub fn family(&self, id: &SessionId) -> Vec<SessionId> {
+        let mut out = vec![];
+        for child in self.children(id) {
+            out.extend(self.family(&child.info.id));
+        }
+        out.push(id.clone());
+        out
     }
 
     #[must_use]
@@ -395,7 +439,7 @@ mod tests {
                 .create_project("w", work.path().to_str().unwrap(), false)
                 .unwrap();
             let auto = s
-                .create_session(&p.id, None, PermissionMode::Default, None, None)
+                .create_session(&p.id, None, PermissionMode::Default, None, None, None, None)
                 .unwrap();
             assert_eq!(
                 (auto.info.title.as_str(), auto.info.title_source),
@@ -406,6 +450,8 @@ mod tests {
                     &p.id,
                     Some("mine".into()),
                     PermissionMode::Default,
+                    None,
+                    None,
                     None,
                     None,
                 )

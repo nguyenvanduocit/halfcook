@@ -103,7 +103,9 @@ async fn quiet_host_keeps_both_connections_open() {
         pushes: broadcast::channel(4).0,
         held: std::sync::Mutex::new(Vec::new()),
     };
-    let _server = serve(Arc::new(quiet), None, Some(&sock)).await.unwrap();
+    let _server = serve(Arc::new(quiet), vec![cove_net::Endpoint::Local(sock.clone())])
+        .await
+        .unwrap();
     let dialer = Dialer::local(sock);
     let control = Control::connect(&dialer).await.unwrap();
     let mut events = Attachment::open(

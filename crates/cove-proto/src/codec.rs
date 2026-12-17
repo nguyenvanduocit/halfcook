@@ -1,5 +1,5 @@
 //! JSON codec: one WebSocket text message = one JSON value.
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use serde_json::Value;
 
@@ -38,6 +38,15 @@ pub fn decode<T: DeserializeOwned>(text: &str) -> Result<T, CodecError> {
     Ok(serde_json::from_str(text)?)
 }
 
+/// A list of events, leaving out each one this build cannot read (a kind a newer host added), as the live event
+/// stream does: one unknown event costs only itself, not the whole list.
+pub(crate) fn known_events<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SessionEvent>, D::Error> {
+    Ok(Vec::<Value>::deserialize(d)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
 /// Cuts every string or JSON field of `ev` longer than `max` bytes and marks the event truncated.
 pub fn cap_fields(ev: &mut SessionEvent, max: usize) {
     if cap_kind(&mut ev.kind, max) {
@@ -51,6 +60,7 @@ fn cap_kind(kind: &mut EventKind, max: usize) -> bool {
         | EventKind::Text { text }
         | EventKind::Thinking { text }
         | EventKind::Draft { text, .. }
+        | EventKind::Recap { text }
         | EventKind::Error { message: text, .. }
         | EventKind::PlanRequested { plan: text, .. } => cap_string(text, max),
         EventKind::ToolUse { input, .. } | EventKind::PermissionRequested { input, .. } => {

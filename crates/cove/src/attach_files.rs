@@ -26,7 +26,10 @@ impl AttachedFile {
     #[must_use]
     pub fn into_input(self) -> FileInput {
         FileInput {
-            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &self.bytes),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &self.bytes,
+            ),
             name: self.name,
         }
     }
@@ -57,8 +60,16 @@ pub fn chip(name: &str, size: u64, trailing: Element) -> Element {
         .border(1.0)
         .border_color(t.border)
         .background(t.muted)
-        .child(icon(Icon::FileText).size(14.0).text_color(t.muted_foreground))
-        .child(div().max_width(220.0).child(text(name.to_owned()).text_size(13.0).truncate(true)))
+        .child(
+            icon(Icon::FileText)
+                .size(14.0)
+                .text_color(t.muted_foreground),
+        )
+        .child(
+            div()
+                .max_width(220.0)
+                .child(text(name.to_owned()).text_size(13.0).truncate(true)),
+        )
         .child(
             text(human_size(size))
                 .text_size(12.0)

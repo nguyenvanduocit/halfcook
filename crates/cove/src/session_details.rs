@@ -1,5 +1,5 @@
-//! The Details tab of a session's side panel: its status, where it runs, the account it uses, and the latest rate
-//! limit and error.
+//! The Details tab of a session's side panel: a recap of where it stands, its link and folder, the account it uses,
+//! and the latest rate limit and error.
 use cove_proto::{Request, SessionAccount, SessionStatus};
 use gui::component::{dynamic_view, show};
 use gui::prelude::*;
@@ -7,7 +7,7 @@ use gui::{Color, Div, Element, FontFamily, Icon, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, select, theme};
 
 use crate::account_pool::Choice;
-use crate::app::{AMBER, App, Pane, State, column, dot, row, send_open, status_color};
+use crate::app::{AMBER, App, Pane, State, column, row, send_open};
 use crate::conversation::{open_session_info, status_of};
 use crate::present;
 
@@ -16,21 +16,7 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
     let picker_app = app.clone();
     column(16.0)
         .named("session-details")
-        .child(field(
-            "Status",
-            dynamic_view(
-                move || status_of(s, p),
-                |st: &Option<SessionStatus>| status_line(*st),
-            ),
-        ))
-        .child(field(
-            "Host",
-            text_bound(move || {
-                p.open
-                    .with(|o| o.as_ref().map(|(h, _)| crate::app::host_label(s, h)))
-                    .unwrap_or_default()
-            }),
-        ))
+        .child(recap_field(app.clone(), p))
         .child(field("Link", link(p)))
         .child(field(
             "Folder",
@@ -83,6 +69,114 @@ pub(crate) fn session_details(app: App, pane: Pane) -> Element {
         .into_element()
 }
 
+/// The recap with a button that asks for a new one; the old words stay until the new ones come.
+fn recap_field(app: App, p: Pane) -> Div {
+    let s = app.s;
+    let t = theme();
+    column(4.0)
+        .child(
+            row(4.0)
+                .child(
+                    text_bound(move || recap_label(s, p))
+                        .text_size(11.0)
+                        .font_weight(500)
+                        .text_color(t.muted_foreground)
+                        .flex_grow(1.0),
+                )
+                .child(
+                    button(ButtonVariant::Ghost, ButtonSize::IconXs)
+                        .named("make-recap")
+                        .aria_label("Make a new recap")
+                        .flex_shrink(0.0)
+                        .disabled(move || {
+                            recapping(s, p)
+                                || matches!(
+                                    status_of(s, p),
+                                    Some(SessionStatus::Running | SessionStatus::WaitingForUser)
+                                )
+                        })
+                        .child(dynamic_view(
+                            move || recapping(s, p),
+                            |busy: &bool| {
+                                icon(if *busy {
+                                    Icon::LoaderCircle
+                                } else {
+                                    Icon::RefreshCw
+                                })
+                                .size(14.0)
+                                .text_color(theme().foreground)
+                                .into_element()
+                            },
+                        ))
+                        .on_click(move |_| {
+                            let Some((host, session)) = p.open.get_untracked() else {
+                                return;
+                            };
+                            s.recapping.update(|r| {
+                                r.insert((host.clone(), session.0.clone()));
+                            });
+                            crate::app::send(&app, crate::net::Cmd::Recap { host, session });
+                        }),
+                ),
+        )
+        .child(div().text_size(12.0).child(dynamic_view(
+            move || p.transcript.with(|t| t.header().recap.clone()),
+            |recap: &Option<crate::view::Recap>| recap_text(recap.as_ref()),
+        )))
+}
+
+/// Whether the open session is making a recap the owner asked for.
+fn recapping(s: State, p: Pane) -> bool {
+    p.open.with(|o| {
+        o.as_ref()
+            .is_some_and(|(h, id)| s.recapping.with(|r| r.contains(&(h.clone(), id.0.clone()))))
+    })
+}
+
+/// The recap's words, muted once a prompt came after it.
+fn recap_text(recap: Option<&crate::view::Recap>) -> Element {
+    let Some(r) = recap else {
+        return div().into_element();
+    };
+    let t = theme();
+    text(r.text.clone())
+        .named("session-recap")
+        .width(pct(100.0))
+        .text_color(if r.stale {
+            t.muted_foreground
+        } else {
+            t.foreground
+        })
+        .into_element()
+}
+
+/// "Recap · 4m ago", and "· before the last prompt" once a prompt came after it; the age follows the app's
+/// minute clock. While a new one is made it says so.
+fn recap_label(s: State, p: Pane) -> String {
+    if recapping(s, p) {
+        return "Recap · making a new one…".to_owned();
+    }
+    let now = s.now.get();
+    let (age, stale) = p.transcript.with(|t| {
+        t.header()
+            .recap
+            .as_ref()
+            .map(|r| (present::ago(&r.at, now), r.stale))
+            .unwrap_or_default()
+    });
+    let age = match age.as_str() {
+        "" => String::new(),
+        "now" => " · just now".to_owned(),
+        age => format!(" · {age} ago"),
+    };
+    let stale = if stale {
+        " · before the last prompt"
+    } else {
+        ""
+    };
+    format!("Recap{age}{stale}")
+}
+
 /// The session's `cove://` link with a button that copies it, for pointing another agent at it.
 fn link(p: Pane) -> Div {
     let open = move || p.open.get();
@@ -133,26 +227,6 @@ fn field_bound(label: impl Fn() -> String + 'static, value: impl IntoElement) ->
                 .text_color(t.muted_foreground),
         )
         .child(div().text_size(12.0).child(value))
-}
-
-/// The status's dot and word.
-fn status_line(st: Option<SessionStatus>) -> Element {
-    match st {
-        Some(st) => {
-            let c = status_color(st);
-            row(6.0)
-                .child(dot(c, 6.0))
-                .child(
-                    text(present::status_word(st))
-                        .font_weight(500)
-                        .text_color(c),
-                )
-                .into_element()
-        }
-        None => text("Unknown")
-            .text_color(theme().muted_foreground)
-            .into_element(),
-    }
 }
 
 /// "Account" while the session's CLI runs, else "Last account": the seat belongs to that process.

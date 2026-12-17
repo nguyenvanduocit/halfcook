@@ -1,5 +1,5 @@
-//! Client side: dialing over the tailnet or the unix socket, the control connection, ticketed data
-//! connections, and a reconnecting wrapper.
+//! Client side: dialing over the unix socket, a direct route or the tailnet, the control connection,
+//! ticketed data connections, and a reconnecting wrapper.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::{CONTROL_PROTOCOL, DATA_PROTOCOL, NetError, Node, PORT};
+use crate::{CONTROL_PROTOCOL, DATA_PROTOCOL, DirectRoute, NetError, Node, PORT};
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -29,6 +29,8 @@ type Ws = WebSocketStream<Box<dyn Io>>;
 pub enum Dialer {
     /// Through this program's own Tailscale node, to the host's Tailscale name.
     Tailnet(Arc<Node>, String),
+    /// Straight to the host's direct listener (often behind a reverse proxy), with a token.
+    Direct(Arc<DirectRoute>),
     /// Through the host's unix socket (same machine).
     #[cfg(unix)]
     Unix(PathBuf),
@@ -52,11 +54,13 @@ impl Dialer {
         Dialer::Pipe(endpoint)
     }
 
-    /// Order among one host's routes, best first: the same-machine endpoint, then the tailnet.
+    /// Order among one host's routes, best first: the same-machine endpoint, a direct route, then the
+    /// tailnet (whose packets may go through a relay).
     #[must_use]
     pub fn rank(&self) -> u8 {
         match self {
-            Dialer::Tailnet(..) => 1,
+            Dialer::Direct(_) => 1,
+            Dialer::Tailnet(..) => 2,
             #[cfg(unix)]
             Dialer::Unix(_) => 0,
             #[cfg(windows)]
@@ -64,11 +68,12 @@ impl Dialer {
         }
     }
 
-    /// The route this dialer takes: the socket or pipe path, or the host's tailnet name.
+    /// The route this dialer takes: the socket or pipe path, the direct address, or the host's tailnet name.
     #[must_use]
     pub fn route(&self) -> String {
         match self {
             Dialer::Tailnet(_, host) => host.clone(),
+            Dialer::Direct(r) => r.address().to_owned(),
             #[cfg(unix)]
             Dialer::Unix(p) => p.display().to_string(),
             #[cfg(windows)]
@@ -77,17 +82,18 @@ impl Dialer {
     }
 
     async fn open(&self, path: &str, protocol: &str) -> Result<Ws, NetError> {
-        let (io, authority): (Box<dyn Io>, String) = match self {
+        let (io, url): (Box<dyn Io>, String) = match self {
             #[cfg(unix)]
             Dialer::Unix(p) => (
                 Box::new(tokio::net::UnixStream::connect(p).await?),
-                "localhost".to_owned(),
+                format!("ws://localhost{path}"),
             ),
             #[cfg(windows)]
             Dialer::Pipe(p) => (
                 Box::new(crate::pipe::connect(p).await?),
-                "localhost".to_owned(),
+                format!("ws://localhost{path}"),
             ),
+            Dialer::Direct(r) => (r.connect().await?, r.endpoint(path)),
             Dialer::Tailnet(node, host) => {
                 let started = std::time::Instant::now();
                 let peer = node
@@ -98,14 +104,20 @@ impl Dialer {
                 let stream = node.device().tcp_connect((peer.ipv4, PORT).into()).await;
                 tracing::debug!(%host, %path, ms = started.elapsed().as_millis(), ok = stream.is_ok(), "dial: tcp connect ended");
                 let stream = stream?;
-                (Box::new(stream), format!("{host}:{PORT}"))
+                (Box::new(stream), format!("ws://{host}:{PORT}{path}"))
             }
         };
-        let mut req = format!("ws://{authority}{path}").into_client_request()?;
+        let mut req = url.into_client_request()?;
         let value = protocol
             .parse()
             .map_err(|_| NetError::Protocol(format!("bad subprotocol {protocol}")))?;
         req.headers_mut().insert("sec-websocket-protocol", value);
+        if let Dialer::Direct(r) = self {
+            let bearer = format!("Bearer {}", r.token())
+                .parse()
+                .map_err(|_| NetError::Protocol("the token is not a valid header value".to_owned()))?;
+            req.headers_mut().insert("authorization", bearer);
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
@@ -272,7 +284,14 @@ async fn control_actor(
                     Ok(ServerMsg::Push { push }) => {
                         let _ = pushes.send(push);
                     }
-                    Err(e) => tracing::warn!(error = %e, "undecodable server message"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "undecodable server message");
+                        // A reply this build cannot read still ends its request: the caller hears why instead of
+                        // waiting forever.
+                        if let Some(reply) = reply_id(text.as_str()).and_then(|id| pending.remove(&id)) {
+                            let _ = reply.send(Err(NetError::Protocol(e.to_string())));
+                        }
+                    }
                 }
             }
         }
@@ -282,6 +301,15 @@ async fn control_actor(
     }
     let _ = closed.send(true);
     let _ = sink.close().await;
+}
+
+/// The request id of server message `text` when it is a reply, read without decoding its body.
+fn reply_id(text: &str) -> Option<u64> {
+    let msg: serde_json::Value = serde_json::from_str(text).ok()?;
+    if msg.get("t")?.as_str()? != "reply" {
+        return None;
+    }
+    msg.get("id")?.as_u64()
 }
 
 /// A session's data connection.
@@ -463,6 +491,11 @@ impl Resilient {
         self.routes.add(dialer);
     }
 
+    /// Drops `route` (as [`Dialer::route`] names it); a connection already open on it stays until it ends.
+    pub fn remove_route(&self, route: &str) {
+        self.routes.remove(route);
+    }
+
     /// Who the host is, once a route has answered.
     #[must_use]
     pub fn host(&self) -> watch::Receiver<Option<HostInfo>> {
@@ -502,6 +535,24 @@ impl Resilient {
 
     pub async fn call(&self, req: Request) -> Result<Response, NetError> {
         self.control().await?.call(req).await
+    }
+
+    /// Sends a request that is safe to send twice, such as a read, and sends it again on the next connection
+    /// whenever the one it went out on drops before the reply: a reconnect delays it instead of failing it.
+    pub async fn call_until_answered(&self, req: Request) -> Result<Response, NetError> {
+        loop {
+            let c = self.control().await?;
+            match c.call(req.clone()).await {
+                Err(NetError::Closed) => {
+                    // The supervisor publishes the next connection once this one is replaced.
+                    let mut rx = self.control.clone();
+                    rx.wait_for(|n| n.as_ref().is_some_and(|n| !Arc::ptr_eq(n, &c)))
+                        .await
+                        .map_err(|_| NetError::Closed)?;
+                }
+                answered => return answered,
+            }
+        }
     }
 
     #[must_use]

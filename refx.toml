@@ -1,0 +1,207 @@
+# refx (peer-research index, https://github.com/nguyenvanduocit/refindex) for cove.
+# Paths are relative to this file. `refx areas` and `refx concepts <word>` show what is loaded;
+# areas and concepts need no reindex after an edit.
+
+name = "cove"
+peers = "docs/references"
+home = "target/refindex"
+# Own trees are walked from disk and skip the peers directory, so docs/references is indexed
+# once, as peers.
+own = ["docs", ".kanban"]
+
+mcp_instructions = """Peer research for cove (AGENTS.md 'Peer research'): a desktop and iPhone \
+client for Claude Code sessions that run on cove-host on another machine. Indexes the peers in \
+docs/references/ (agent clients and hosts: paseo, t3code, opencode, orca, cmux, vibetunnel, zedra, \
+muxy, herdr, kandev, multica, emdash, Codeman, agentapi, agentes-chat, paperclip, goose, rscode) \
+and our own @docs and @.kanban (task cards). Search is hybrid: BM25 + code embeddings + symbol \
+graph, so it finds code by meaning as well as by name. Workflow: ref_peers for how two or three \
+peers solve the same problem (restrict with areas: agent, host, transport, chat, terminal, mobile, \
+git, accounts, notify, gui); evidence=true to keep only tests, bug-citing code and definitions named \
+after failures; ref_related from a hit for what it uses, who uses it, its tests and cited bugs. \
+Hits print as `docs/references/<repo>/<path>:a-b`, the citation form notes use. ref_def / ref_refs \
+for exact symbols, ref_read to read. Use grep only for exact strings."""
+
+# Work areas of cove mapped onto peer code. Each glob matches the lowercased "repo/path" of a
+# file (SQLite GLOB: * matches across directories). `refx ... --area <name>` restricts results
+# to these files.
+
+[areas.agent]
+about = "Driving agent CLIs: launching claude/codex, stream-json, permissions, resume, interrupt, hooks"
+globs = [
+  "agentapi/*", "codeman/src/*", "orca/src/main/claude/*", "orca/src/main/codex/*", "orca/src/main/acp/*",
+  "orca/src/main/agent-hooks/*", "orca/src/shared/agent-*", "orca/src/main/native-chat/*",
+  "t3code/packages/provider-*", "t3code/apps/server/src/*", "paseo/packages/server/src/server/agent/*",
+  "kandev/apps/backend/internal/agent*", "kandev/apps/backend/internal/externalagent/*",
+  "multica/server/pkg/agent/*", "paperclip/packages/adapters/*", "paperclip/packages/paperclip-runner/*",
+  "agentes-chat/packages/adapters/*", "agentes-chat/packages/providers/*", "agentes-chat/packages/engine/*",
+  "emdash/packages/core/src/*", "cmux/packages/macos/cmuxagentlaunch/*", "herdr/src/detect/*",
+  "opencode/packages/core/src/*", "goose/crates/oi-kit-agent/*",
+  "*claude*", "*codex*", "*permission*", "*approval*",
+]
+
+[areas.host]
+about = "The host daemon: sessions and projects store, event log, service install, restart, MCP server"
+globs = [
+  "paseo/packages/server/*", "orca/src/main/daemon/*", "orca/src/main/orcad/*", "orca/src/main/persistence/*",
+  "orca/src/main/managed-server/*", "t3code/apps/server/*", "kandev/apps/backend/*", "multica/server/*",
+  "emdash/apps/workspace-server/*", "opencode/packages/server/*", "opencode/packages/process-daemon/*",
+  "vibetunnel/web/src/server/*", "zedra/crates/zedra-host/*", "muxy/crates/muxy-server/*", "herdr/src/server/*",
+  "codeman/src/daemon*", "agentes-chat/apps/server/*",
+  "*daemon*", "*launchd*", "*systemd*", "*mcp*",
+]
+
+[areas.transport]
+about = "Client-host link: wire protocol, RPC, reconnect, catch-up, relay, tunnels, pairing"
+globs = [
+  "paseo/packages/protocol/*", "paseo/packages/relay/*", "paseo/packages/client/*",
+  "t3code/packages/contracts/*", "t3code/packages/client-runtime/*", "t3code/infra/relay/*",
+  "orca/src/shared/rpc-contract/*", "orca/src/shared/remote-runtime/*", "orca/mobile/src/transport/*",
+  "orca/src/main/ssh/*", "cmux/packages/shared/cmuxirohtransport/*", "cmux/packages/shared/cmuxirxtransport/*",
+  "cmux/packages/ios/cmuxmobilerpc/*", "cmux/packages/macos/cmuxremotesession/*",
+  "muxy/crates/muxy-protocol/*", "muxy/crates/muxy-client/*", "emdash/packages/wire/*",
+  "opencode/packages/protocol/*", "opencode/packages/client/*", "opencode/packages/sdk/*",
+  "agentes-chat/packages/client/*", "agentes-chat/packages/live/*", "vibetunnel/native/vt-fwd/*",
+  "*websocket*", "*reconnect*", "*relay*", "*tunnel*", "*pairing*", "*rpc*", "*transport*",
+]
+
+[areas.chat]
+about = "Chat UI: transcript rendering, streaming markdown, tool calls, questions, queue, attachments"
+globs = [
+  "emdash/packages/chat-ui/*", "cmux/packages/shared/cmuxagentchat/*", "cmux/packages/ios/cmuxagentchatui/*",
+  "cmux/packages/ios/cmuxconversation/*", "multica/packages/views/chat/*", "orca/src/shared/native-chat/*",
+  "paseo/packages/react-native-enriched-markdown/*", "paseo/packages/app/src/*", "agentapi/chat/*",
+  "t3code/apps/web/src/*", "agentes-chat/packages/ui/*", "opencode/packages/ui/*", "opencode/packages/tui/*",
+  "*transcript*", "*message*", "*markdown*", "*attachment*", "*timeline*", "*composer*",
+]
+
+[areas.terminal]
+about = "PTY, terminal emulation and remote terminals"
+globs = [
+  "cmux/packages/macos/cmuxterminal*", "cmux/packages/ios/cmuxmobileterminal/*", "cmux/cmux-tui/*",
+  "vibetunnel/web/node-pty/*", "vibetunnel/web/src/server/pty/*", "herdr/*", "muxy/crates/muxy-terminal/*",
+  "zedra/crates/zedra-terminal/*", "orca/src/shared/terminal/*", "orca/mobile/src/terminal/*",
+  "codeman/packages/xterm-zerolag-input/*", "rscode/native/crates/app/src/terminal/*",
+  "*pty*", "*terminal*", "*ghostty*", "*xterm*",
+]
+
+[areas.mobile]
+about = "iPhone and Android clients of a desktop or host app: layout, background, push, pairing"
+globs = [
+  "cmux/packages/ios/*", "cmux/packages/shared/cmuxmobilecore/*", "orca/mobile/*", "vibetunnel/ios/*",
+  "zedra/crates/zedra/*", "zedra/android/*", "muxy/crates/muxy-mobile/*", "t3code/apps/mobile*",
+  "paseo/packages/app/*", "multica/apps/mobile/*", "agentes-chat/apps/mobile/*",
+  "*mobile*", "*/ios/*", "*android*",
+]
+
+[areas.git]
+about = "Git state, diffs, worktrees and source control views"
+globs = [
+  "orca/src/main/git/*", "orca/mobile/src/source-control/*", "cmux/packages/macos/cmuxgit/*",
+  "t3code/packages/source-control-*", "paseo/packages/server/src/server/checkout*",
+  "kandev/apps/backend/internal/git*", "kandev/apps/backend/internal/worktree/*",
+  "rscode/native/crates/diff/*", "*diff*", "*worktree*", "*/git/*", "*git-*", "*git_*", "*gitstate*",
+]
+
+[areas.accounts]
+about = "Accounts, credentials, rate limits and spreading sessions over several seats"
+globs = [
+  "orca/src/main/rate-limits/*", "orca/src/main/ai-vault/*", "kandev/apps/backend/internal/credentialrefresh/*",
+  "kandev/apps/backend/internal/secrets/*", "opencode/packages/core/src/account/*",
+  "opencode/packages/core/src/credential*", "codeman/src/*credentials*",
+  "*account*", "*credential*", "*rate-limit*", "*ratelimit*", "*quota*",
+]
+
+[areas.notify]
+about = "Notifications and attention: needs input, idle, finished turns, push"
+globs = [
+  "orca/src/shared/agent-status/*", "paseo/packages/server/src/server/agent-attention*",
+  "kandev/apps/backend/internal/notifications/*", "codeman/src/ai-idle-checker.ts", "codeman/src/cli-notify.ts",
+  "*notif*", "*attention*", "*idle*", "*apns*",
+]
+
+[areas.gui]
+about = "Native Rust GUI apps on gpui: windows, lists, text, input, rendering"
+globs = [
+  "rscode/native/*", "muxy/crates/muxy-ui/*", "muxy/crates/muxy-app*", "muxy/vendor/gpui/*",
+  "zedra/crates/zedra/*", "paseo/packages/app/gpui/*",
+]
+
+[areas.ours]
+about = "This project's docs, plans, research notes and task cards"
+globs = ["@docs/*", "@.kanban/*"]
+
+# Our vocabulary <-> the names peers use for the same thing. A query word or phrase that
+# matches any entry of a group also searches the group's other entries (BM25 only, at reduced
+# weight). Identifiers are matched whole, phrases word by word.
+# `refx index` also learns links from the citations in docs/ (`refx concepts <word>` shows both).
+
+[concepts.session]
+terms = ["session", "conversation", "thread", "chat", "agent run", "run", "turn", "task", "workspace",
+  "AgentSession", "ChatSession", "session_id", "sessionId", "threadId", "conversationId"]
+
+[concepts.stream_json]
+terms = ["stream-json", "stream_json", "output-format", "SDKMessage", "assistant message", "content block",
+  "tool_use", "tool_result", "partial message", "stream_event", "delta", "content_block_delta",
+  "message_start", "message_stop", "result message", "jsonl"]
+
+[concepts.permission]
+terms = ["permission", "permission request", "can_use_tool", "canUseTool", "permission-prompt-tool",
+  "permission_mode", "permissionMode", "approval", "approve", "deny", "allow once", "elicitation",
+  "AskUserQuestion", "question", "plan mode", "bypassPermissions"]
+
+[concepts.resume]
+terms = ["resume", "--resume", "continue", "fork session", "forkSession", "checkpoint", "rollout",
+  "history", "restore", "rehydrate", "reattach", "attach"]
+
+[concepts.interrupt]
+terms = ["interrupt", "cancel", "abort", "stop", "SIGINT", "kill", "AbortController", "cancellation",
+  "stop turn", "esc"]
+
+[concepts.transcript]
+terms = ["transcript", "history", "messages", "timeline", "event log", "eventlog", "log", "jsonl",
+  "rollout", "conversation history", "scrollback", "replay"]
+
+[concepts.catch_up]
+terms = ["catch up", "catch-up", "resync", "replay", "cursor", "seq", "sequence", "offset", "since",
+  "last event id", "Last-Event-ID", "snapshot", "backfill", "gap", "missed events", "subscribe"]
+
+[concepts.host]
+terms = ["host", "daemon", "server", "backend", "agent server", "orcad", "workspace server", "runtime",
+  "LaunchAgent", "launchd", "systemd", "service", "supervisor", "restart", "self-update"]
+
+[concepts.transport]
+terms = ["transport", "websocket", "ws", "rpc", "json-rpc", "jsonrpc", "socket", "connection",
+  "reconnect", "backoff", "heartbeat", "ping", "keepalive", "relay", "tunnel", "tailscale", "tailnet",
+  "iroh", "quic", "ssh", "pairing", "qr code", "connection offer"]
+
+[concepts.terminal]
+terms = ["terminal", "pty", "node-pty", "portable-pty", "openpty", "vt", "ghostty", "libghostty",
+  "xterm", "ansi", "scrollback", "resize", "SIGWINCH", "tmux"]
+
+[concepts.attachment]
+terms = ["attachment", "attach", "image", "paste", "upload", "file drop", "drag and drop", "screenshot",
+  "base64", "mime"]
+
+[concepts.diff]
+terms = ["diff", "patch", "unified diff", "hunk", "git status", "checkout", "worktree", "changed files",
+  "source control", "scm", "numstat"]
+
+[concepts.notify]
+terms = ["notify", "notification", "attention", "needs input", "waiting for input", "idle", "finished",
+  "done", "push notification", "APNs", "badge", "unread"]
+
+[concepts.accounts]
+terms = ["account", "seat", "pool", "rate limit", "rate_limit", "429", "quota", "token", "oauth",
+  "setup-token", "credentials", "api key", "usage limit", "reset time"]
+
+[concepts.title]
+terms = ["title", "session title", "auto title", "generate title", "summarize", "summary", "recap",
+  "rename", "name"]
+
+[concepts.mcp]
+terms = ["mcp", "mcp server", "mcp tool", "tool registration", "ListTools", "CallTool", "stdio server",
+  "model context protocol"]
+
+[concepts.queue]
+terms = ["queue", "queued message", "pending prompt", "follow-up", "steer", "send while busy", "outbox",
+  "draft"]

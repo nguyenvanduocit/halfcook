@@ -1,6 +1,8 @@
 //! Claude's markdown and selectable text in transcript rows: paragraphs, headings, lists and quotes as selectable
 //! text, code in shadcn code blocks, tables as a grid, images in a paragraph through the caller's [`Picture`];
 //! anything else shows as its source.
+use std::rc::Rc;
+
 use gui::prelude::*;
 use gui::{Color, Element, Signal, TextMark, TextRange, TextRef, div, span};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -21,12 +23,18 @@ pub(crate) fn plain(body: &str) -> gui::TextInput {
 /// Draws an image a reply names: its source (path or URL) and alt text.
 pub(crate) type Picture<'a> = &'a dyn Fn(&str, &str) -> Element;
 
+/// What a reply's links reach: the images it shows, and the files it cites in code spans, opened by a click.
+pub(crate) struct Links<'a> {
+    pub(crate) picture: Picture<'a>,
+    pub(crate) open: Rc<dyn Fn(String)>,
+}
+
 /// Claude's reply `md`, block by block.
-pub(crate) fn reply(md: &str, picture: Picture<'_>) -> Element {
-    let mut col = crate::app::column(12.0)
+pub(crate) fn reply(md: &str, links: &Links<'_>) -> Element {
+    let mut col = crate::app::column(8.0)
         .min_width(0.0)
         .text_size(15.0)
-        .line_height(24.0)
+        .line_height(22.0)
         .text_color(theme().foreground);
     let parser = Parser::new_ext(
         md,
@@ -51,7 +59,10 @@ pub(crate) fn reply(md: &str, picture: Picture<'_>) -> Element {
                 runs.push(Event::End(tag));
                 if depth == 0 {
                     let source = md.get(start..range.end).unwrap_or_default();
-                    col = col.child(block(&runs, source, picture));
+                    col = col.child(
+                        block(&runs, links)
+                            .unwrap_or_else(|| plain(source.trim()).into_element()),
+                    );
                 }
             }
             Event::Rule if depth == 0 => {
@@ -69,8 +80,8 @@ pub(crate) fn reply(md: &str, picture: Picture<'_>) -> Element {
     col.into_element()
 }
 
-/// One top-level block: `events` from its start to its end, `source` its markdown.
-fn block(events: &[Event<'_>], source: &str, picture: Picture<'_>) -> Element {
+/// One block: `events` from its start to its end; `None` when it holds something only its source can show.
+fn block(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
     match events.first() {
         Some(Event::Start(Tag::CodeBlock(kind))) => {
             let language = match kind {
@@ -84,27 +95,71 @@ fn block(events: &[Event<'_>], source: &str, picture: Picture<'_>) -> Element {
                     _ => None,
                 })
                 .collect();
-            crate::items::code(code.trim_end_matches('\n').to_owned(), language).into_element()
+            Some(
+                crate::items::code(code.trim_end_matches('\n').to_owned(), language).into_element(),
+            )
         }
-        Some(Event::Start(Tag::Table(_))) => {
-            table(events).unwrap_or_else(|| plain(source.trim()).into_element())
-        }
+        Some(Event::Start(Tag::Table(_))) => table(events, links),
         Some(Event::Start(Tag::Paragraph))
             if events
                 .iter()
                 .any(|e| matches!(e, Event::Start(Tag::Image { .. }))) =>
         {
-            with_images(events, picture).unwrap_or_else(|| plain(source.trim()).into_element())
+            with_images(events, links)
         }
-        _ => events
-            .split_last()
-            .and_then(|(_, open)| prose(open))
-            .unwrap_or_else(|| plain(source.trim()).into_element()),
+        _ => prose(events.split_last()?.1, links),
     }
 }
 
+/// What a list item or quote holds: inline text and nested blocks, top to bottom.
+fn blocks(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
+    let mut col = crate::app::column(4.0).min_width(0.0);
+    let mut rest = events;
+    while let Some(first) = rest.first() {
+        let nested = matches!(first, Event::Start(tag) if !is_inline(tag));
+        let len = if nested {
+            span_len(rest)?
+        } else {
+            rest.iter()
+                .position(|e| matches!(e, Event::Start(tag) if !is_inline(tag)))
+                .unwrap_or(rest.len())
+        };
+        let (part, tail) = rest.split_at_checked(len)?;
+        rest = tail;
+        col = col.child(if nested {
+            block(part, links)?
+        } else {
+            inline(part, links)?
+        });
+    }
+    Some(col.into_element())
+}
+
+/// Length of the element `events` opens with, through its matching end.
+fn span_len(events: &[Event<'_>]) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (i, e) in events.iter().enumerate() {
+        match e {
+            Event::Start(_) => depth = depth.saturating_add(1),
+            Event::End(_) => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 {
+            return i.checked_add(1);
+        }
+    }
+    None
+}
+
+fn is_inline(tag: &Tag<'_>) -> bool {
+    matches!(
+        tag,
+        Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }
+    )
+}
+
 /// A paragraph holding images: its text runs as text, each image on its own line below the text before it.
-fn with_images(events: &[Event<'_>], picture: Picture<'_>) -> Option<Element> {
+fn with_images(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
     let [
         Event::Start(Tag::Paragraph),
         inner @ ..,
@@ -123,25 +178,25 @@ fn with_images(events: &[Event<'_>], picture: Picture<'_>) -> Option<Element> {
                 image = Some((dest_url.to_string(), String::new()));
             }
             (Event::End(TagEnd::Image), Some(_)) => {
-                if let Some(text) = text_run(&std::mem::take(&mut run)) {
+                if let Some(text) = text_run(&std::mem::take(&mut run), links) {
                     col = col.child(text);
                 }
                 let (src, alt) = image.take()?;
-                col = col.child(picture(&src, &alt));
+                col = col.child((links.picture)(&src, &alt));
             }
             (Event::Text(t) | Event::Code(t), Some((_, alt))) => alt.push_str(t),
             (_, Some(_)) => {}
             (other, None) => run.push(other.clone()),
         }
     }
-    if let Some(text) = text_run(&run) {
+    if let Some(text) = text_run(&run, links) {
         col = col.child(text);
     }
     Some(col.into_element())
 }
 
 /// Inline `events` without the line breaks and blank text around them; `None` when nothing is left.
-fn text_run(events: &[Event<'_>]) -> Option<Element> {
+fn text_run(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
     let blank = |e: &Event<'_>| match e {
         Event::SoftBreak | Event::HardBreak => true,
         Event::Text(t) => t.trim().is_empty(),
@@ -157,11 +212,11 @@ fn text_run(events: &[Event<'_>]) -> Option<Element> {
     if let Some(Event::Text(t)) = run.last_mut() {
         *t = t.trim_end().to_owned().into();
     }
-    inline(&run)
+    inline(&run, links)
 }
 
 /// A table as a bordered grid, its head row bold; `None` when a cell holds more than inline text.
-fn table(events: &[Event<'_>]) -> Option<Element> {
+fn table(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
     let t = theme();
     let mut rows: Vec<(bool, Vec<Element>)> = Vec::new();
     let mut cell: Vec<Event<'_>> = Vec::new();
@@ -183,7 +238,7 @@ fn table(events: &[Event<'_>]) -> Option<Element> {
                 let view = if cell.is_empty() {
                     Element::Empty
                 } else {
-                    inline(&cell)?
+                    inline(&cell, links)?
                 };
                 rows.last_mut()?.1.push(view);
             }
@@ -219,14 +274,17 @@ fn table(events: &[Event<'_>]) -> Option<Element> {
     Some(grid.into_element())
 }
 
-fn prose(events: &[Event<'_>]) -> Option<Element> {
+fn prose(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
     let (first, events) = events.split_first()?;
     let mut block = div().min_width(0.0);
     match first {
         Event::Start(Tag::List(start)) => {
             let mut list = crate::app::column(4.0).role(gui::Role::List);
             let mut number = *start;
-            for item in events.split_inclusive(|e| matches!(e, Event::End(TagEnd::Item))) {
+            let mut rest = events;
+            while !rest.is_empty() {
+                let (item, tail) = rest.split_at_checked(span_len(rest)?)?;
+                rest = tail;
                 let [
                     Event::Start(Tag::Item),
                     inner @ ..,
@@ -235,14 +293,7 @@ fn prose(events: &[Event<'_>]) -> Option<Element> {
                 else {
                     return None;
                 };
-                let content = match inner {
-                    [
-                        Event::Start(Tag::Paragraph),
-                        ..,
-                        Event::End(TagEnd::Paragraph),
-                    ] => prose(inner.split_last()?.1)?,
-                    _ => inline(inner)?,
-                };
+                let content = blocks(inner, links)?;
                 let marker = number.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
                 number = number.map(|n| n.saturating_add(1));
                 list = list.child(
@@ -256,9 +307,6 @@ fn prose(events: &[Event<'_>]) -> Option<Element> {
             return Some(list.into_element());
         }
         Event::Start(Tag::BlockQuote(_)) => {
-            let [inner @ .., Event::End(TagEnd::Paragraph)] = events else {
-                return None;
-            };
             let t = theme();
             return Some(
                 block
@@ -266,7 +314,7 @@ fn prose(events: &[Event<'_>]) -> Option<Element> {
                     .border_color(t.border)
                     .padding_left(12.0)
                     .text_color(t.muted_foreground)
-                    .child(prose(inner)?)
+                    .child(blocks(events, links)?)
                     .into_element(),
             );
         }
@@ -287,10 +335,10 @@ fn prose(events: &[Event<'_>]) -> Option<Element> {
         }
         _ => return None,
     }
-    Some(block.child(inline(events)?).into_element())
+    Some(block.child(inline(events, links)?).into_element())
 }
 
-fn inline(events: &[Event<'_>]) -> Option<Element> {
+fn inline(events: &[Event<'_>], links: &Links<'_>) -> Option<Element> {
     if let [Event::Text(s)] = events {
         return Some(plain(s).into_element());
     }
@@ -312,14 +360,19 @@ fn inline(events: &[Event<'_>]) -> Option<Element> {
             Event::Code(s) => {
                 rich = true;
                 body.push_str(s);
-                spans.push(
-                    span(s.to_string())
-                        .font_family(FontFamily::GEIST_MONO)
-                        .text_size(13.5)
-                        .background(theme().muted)
-                        .radius(4.0)
-                        .padding_x(4.0),
-                );
+                let code = span(s.to_string())
+                    .font_family(FontFamily::GEIST_MONO)
+                    .text_size(13.5)
+                    .background(theme().muted)
+                    .radius(4.0)
+                    .padding_x(4.0);
+                spans.push(match crate::file_view::cited_path(s) {
+                    Some(path) => {
+                        let (open, path) = (links.open.clone(), path.to_owned());
+                        code.underline(true).on_click(move |_| open(path.clone()))
+                    }
+                    None => code,
+                });
             }
             Event::Text(_) | Event::SoftBreak | Event::HardBreak => {
                 let s = match event {

@@ -140,6 +140,8 @@ impl Fixture {
                 PermissionMode::Default,
                 None,
                 None,
+                None,
+                None,
             )
             .unwrap();
         store
@@ -151,7 +153,7 @@ impl Fixture {
 
     fn start(&self, record: cove_host::store::SessionRecord) -> SessionHandle {
         let log = EventLog::open(self.state.path(), &record.info.id).unwrap();
-        SessionHandle::spawn(self.ctx.clone(), record, log)
+        SessionHandle::spawn(self.ctx.clone(), record, log, None)
     }
 
     fn session(&self, title: Option<&str>) -> (SessionId, SessionHandle) {
@@ -239,6 +241,7 @@ async fn prompt_streams_and_logs() {
             text: "hi".into(),
             images: vec![],
             files: vec![],
+            from: None,
         }
     );
     assert_eq!(
@@ -343,6 +346,46 @@ async fn ask_user_question_returns_answers() {
 }
 
 #[tokio::test]
+async fn prompt_while_asked_stops_the_turn_and_starts_on_it() {
+    let questions = json!([{"question": "Color?", "header": "Color", "multiSelect": false,
+        "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}]}]);
+    let sim = Simulator::new(
+        Script::new()
+            .turn(
+                Turn::new()
+                    .request(json!({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}))
+                    .text("asked"),
+            )
+            .turn(Turn::new().text("green it is")),
+    );
+    let f = fixture(&sim, None, None, LONG);
+    let (_, s) = f.session(None);
+    let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
+    s.prompt("ask me".into(), vec![], vec![]).await.unwrap();
+    until(&mut rx, |k| {
+        matches!(k, EventKind::QuestionRequested { .. })
+    })
+    .await;
+    s.prompt("green, actually".into(), vec![], vec![])
+        .await
+        .unwrap();
+    let mut rest = until(&mut rx, |k| matches!(k, EventKind::RequestResolved { .. })).await;
+    rest.extend(until(&mut rx, idle).await);
+    assert!(rest.contains(&EventKind::UserPrompt {
+        text: "green, actually".into(),
+        images: vec![],
+        files: vec![],
+        from: None,
+    }));
+    assert!(rest.contains(&EventKind::Text {
+        text: "green it is".into()
+    }));
+    assert!(!rest.contains(&EventKind::Text {
+        text: "asked".into()
+    }));
+}
+
+#[tokio::test]
 async fn stopped_turn_ends_without_error() {
     let sim =
         Simulator::new(Script::new().turn(Turn::new().delay(Duration::from_secs(10)).text("late")));
@@ -381,12 +424,14 @@ async fn queued_prompt_runs_after_turn() {
                 text: "a".into(),
                 images: vec![],
                 files: vec![],
+                from: None,
             },
             EventKind::Text { text: "one".into() },
             EventKind::UserPrompt {
                 text: "b".into(),
                 images: vec![],
                 files: vec![],
+                from: None,
             },
             EventKind::Text { text: "two".into() },
         ]
@@ -429,6 +474,30 @@ async fn restart_marks_stopped_and_resumes() {
     assert_eq!(sim.report().launches[0].resume.as_deref(), Some("prev-1"));
     let stored = f.ctx.store.lock().unwrap().session(&id).unwrap();
     assert_eq!(stored.claude_session_id.as_deref(), Some("sim-session"));
+}
+
+#[tokio::test]
+async fn restart_resolves_the_requests_its_log_left_open() {
+    let sim = Simulator::new(Script::new());
+    let f = fixture(&sim, None, None, LONG);
+    let record = f.record(None, Some("prev-1"));
+    let id = record.info.id.clone();
+    let mut log = EventLog::open(f.state.path(), &id).unwrap();
+    log.append(EventKind::QuestionRequested {
+        request_id: cove_proto::RequestId("asked".into()),
+        questions: json!([]),
+    })
+    .unwrap();
+    drop(log);
+    let s = f.start(record);
+    assert_eq!(s.status().await.unwrap(), (SessionStatus::Stopped, false));
+    let logged = EventLog::open(f.state.path(), &id).unwrap();
+    assert!(logged.open_requests().is_empty());
+    let kinds: Vec<EventKind> = logged.read_from(1).unwrap().into_iter().map(|e| e.kind).collect();
+    assert!(
+        kinds.iter().any(|k| matches!(k, EventKind::RequestResolved { request_id, by } if request_id.0 == "asked" && by == "stopped")),
+        "{kinds:?}"
+    );
 }
 
 #[tokio::test]
@@ -567,7 +636,9 @@ async fn auto_title_from_first_prompt() {
             };
     }
     assert!(pushed, "a title change is pushed");
-    sa.prompt("something else".into(), vec![], vec![]).await.unwrap();
+    sa.prompt("something else".into(), vec![], vec![])
+        .await
+        .unwrap();
     until(&mut ra, idle).await;
     assert_eq!(f.title(&a), "fix login redirect");
     sb.prompt("anything".into(), vec![], vec![]).await.unwrap();
@@ -605,6 +676,7 @@ async fn disk_full_stops_only_that_session() {
         f.ctx.clone(),
         ra_record,
         EventLog::with_sink(f.state.path(), &a, Box::new(FullDisk)).unwrap(),
+        None,
     );
     let (_, sb) = f.session(None);
     let mut ra = sa.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
@@ -861,10 +933,12 @@ async fn a_shell_task_does_not_hold_running() {
                 .text("serving"),
         ),
     );
-    let f = fixture(&sim, None, None, LONG);
-    let (_, s) = f.session(None);
+    let mut f = fixture(&sim, None, None, LONG);
+    let (id, s) = f.session(None);
     let mut rx = s.subscribe(AttachFrom::Seq { seq: 1 }).await.unwrap();
-    s.prompt("run the dev server".into(), vec![], vec![]).await.unwrap();
+    s.prompt("run the dev server".into(), vec![], vec![])
+        .await
+        .unwrap();
     let kinds = until(&mut rx, idle).await;
     assert_eq!(last_status(&kinds), Some(SessionStatus::Idle));
     assert_eq!(
@@ -872,6 +946,17 @@ async fn a_shell_task_does_not_hold_running() {
         (SessionStatus::Idle, true),
         "the shell keeps claude alive"
     );
+    let mut shells = None;
+    while let Ok(p) = f.pushes.try_recv() {
+        if let ControlPush::ShellsChanged {
+            session, shells: n, ..
+        } = p
+            && session == id
+        {
+            shells = Some(n);
+        }
+    }
+    assert_eq!(shells, Some(1), "the sidebar learns a shell still runs");
 }
 
 #[tokio::test]
@@ -971,7 +1056,10 @@ async fn prompt_with_files_stores_them_and_names_them_to_claude() {
     assert!(sent.contains(&block), "{sent}");
 
     let (name, bytes) = f.ctx.files.get(&id, &files[0].id).unwrap();
-    assert_eq!((name.as_str(), bytes.as_slice()), ("report.txt", b"hello".as_slice()));
+    assert_eq!(
+        (name.as_str(), bytes.as_slice()),
+        ("report.txt", b"hello".as_slice())
+    );
 
     let many = (0..21).map(|i| file(&format!("f{i}"), "x")).collect();
     let err = s.prompt("too many".into(), vec![], many).await.unwrap_err();

@@ -91,7 +91,11 @@ impl FileStore {
 pub fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut cut = String::new();
-    for c in last.trim_start_matches('.').chars().filter(|c| !c.is_control()) {
+    for c in last
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| !c.is_control())
+    {
         if cut.len().saturating_add(c.len_utf8()) > MAX_NAME {
             break;
         }
@@ -148,9 +152,12 @@ pub fn read_attachments(paths: &[String]) -> Result<Vec<FileInput>, AgentError> 
             None => PathBuf::from(raw),
         };
         if !path.is_absolute() {
-            return Err(AgentError::BadInput(format!("{raw}: give an absolute or ~/ path")));
+            return Err(AgentError::BadInput(format!(
+                "{raw}: give an absolute or ~/ path"
+            )));
         }
-        let bytes = std::fs::read(&path).map_err(|e| AgentError::BadInput(format!("{raw}: {e}")))?;
+        let bytes =
+            std::fs::read(&path).map_err(|e| AgentError::BadInput(format!("{raw}: {e}")))?;
         total = total.saturating_add(bytes.len());
         if total > FILE_BUDGET {
             return Err(AgentError::BadInput(format!(

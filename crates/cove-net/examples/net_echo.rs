@@ -127,7 +127,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pushes,
             });
             let sock = cove_net::host_socket(&state);
-            let _server = serve(echo, n, Some(&sock)).await?;
+            let mut endpoints = vec![cove_net::Endpoint::Local(sock.clone())];
+            endpoints.extend(n.map(cove_net::Endpoint::Tailnet));
+            let _server = serve(echo, endpoints).await?;
             println!("serving; unix socket {}", sock.display());
             tokio::signal::ctrl_c().await?;
         }

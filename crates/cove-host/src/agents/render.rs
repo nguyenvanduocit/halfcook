@@ -44,7 +44,14 @@ pub fn transcript(events: &[SessionEvent]) -> String {
     events
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::UserPrompt { text, .. } => Some(format!("user: {text}")),
+            EventKind::UserPrompt {
+                text, from: None, ..
+            } => Some(format!("user: {text}")),
+            EventKind::UserPrompt {
+                text,
+                from: Some(from),
+                ..
+            } => Some(format!("{}: {text}", from.label())),
             EventKind::Text { text } => Some(format!("assistant: {text}")),
             EventKind::ToolUse { name, .. } => Some(format!("tool: {name}")),
             EventKind::Error { message, .. } => Some(format!("error: {message}")),
@@ -85,6 +92,7 @@ mod tests {
             text: t.into(),
             images: vec![],
             files: vec![],
+            from: None,
         }
     }
 

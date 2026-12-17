@@ -8,12 +8,13 @@ use cove_proto::AgentAddr;
 pub const START_WAIT: Duration = Duration::from_secs(60);
 
 /// Whether `caller` may deliver a message signed `from`. A local caller already holds every request
-/// of this host; a tailnet caller may only name its own host.
+/// of this host; a tailnet caller may only name its own host; a token holder is a person, not a host.
 #[must_use]
 pub fn allowed(caller: &Caller, from: &AgentAddr) -> bool {
     match caller {
         Caller::Local => true,
         Caller::Tailnet { hostname } => *hostname == from.host,
+        Caller::Token { .. } => false,
     }
 }
 

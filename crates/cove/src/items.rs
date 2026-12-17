@@ -13,12 +13,13 @@ use serde_json::Value;
 use shadcn::{
     BadgeVariant, BubbleAlign, BubbleProps, BubbleVariant, ButtonSize, ButtonVariant,
     CodeBlockContentProps, CodeBlockProps, MessageProps, Shimmer, ShimmerExt, badge, bubble,
-    button, code_block, input, message, native_select, native_select_option, tabs, theme, tooltip,
+    button, code_block, input, message, native_select, native_select_option, spinner, tabs, theme,
+    tooltip,
 };
 
 use crate::app::{
     AMBER, App, BLUE, GREEN, Pane, RED, Shot, State, VIOLET, column, mono, open_url, row, send,
-    send_open,
+    send_open, waiting_for,
 };
 use crate::diff::{FileDiff, Line, ToolBody};
 use crate::net::Cmd;
@@ -77,7 +78,7 @@ pub(crate) fn item_view(cx: &Cx, key: &str, item: &Item) -> Element {
     let space = if matches!(item, Item::Tool { .. } | Item::Thinking { .. }) {
         0.0
     } else {
-        10.0
+        4.0
     };
     div()
         .padding_y(space)
@@ -92,13 +93,25 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             text: body,
             images,
             files,
+            from,
             ..
         } => {
             let end = BubbleProps::default()
                 .variant(BubbleVariant::Secondary)
-                .align(BubbleAlign::End);
+                .align(BubbleAlign::End)
+                .max_width(0.9);
             message(MessageProps::default().align(BubbleAlign::End), |root| {
                 root.content(|c| {
+                    // A prompt the owner did not write says who did, so its turn does not look self-started.
+                    let c = match from {
+                        Some(from) => c.child(
+                            text(from.label())
+                                .named("prompt-from")
+                                .text_size(12.0)
+                                .text_color(t.muted_foreground),
+                        ),
+                        None => c,
+                    };
                     let c = if body.is_empty() {
                         c
                     } else {
@@ -119,11 +132,11 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             .into_element()
         }
         Item::Assistant { markdown: md } => div()
-            .child(crate::chat_text::reply(md, &|src, alt| {
-                reply_picture(cx, src, alt)
-            }))
+            .child(reply_markdown(cx, md))
             .into_element(),
-        Item::Thinking { text: body } => thought(cx, &format!("thinking/{key}"), body, false),
+        Item::Thinking { text: body } => {
+            thought(cx, &format!("thinking/{key}"), body, false, false)
+        }
         Item::Tool {
             id,
             name,
@@ -133,7 +146,9 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             children,
             ..
         } if crate::view::is_agent(name) => agent_rows(cx, id, input, result.as_ref(), children),
-        Item::Tool { name, input, .. } if name == "SendMessage" => sent_row(cx, input),
+        Item::Tool {
+            id, name, input, ..
+        } if name == "SendMessage" => sent_row(cx, id, input),
         // Shown once the call has a result; until then the question card below it is where it is answered.
         Item::Tool { name, body, .. } if name == "AskUserQuestion" => match body {
             ToolBody::Asked(asked) => asked_list(asked).into_element(),
@@ -183,8 +198,9 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
     }
 }
 
-/// A thought as a step row that opens to its words. The one Claude is writing shimmers and stands open.
-pub(crate) fn thought(cx: &Cx, key: &str, words: &str, writing: bool) -> Element {
+/// A thought as a step row that opens to its words; `open` until the user closes it. The one Claude is writing
+/// shimmers.
+pub(crate) fn thought(cx: &Cx, key: &str, words: &str, open: bool, writing: bool) -> Element {
     let words = words.trim().to_owned();
     let s = Step {
         glyph: Icon::Brain,
@@ -192,21 +208,18 @@ pub(crate) fn thought(cx: &Cx, key: &str, words: &str, writing: bool) -> Element
         detail: String::new(),
         loading: writing,
         failed: false,
-        open_by_default: writing,
+        open_by_default: open,
     };
     let body: Option<Rc<dyn Fn() -> Element>> = (!words.is_empty()).then(|| {
         Rc::new(move || {
-            section(
-                crate::chat_text::plain(&words)
-                    .text_size(13.0)
-                    .line_height(20.0)
-                    .italic(true)
-                    .text_color(theme().muted_foreground),
-            )
-            .into_element()
+            crate::chat_text::plain(&words)
+                .text_size(13.0)
+                .line_height(20.0)
+                .text_color(theme().muted_foreground)
+                .into_element()
         }) as Rc<dyn Fn() -> Element>
     });
-    step(cx, key, s, Opens::Card, None, body)
+    step(cx, key, s, Some(400.0), None, body)
 }
 
 /// A sent message's images, each shown once loaded.
@@ -265,19 +278,21 @@ fn save_file(app: &App, f: &cove_proto::FileRef) {
         return;
     };
     let (file, name, app) = (f.id.clone(), f.name.clone(), app.clone());
-    let chosen = gui::mailbox(move |to: Result<Option<std::path::PathBuf>, String>| match to {
-        Ok(Some(to)) => send(
-            &app,
-            Cmd::SaveFile {
-                host: host.clone(),
-                session: session.clone(),
-                file: file.clone(),
-                to,
-            },
-        ),
-        Ok(None) => {}
-        Err(e) => crate::app::fail(e),
-    });
+    let chosen = gui::mailbox(
+        move |to: Result<Option<std::path::PathBuf>, String>| match to {
+            Ok(Some(to)) => send(
+                &app,
+                Cmd::SaveFile {
+                    host: host.clone(),
+                    session: session.clone(),
+                    file: file.clone(),
+                    to,
+                },
+            ),
+            Ok(None) => {}
+            Err(e) => crate::app::fail(e),
+        },
+    );
     let spawned = std::thread::Builder::new()
         .name("file-saver".to_owned())
         .spawn(move || {
@@ -291,6 +306,18 @@ fn save_file(app: &App, f: &cove_proto::FileRef) {
 
 /// An image a reply names: an http(s) URL this app downloads, or a file on the session's host (absolute,
 /// `~/`-relative or relative to its project). Asked for once it shows; other sources show as their alt text.
+/// Claude's markdown `md`: its images drawn, the files it cites opened in the side panel on a click.
+fn reply_markdown(cx: &Cx, md: &str) -> Element {
+    let (app, pane) = (cx.app.clone(), cx.pane);
+    crate::chat_text::reply(
+        md,
+        &crate::chat_text::Links {
+            picture: &|src, alt| reply_picture(cx, src, alt),
+            open: Rc::new(move |path| crate::file_view::open(&app, pane, path)),
+        },
+    )
+}
+
 fn reply_picture(cx: &Cx, src: &str, alt: &str) -> Element {
     let t = theme();
     let label = if alt.is_empty() { src } else { alt }.to_owned();
@@ -403,26 +430,20 @@ pub(crate) struct Step {
     pub open_by_default: bool,
 }
 
-/// How an open step shows what it holds.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Opens {
-    /// One call's details in a card hanging from the row.
-    Card,
-    /// Rows of their own under the row, behind a vertical line; at most `max_height` tall, then scrolled.
-    Rows { max_height: Option<f32> },
-}
-
-/// Where the rows a step opens start, from the column's edge: the row's label sits there too.
-const RAIL_OFFSET: f32 = 21.0;
+/// Where the line of an open step's rows sits, from the text's edge: under the step icon's left edge.
+const RAIL_LINE: f32 = 0.0;
+/// Where an open step's rows start, from the text's edge: just past the line.
+const RAIL_OFFSET: f32 = 10.0;
 
 /// One step of a turn as a row: its icon, its label, its detail. Hovering or opening it brightens it and shows a
-/// chevron where the icon was; clicking it opens `body`, built only while open. The open state is kept by `key`
-/// across re-renders: the key is in the pane's set while the step differs from `open_by_default`.
+/// chevron where the icon was; clicking it opens `body`, built only while open, under the row behind a vertical
+/// line, at most `max_height` tall, then scrolled. The open state is kept by `key` across re-renders: the key is
+/// in the pane's set while the step differs from `open_by_default`.
 pub(crate) fn step(
     cx: &Cx,
     key: &str,
     s: Step,
-    opens: Opens,
+    max_height: Option<f32>,
     trail: Option<Element>,
     body: Option<Rc<dyn Fn() -> Element>>,
 ) -> Element {
@@ -437,7 +458,7 @@ pub(crate) fn step(
     let (glyph, failed) = (s.glyph, s.failed);
     let slot = div()
         .width(22.0)
-        .height(22.0)
+        .height(20.0)
         .margin_right(4.0)
         .display(Display::Flex)
         .align_items(Align::Center)
@@ -473,6 +494,7 @@ pub(crate) fn step(
     let label_color = move || if active() { fg } else { muted_fg };
     let label = text(s.label)
         .text_size(14.0)
+        .line_height(20.0)
         .nowrap(true)
         .flex_shrink(0.0)
         .text_color(label_color);
@@ -484,26 +506,9 @@ pub(crate) fn step(
     } else {
         label.into_element()
     };
-    let card = opens == Opens::Card;
     let header = row(0.0)
         .named("step")
         .padding_x(8.0)
-        .padding_y(4.0)
-        .border(1.0)
-        .border_color(move || {
-            if card && open.get() {
-                t.border
-            } else {
-                Color::TRANSPARENT
-            }
-        })
-        .radius_top(move || if !card && open.get() { 999.0 } else { 10.0 })
-        .radius_bottom(move || match (card, open.get()) {
-            (true, true) => 0.0,
-            (false, true) => 999.0,
-            _ => 10.0,
-        })
-        .background(move || open.get().then_some(t.muted))
         .on_hover(move |on| hovered.set(on))
         .when(can_open, |r| {
             r.cursor(Cursor::Pointer).on_click(move |_| {
@@ -525,6 +530,7 @@ pub(crate) fn step(
                     r.child(
                         text(s.detail)
                             .text_size(14.0)
+                            .line_height(20.0)
                             .truncate(true)
                             .flex_shrink(1.0)
                             .min_width(0.0)
@@ -536,28 +542,20 @@ pub(crate) fn step(
     let opened = body.map(|body| {
         show(
             move || open.get(),
-            move || match opens {
-                Opens::Card => div()
-                    .border(1.0)
-                    .border_top(0.0)
-                    .border_color(theme().border)
-                    .radius_bottom(10.0)
-                    .max_height(400.0)
-                    .overflow(Overflow::Scroll)
-                    .child(body()),
-                Opens::Rows { max_height } => div()
+            move || {
+                div()
                     .padding_x(13.0)
-                    .padding_top(4.0)
+                    .padding_top(2.0)
                     .when_some(max_height, |d, h| {
                         d.max_height(h).overflow(Overflow::Scroll)
                     })
-                    .child(rail(body())),
+                    .child(rail(body()))
             },
         )
     });
+    // Hang the row into the margin by its padding and the slot's inset, so its icon lines up with the text.
     column(0.0)
         .margin_x(-13.0)
-        .margin_bottom(4.0)
         .child(header)
         .when_some(opened, Div::child)
         .into_element()
@@ -566,8 +564,8 @@ pub(crate) fn step(
 /// `rows` indented behind a thin vertical line, as an open step's rows.
 pub(crate) fn rail(rows: impl IntoElement) -> Div {
     div()
-        .margin_left(1.0)
-        .padding_left(RAIL_OFFSET - 2.0)
+        .margin_left(RAIL_LINE)
+        .padding_left(RAIL_OFFSET - RAIL_LINE - 1.0)
         .border_left(1.0)
         .border_color(theme().border)
         .child(rows)
@@ -617,7 +615,7 @@ fn tool_card(
         cx,
         &step_key,
         s,
-        Opens::Card,
+        Some(400.0),
         trail,
         Some(Rc::new(move || {
             tool_body(&inner, &key, &name, &body, result.as_ref(), &children).into_element()
@@ -627,9 +625,18 @@ fn tool_card(
 
 /// An agent the main session launched, as content: "Ran subagent" with what it does and its model, then, once
 /// it answered, "Report from subagent". Either opens the agent in the right pane.
-fn agent_rows(cx: &Cx, id: &str, input: &Value, result: Option<&ToolResult>, children: &[Item]) -> Element {
+fn agent_rows(
+    cx: &Cx,
+    id: &str,
+    input: &Value,
+    result: Option<&ToolResult>,
+    children: &[Item],
+) -> Element {
     let what = present::tool_summary("Agent", input);
-    let model = input.get("model").and_then(Value::as_str).map(present::model_name);
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(present::model_name);
     let reported = has_report(result, children);
     let (pane, tool) = (cx.pane, id.to_owned());
     let running = move || {
@@ -640,7 +647,15 @@ fn agent_rows(cx: &Cx, id: &str, input: &Value, result: Option<&ToolResult>, chi
                 .any(|x| x.tool_use_id.as_deref() == Some(tool.as_str()))
         })
     };
-    let launched = agent_row("agent-launched", id, cx.pane, "Ran subagent", &what, model, false);
+    let launched = agent_row(
+        "agent-launched",
+        id,
+        cx.pane,
+        "Ran subagent",
+        &what,
+        model,
+        false,
+    );
     let (pane, tool, what) = (cx.pane, id.to_owned(), what.clone());
     column(10.0)
         .child(launched)
@@ -648,7 +663,15 @@ fn agent_rows(cx: &Cx, id: &str, input: &Value, result: Option<&ToolResult>, chi
             move || reported && !running(),
             move |done: &bool| {
                 if *done {
-                    agent_row("agent-report", &tool, pane, "Report from subagent", &what, None, true)
+                    agent_row(
+                        "agent-report",
+                        &tool,
+                        pane,
+                        "Report from subagent",
+                        &what,
+                        None,
+                        true,
+                    )
                 } else {
                     Element::Empty
                 }
@@ -658,22 +681,55 @@ fn agent_rows(cx: &Cx, id: &str, input: &Value, result: Option<&ToolResult>, chi
 }
 
 /// Words the main session sent: to one of its agents, "Sent to subagent" with what it does, opening it; to anyone
-/// else, "Sent to" with the recipient.
-fn sent_row(cx: &Cx, input: &Value) -> Element {
+/// else, a "Sent to" step with the recipient, by name when it has written here, that opens on the words.
+fn sent_row(cx: &Cx, id: &str, input: &Value) -> Element {
     let to = input.get("to").and_then(Value::as_str).unwrap_or_default();
     let agent = cx.pane.transcript.with_untracked(|t| match t.agent(to) {
-        Some(Item::Tool { id, input, .. }) => Some((id.clone(), present::tool_summary("Agent", input))),
+        Some(Item::Tool { id, input, .. }) => {
+            Some((id.clone(), present::tool_summary("Agent", input)))
+        }
         _ => None,
     });
     match agent {
-        Some((id, what)) => agent_row("agent-sent", &id, cx.pane, "Sent to subagent", &what, None, true),
+        Some((id, what)) => agent_row(
+            "agent-sent",
+            &id,
+            cx.pane,
+            "Sent to subagent",
+            &what,
+            None,
+            true,
+        ),
         None => {
-            let t = theme();
-            row(8.0)
-                .named("sent-to")
-                .child(text("Sent to").text_color(t.muted_foreground).flex_shrink(0.0))
-                .child(text(to.to_owned()).truncate(true).min_width(0.0))
-                .into_element()
+            let recipient = cx
+                .pane
+                .transcript
+                .with_untracked(|t| t.peer_name(to).map(str::to_owned))
+                .unwrap_or_else(|| to.to_owned());
+            let words = input
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let s = Step {
+                glyph: Icon::Send,
+                label: "Sent to".to_owned(),
+                detail: recipient,
+                loading: false,
+                failed: false,
+                open_by_default: false,
+            };
+            let body: Option<Rc<dyn Fn() -> Element>> = (!words.is_empty()).then(|| {
+                Rc::new(move || {
+                    crate::chat_text::plain(&words)
+                        .named("sent-words")
+                        .text_size(13.0)
+                        .line_height(20.0)
+                        .into_element()
+                }) as Rc<dyn Fn() -> Element>
+            });
+            step(cx, &format!("sent/{id}"), s, None, None, body)
         }
     }
 }
@@ -694,22 +750,29 @@ fn agent_row(
         .named(name)
         .cursor(Cursor::Pointer)
         .on_click(move |_| crate::side_tabs::open_agent(pane, id.clone()))
-        .child(text(label.to_owned()).text_color(t.muted_foreground).flex_shrink(0.0))
+        .child(
+            text(label.to_owned())
+                .text_color(t.muted_foreground)
+                .flex_shrink(0.0),
+        )
         .child(text(what.to_owned()).truncate(true).min_width(0.0))
-        .when_some(model, |r, m| r.child(text(m).text_color(t.muted_foreground).flex_shrink(0.0)))
+        .when_some(model, |r, m| {
+            r.child(text(m).text_color(t.muted_foreground).flex_shrink(0.0))
+        })
         .when(chevron, |r| {
-            r.child(icon(Icon::ChevronRight).size(14.0).text_color(t.muted_foreground))
+            r.child(
+                icon(Icon::ChevronRight)
+                    .size(14.0)
+                    .text_color(t.muted_foreground),
+            )
         })
         .into_element()
 }
 
 /// The agent answered: a foreground agent's result is its report; a background one's is its last reply.
 fn has_report(result: Option<&ToolResult>, children: &[Item]) -> bool {
-    let launched_only = result.is_some_and(|r| {
-        r.content
-            .to_string()
-            .contains("Async agent launched")
-    });
+    let launched_only =
+        result.is_some_and(|r| r.content.to_string().contains("Async agent launched"));
     if result.is_some() && !launched_only {
         return true;
     }
@@ -763,7 +826,7 @@ fn tool_body(
             MAX_TOOL_TEXT,
         )),
     };
-    let mut col = column(0.0).child(section(input));
+    let mut col = column(8.0).child(input);
     if let Some(r) = result {
         let shown = present::cut(&present::result_text(&r.content), MAX_TOOL_TEXT);
         let images = present::result_images(&r.content);
@@ -778,35 +841,19 @@ fn tool_body(
         if !images.is_empty() {
             out = out.child(result_pictures(cx, key, &images));
         }
-        col = col.child(section(out).border_top(1.0).border_color(t.border));
+        col = col.child(out);
     }
     if !children.is_empty() {
         let nested = children
             .iter()
             .enumerate()
             .map(|(i, c)| item_view(cx, &format!("{key}/{i}"), c));
-        col = col.child(
-            section(column(10.0).children(nested))
-                .border_top(1.0)
-                .border_color(t.border),
-        );
+        col = col.child(column(0.0).children(nested));
     }
     col
 }
 
-/// Where a step's label starts inside its row: the row's padding, the icon slot and its gap.
-const LABEL_INSET: f32 = 34.0;
-
-/// One part of an open card, starting under the row's label: its input, its output, or the steps it ran.
-fn section(content: impl IntoElement) -> Div {
-    div()
-        .padding_left(LABEL_INSET)
-        .padding_right(12.0)
-        .padding_y(8.0)
-        .child(content)
-}
-
-/// Monospaced, wrapped, selectable text inside a tool card.
+/// Monospaced, wrapped, selectable text inside an open tool call.
 fn tool_text(s: &str) -> Div {
     div().child(
         crate::chat_text::plain(s)
@@ -881,8 +928,49 @@ fn tool_language(name: &str) -> &'static str {
     }
 }
 
-fn answer(cx: &Cx, req: impl FnOnce(SessionId) -> Request) {
-    send_open(&cx.app, cx.pane, req);
+/// The card a request answers, if it answers one.
+fn answered_card(req: &Request) -> Option<&RequestId> {
+    match req {
+        Request::AnswerPermission { request_id, .. }
+        | Request::AnswerQuestion { request_id, .. }
+        | Request::AnswerPlan { request_id, .. }
+        | Request::AnswerElicitation { request_id, .. } => Some(request_id),
+        _ => None,
+    }
+}
+
+/// A button that answers card `rid` with `req`. While an answer to the card waits for the host, each of the card's
+/// buttons is disabled, so a second press sends nothing, and the one pressed shows a spinner.
+fn answer_button(
+    cx: &Cx,
+    rid: &RequestId,
+    label: &'static str,
+    variant: ButtonVariant,
+    req: impl Fn(SessionId) -> Request + 'static,
+) -> shadcn::Button {
+    let s = cx.app.s;
+    let (app, pane, card) = (cx.app.clone(), cx.pane, rid.clone());
+    let answering = Computed::new(move || waiting_for(s, |r| answered_card(r) == Some(&card)));
+    let pressed = Signal::new(false);
+    button(variant, ButtonSize::Sm)
+        .disabled(move || answering.get())
+        .child(dynamic_view(
+            move || pressed.get() && answering.get(),
+            move |spin: &bool| {
+                if *spin {
+                    row(6.0)
+                        .child(spinner().size(12.0))
+                        .child(text(label))
+                        .into_element()
+                } else {
+                    text(label).into_element()
+                }
+            },
+        ))
+        .on_click(move |_| {
+            pressed.set(true);
+            send_open(&app, pane, &req);
+        })
 }
 
 fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element {
@@ -897,17 +985,14 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
         } => {
             let decide =
                 |label: &'static str, variant: ButtonVariant, decision: PermissionDecision| {
-                    let (cx, rid) = (cx.clone(), request_id.clone());
-                    button(variant, ButtonSize::Sm)
-                        .child(label)
-                        .on_click(move |_| {
-                            let (rid, decision) = (rid.clone(), decision.clone());
-                            answer(&cx, |session| Request::AnswerPermission {
-                                session,
-                                request_id: rid,
-                                decision,
-                            });
-                        })
+                    let rid = request_id.clone();
+                    answer_button(cx, request_id, label, variant, move |session| {
+                        Request::AnswerPermission {
+                            session,
+                            request_id: rid.clone(),
+                            decision: decision.clone(),
+                        }
+                    })
                 };
             card_box(
                 Color::hex(AMBER),
@@ -953,12 +1038,7 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
                 .filter(|(m, _, _)| *m != cove_proto::PermissionMode::Plan)
                 .map(|(_, v, label)| native_select_option(v, label))
                 .collect();
-            let (a, b, r1, r2) = (
-                cx.clone(),
-                cx.clone(),
-                request_id.clone(),
-                request_id.clone(),
-            );
+            let (r1, r2) = (request_id.clone(), request_id.clone());
             card_box(
                 Color::hex(VIOLET),
                 Icon::ListChecks,
@@ -969,41 +1049,36 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
                     .padding(10.0)
                     .radius(6.0)
                     .background(t.background)
-                    .child(crate::chat_text::reply(plan, &|src, alt| {
-                        reply_picture(cx, src, alt)
-                    })),
+                    .child(reply_markdown(cx, plan)),
             )
             .child(
                 row(8.0)
                     .child(text("Then:").text_size(13.0))
                     .child(native_select(options).model(mode))
-                    .child(
-                        button(ButtonVariant::Default, ButtonSize::Sm)
-                            .child("Approve")
-                            .on_click(move |_| {
-                                let (rid, mode_after) =
-                                    (r1.clone(), present::mode_of(&mode.get_untracked()));
-                                answer(&a, |session| Request::AnswerPlan {
-                                    session,
-                                    request_id: rid,
-                                    approve: true,
-                                    mode_after,
-                                });
-                            }),
-                    )
-                    .child(
-                        button(ButtonVariant::Outline, ButtonSize::Sm)
-                            .child("Keep planning")
-                            .on_click(move |_| {
-                                let rid = r2.clone();
-                                answer(&b, |session| Request::AnswerPlan {
-                                    session,
-                                    request_id: rid,
-                                    approve: false,
-                                    mode_after: None,
-                                });
-                            }),
-                    ),
+                    .child(answer_button(
+                        cx,
+                        request_id,
+                        "Approve",
+                        ButtonVariant::Default,
+                        move |session| Request::AnswerPlan {
+                            session,
+                            request_id: r1.clone(),
+                            approve: true,
+                            mode_after: present::mode_of(&mode.get_untracked()),
+                        },
+                    ))
+                    .child(answer_button(
+                        cx,
+                        request_id,
+                        "Keep planning",
+                        ButtonVariant::Outline,
+                        move |session| Request::AnswerPlan {
+                            session,
+                            request_id: r2.clone(),
+                            approve: false,
+                            mode_after: None,
+                        },
+                    )),
             )
             .into_element()
         }
@@ -1013,17 +1088,14 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
             url,
         } => {
             let reply = |label: &'static str, variant: ButtonVariant, action: ElicitationAction| {
-                let (cx, rid) = (cx.clone(), request_id.clone());
-                button(variant, ButtonSize::Sm)
-                    .child(label)
-                    .on_click(move |_| {
-                        let (rid, action) = (rid.clone(), action.clone());
-                        answer(&cx, |session| Request::AnswerElicitation {
-                            session,
-                            request_id: rid,
-                            action,
-                        });
-                    })
+                let rid = request_id.clone();
+                answer_button(cx, request_id, label, variant, move |session| {
+                    Request::AnswerElicitation {
+                        session,
+                        request_id: rid.clone(),
+                        action: action.clone(),
+                    }
+                })
             };
             let link = url.clone().map(|u| {
                 let target = u.clone();
@@ -1063,63 +1135,95 @@ fn pending_card(cx: &Cx, request_id: &RequestId, card: &PendingCard) -> Element 
     }
 }
 
-/// An answered question, as an event in the conversation: a "Claude asked" card holding the question and the
-/// user's answer; several questions as tabs titled by their headers.
+/// An answered question, as an event in the conversation: a card holding the question and the user's answer as
+/// one box; several questions as tabs titled by their headers.
 fn asked_list(asked: &[present::Asked]) -> Div {
-    let card = card_box(theme().muted_foreground, Icon::CircleHelp, "Claude asked").named("asked");
-    let [one] = asked else {
-        let asked = asked.to_vec();
-        return card.child(tabs(gui::Bind::default_value("0".to_owned()), move |cx| {
-            let mut parts = vec![cx.list(|l| {
-                asked
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        let title = if a.header.is_empty() {
-                            format!("Question {}", i.saturating_add(1))
-                        } else {
-                            a.header.clone()
-                        };
-                        l.trigger(i.to_string(), title)
-                    })
-                    .collect()
-            })];
-            parts.extend(
-                asked
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| cx.content(i.to_string()).child(asked_answer(a)).finish()),
-            );
-            parts
-        }));
-    };
-    card.child(
-        column(6.0)
+    let t = theme();
+    let content = match asked {
+        [one] => column(8.0)
             .when(!one.header.is_empty(), |c| {
                 c.child(row(0.0).child(badge(BadgeVariant::Secondary).child(one.header.clone())))
             })
-            .child(asked_answer(one)),
-    )
+            .child(asked_answer(one))
+            .into_element(),
+        _ => {
+            let asked = asked.to_vec();
+            tabs(gui::Bind::default_value("0".to_owned()), move |cx| {
+                let mut parts = vec![cx.list(|l| {
+                    asked
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            let title = if a.header.is_empty() {
+                                format!("Question {}", i.saturating_add(1))
+                            } else {
+                                a.header.clone()
+                            };
+                            l.trigger(i.to_string(), title)
+                        })
+                        .collect()
+                })];
+                parts.extend(
+                    asked
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| cx.content(i.to_string()).child(asked_answer(a)).finish()),
+                );
+                parts
+            })
+            .into_element()
+        }
+    };
+    div()
+        .named("asked")
+        .padding(12.0)
+        .radius(10.0)
+        .border(1.0)
+        .border_color(t.border)
+        .background(t.card)
+        .child(content)
 }
 
-/// The question in muted words, then the answer with a check, or "Not answered".
+/// The question and its answer as one box: the question on top, a hairline, then the answer with a check, or
+/// "Not answered".
 fn asked_answer(a: &present::Asked) -> Div {
     let t = theme();
     let answer = match &a.answer {
         Some(answer) => row(6.0)
             .align_items(Align::Start)
-            .child(icon(Icon::Check).size(14.0).text_color(Color::hex(GREEN)).margin_top(3.0))
+            .child(
+                icon(Icon::Check)
+                    .size(14.0)
+                    .text_color(Color::hex(GREEN))
+                    .margin_top(3.0),
+            )
             .child(text(answer.clone()).font_weight(500).min_width(0.0)),
-        None => row(0.0).child(text("Not answered").italic(true).text_color(t.muted_foreground)),
-    };
-    column(6.0)
-        .child(
-            text(a.question.clone())
-                .text_size(13.0)
-                .line_height(20.0)
+        None => row(0.0).child(
+            text("Not answered")
+                .italic(true)
                 .text_color(t.muted_foreground),
+        ),
+    };
+    column(0.0)
+        .radius(8.0)
+        .border(1.0)
+        .border_color(t.border)
+        .background(t.background)
+        .child(
+            div().padding_x(12.0).padding_y(8.0).child(
+                text(a.question.clone())
+                    .text_size(13.0)
+                    .line_height(20.0)
+                    .text_color(t.muted_foreground),
+            ),
         )
-        .child(answer)
+        .child(
+            answer
+                .padding_x(12.0)
+                .padding_y(8.0)
+                .border_top(1.0)
+                .border_color(t.border),
+        )
 }
 
 fn question_card(cx: &Cx, request_id: &RequestId, questions: &Value) -> Element {
@@ -1132,46 +1236,59 @@ fn question_card(cx: &Cx, request_id: &RequestId, questions: &Value) -> Element 
         for o in &q.options {
             let (label, l2, multi) = (o.label.clone(), o.label.clone(), q.multi);
             let chosen = move || picked.with(|p| p.get(qi).is_some_and(|x| x.labels.contains(&l2)));
-            let mark_chosen = chosen.clone();
+            let (mark_chosen, label_chosen) = (chosen.clone(), chosen.clone());
             let shown = o.label.clone();
+            let (lit, border, lit_bg, card_bg) =
+                (t.foreground, t.border, t.foreground.opacity(0.08), t.card);
             options = options.child(
-                row(10.0)
+                column(2.0)
+                    .named("question-option")
+                    .padding_x(12.0)
+                    .padding_y(8.0)
+                    .radius(8.0)
+                    .border(1.0)
+                    .border_color(move || if chosen() { lit } else { border })
+                    .background(move || if mark_chosen() { lit_bg } else { card_bg })
+                    .cursor(Cursor::Pointer)
+                    .on_click(move |_| {
+                        picked.update(|p| {
+                            if let Some(x) = p.get_mut(qi) {
+                                x.toggle(&label, multi);
+                            }
+                        });
+                    })
                     .child(
-                        button(
-                            move || {
-                                if chosen() {
-                                    ButtonVariant::Default
-                                } else {
-                                    ButtonVariant::Outline
-                                }
-                            },
-                            ButtonSize::Sm,
-                        )
-                        .child(text_bound(move || {
-                            let mark = match (multi, mark_chosen()) {
+                        text_bound(move || {
+                            let mark = match (multi, label_chosen()) {
                                 (false, _) => "",
                                 (true, true) => "■ ",
                                 (true, false) => "□ ",
                             };
                             format!("{mark}{shown}")
-                        }))
-                        .on_click(move |_| {
-                            picked.update(|p| {
-                                if let Some(x) = p.get_mut(qi) {
-                                    x.toggle(&label, multi);
-                                }
-                            });
-                        }),
+                        })
+                        .text_size(13.0)
+                        .line_height(20.0)
+                        .font_weight(500),
                     )
-                    .child(
-                        text(o.description.clone())
-                            .text_size(12.0)
-                            .text_color(t.muted_foreground),
-                    ),
+                    .when(!o.description.is_empty(), |c| {
+                        c.child(
+                            text(o.description.clone())
+                                .text_size(12.0)
+                                .line_height(18.0)
+                                .text_color(t.muted_foreground),
+                        )
+                    }),
             );
         }
         card = card.child(
             column(6.0)
+                // A hairline between questions, so each one's options and "Other…" read as its own.
+                .when(qi > 0, |c| {
+                    c.border_top(1.0)
+                        .border_color(t.border)
+                        .padding_top(12.0)
+                        .margin_top(4.0)
+                })
                 .when(!q.header.is_empty(), |c| {
                     c.child(row(0.0).child(badge(BadgeVariant::Secondary).child(q.header.clone())))
                 })
@@ -1195,21 +1312,17 @@ fn question_card(cx: &Cx, request_id: &RequestId, questions: &Value) -> Element 
                 })),
         );
     }
-    let (a, rid) = (cx.clone(), request_id.clone());
-    card.child(
-        row(0.0).child(
-            button(ButtonVariant::Default, ButtonSize::Sm)
-                .child("Submit")
-                .on_click(move |_| {
-                    let answers = present::answers(&qs, &picked.get_untracked());
-                    let rid = rid.clone();
-                    answer(&a, |session| Request::AnswerQuestion {
-                        session,
-                        request_id: rid,
-                        answers,
-                    });
-                }),
-        ),
-    )
+    let rid = request_id.clone();
+    card.child(row(0.0).child(answer_button(
+        cx,
+        request_id,
+        "Submit",
+        ButtonVariant::Default,
+        move |session| Request::AnswerQuestion {
+            session,
+            request_id: rid.clone(),
+            answers: present::answers(&qs, &picked.get_untracked()),
+        },
+    )))
     .into_element()
 }

@@ -15,9 +15,9 @@ use claude_code_agent::{
 };
 use cove_proto::{
     AttachFrom, ContextUse, ControlPush, DraftBlock, Effort, ElicitationAction, ErrorKind,
-    EventKind, FileInput, FileRef, ImageId, ImageInput, PermissionDecision, PermissionMode, ProjectId, QueuedPrompt,
-    RequestId, SessionEvent, SessionId, SessionLive, SessionStatus, TaskInfo, TitleSource,
-    auto_title,
+    EventKind, FileInput, FileRef, ImageId, ImageInput, PermissionDecision, PermissionMode,
+    Priority, ProjectId, QueuedPrompt, RequestId, SessionEvent, SessionId, SessionLive,
+    SessionStatus, TaskInfo, TaskKind, TitleSource, auto_title,
 };
 use futures_util::StreamExt as _;
 use serde_json::Value;
@@ -30,12 +30,12 @@ const ACCOUNT_RETRIES: u32 = 3;
 
 use crate::accounts::{AccountPool, Checkout, Lease};
 use crate::eventlog::EventLog;
-use cove_proto::MAX_FILES;
 use crate::images::{ImageStore, MAX_IMAGES_PER_PROMPT};
 use crate::launcher::Launcher;
 use crate::mapping::{map_event, map_stopped_turn_end};
 use crate::procscan::{DAEMON_PID_VAR, Holder, ProcScan};
 use crate::store::{SessionRecord, Store, StoreError};
+use cove_proto::MAX_FILES;
 
 /// What every session of this host shares.
 pub struct HostCtx {
@@ -118,6 +118,8 @@ pub enum SessionError {
     Closed,
     #[error("prompt {0} is not waiting in the queue")]
     NoSuchQueued(String),
+    #[error("the session is busy; ask for a recap once its turn ends")]
+    Busy,
 }
 
 /// A session's running `claude` process.
@@ -125,7 +127,6 @@ pub enum SessionError {
 pub struct CliProcess {
     /// `None` for a CLI without a process of its own (a replay).
     pub pid: Option<u32>,
-    pub version: Option<String>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
@@ -145,6 +146,9 @@ enum Cmd {
         text: String,
         images: Vec<ImageInput>,
         files: Vec<FileInput>,
+        priority: Priority,
+        /// The person wrote it: a question Claude waits on stops the turn first, keeping the queue.
+        stops_question: bool,
         reply: Reply<()>,
     },
     Interrupt(Reply<()>),
@@ -178,11 +182,40 @@ enum Cmd {
     Archive(bool, Reply<()>),
     /// Ends the `claude` process; the next prompt starts a fresh one that resumes the session.
     RestartCli(Reply<()>),
+    Recap(bool, Reply<()>),
     /// The running `claude` process, if any.
     Claude(oneshot::Sender<Option<Session>>),
     Status(oneshot::Sender<(SessionStatus, bool)>),
+    /// Stop driving `claude` without ending it, for a restart that keeps it running.
+    #[cfg(unix)]
+    Detach(oneshot::Sender<Option<Survivor>>),
     Shutdown(oneshot::Sender<()>),
 }
+
+/// A session whose `claude` keeps running across a host restart: what the host after the `exec` needs to drive it
+/// again, written down by the host before it ([`SessionHandle::detach`], [`SessionHandle::spawn`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Saved {
+    detached: claude_code_agent::Detached,
+    turn: Option<Turn>,
+    /// The seat the CLI runs on; its environment was set at start, so it cannot change.
+    seat: Option<String>,
+    status: SessionStatus,
+    task_tools: BTreeMap<String, String>,
+    interrupted: bool,
+    rate_limited: bool,
+}
+
+/// A detached `claude`: what to write down, and its stdin, stdout and stderr to hand over.
+#[cfg(unix)]
+pub struct Survivor {
+    pub saved: Saved,
+    pub fds: [std::os::fd::OwnedFd; 3],
+}
+
+/// No CLI survives a restart on Windows, which restarts as a new process.
+#[cfg(not(unix))]
+pub enum Survivor {}
 
 /// A question from the CLI that waits for a person.
 enum Ask {
@@ -238,9 +271,15 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     /// Starts the session task. A session that ran Claude before (it has a Claude session id) comes
-    /// back `Stopped`: its process did not survive the host restart.
+    /// back `Stopped`: its process did not survive the host restart, unless the host before the restart
+    /// handed it over (`survivor`), and then it goes on.
     #[must_use]
-    pub fn spawn(ctx: Arc<HostCtx>, record: SessionRecord, log: EventLog) -> SessionHandle {
+    pub fn spawn(
+        ctx: Arc<HostCtx>,
+        record: SessionRecord,
+        log: EventLog,
+        survivor: Option<Survivor>,
+    ) -> SessionHandle {
         let (tx, rx) = mpsc::channel(64);
         let (asks_tx, asks_rx) = mpsc::unbounded_channel();
         let (live, _) = broadcast::channel(1024);
@@ -262,6 +301,7 @@ impl SessionHandle {
             asks_tx,
             queue: VecDeque::new(),
             turn: None,
+            recap_reply: None,
             interrupted: false,
             pending: BTreeMap::new(),
             tasks: Vec::new(),
@@ -280,10 +320,39 @@ impl SessionHandle {
             branch: None,
             context: None,
             announced: None,
+            handed_over: false,
         };
         tokio::spawn(async move {
-            if actor.status != status {
+            // A request the log leaves open died with the process that asked it: nothing can answer it now.
+            // A surviving CLI asks again what it still waits for, under a new id.
+            for request_id in actor.log.open_requests() {
+                actor.emit(EventKind::RequestResolved {
+                    request_id,
+                    by: "stopped".to_owned(),
+                });
+            }
+            #[cfg(unix)]
+            if let Some(survivor) = survivor
+                && actor.adopt(survivor).await
+            {
+                actor.run(rx, asks_rx).await;
+                return;
+            }
+            #[cfg(not(unix))]
+            let _ = survivor;
+            // A turn the log leaves open was cut off with the host: say so, which also closes it.
+            if actor.log.turn_open() {
+                actor.emit(EventKind::Error {
+                    kind: ErrorKind::Generic,
+                    message: "cove-host stopped during the turn".into(),
+                });
+                actor.set_status(status, Some(ErrorKind::Generic));
+            } else if actor.status != status {
                 actor.set_status(status, None);
+            }
+            if record.info.shells != 0 {
+                // Its shells ended with the `claude` that ran them.
+                actor.publish_shells();
             }
             actor.run(rx, asks_rx).await;
         });
@@ -299,7 +368,8 @@ impl SessionHandle {
         rx.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Queues a prompt; it is sent when the running turn (if any) ends.
+    /// Queues the person's prompt; it is sent when the running turn (if any) ends. A question Claude waits
+    /// on stops the turn, as Esc does in the CLI, so the prompt starts right after it.
     pub async fn prompt(
         &self,
         text: String,
@@ -310,6 +380,27 @@ impl SessionHandle {
             text,
             images,
             files,
+            priority: Priority::Later,
+            stops_question: true,
+            reply,
+        })
+        .await
+    }
+
+    /// Takes a prompt in as `priority` says: queued, into the running turn, or in place of it.
+    pub async fn send(
+        &self,
+        text: String,
+        images: Vec<ImageInput>,
+        files: Vec<FileInput>,
+        priority: Priority,
+    ) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Prompt {
+            text,
+            images,
+            files,
+            priority,
+            stops_question: false,
             reply,
         })
         .await
@@ -465,6 +556,12 @@ impl SessionHandle {
         self.call(Cmd::RestartCli).await
     }
 
+    /// Asks the CLI for a recap of the session (`/recap`), logged as `EventKind::Recap`; answers once it is.
+    /// See `Request::Recap` for what `owner` changes.
+    pub async fn recap(&self, owner: bool) -> Result<(), SessionError> {
+        self.call(|reply| Cmd::Recap(owner, reply)).await
+    }
+
     /// What fills the context window, counted exactly by the CLI (`get_context_usage`, detail `full`); `None` while
     /// no `claude` runs. The CLI answers outside the session task, so events keep flowing while it counts.
     pub async fn context_detail(&self) -> Result<Option<Value>, SessionError> {
@@ -479,10 +576,7 @@ impl SessionHandle {
 
     /// The running `claude` process; `None` while none runs.
     pub async fn cli_process(&self) -> Result<Option<CliProcess>, SessionError> {
-        Ok(self.claude().await?.map(|c| CliProcess {
-            pid: c.pid(),
-            version: c.cli_version().map(str::to_owned),
-        }))
+        Ok(self.claude().await?.map(|c| CliProcess { pid: c.pid() }))
     }
 
     async fn claude(&self) -> Result<Option<Session>, SessionError> {
@@ -502,6 +596,15 @@ impl SessionHandle {
             .await
             .map_err(|_| SessionError::Closed)?;
         rx.await.map_err(|_| SessionError::Closed)
+    }
+
+    /// Hands the running `claude` over for a restart that keeps it running: `None` when there is none, or when it
+    /// cannot be detached and is stopped by the shutdown that follows instead.
+    #[cfg(unix)]
+    pub async fn detach(&self) -> Option<Survivor> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Cmd::Detach(reply)).await.ok()?;
+        rx.await.ok().flatten()
     }
 
     /// Stops the process and ends the session task.
@@ -528,6 +631,8 @@ struct Actor {
     queue: VecDeque<Queued>,
     /// The turn Claude is in, as the CLI reports it; `None` between turns.
     turn: Option<Turn>,
+    /// Who waits for the running `Turn::Recap`.
+    recap_reply: Option<Reply<()>>,
     /// The owner stopped the running turn.
     interrupted: bool,
     /// The running turn's account was refused for its rate limit; its closing error says so.
@@ -558,6 +663,8 @@ struct Actor {
     announced: Option<SessionLive>,
     /// The block Claude is writing, streamed live piece by piece; its whole block is logged.
     draft: Option<Draft>,
+    /// `claude` was detached for a restart that keeps it running: the shutdown that follows leaves it be.
+    handed_over: bool,
 }
 
 struct Draft {
@@ -600,7 +707,9 @@ impl Actor {
             match next {
                 Next::Cmd(None) => break,
                 Next::Cmd(Some(Cmd::Shutdown(reply))) => {
-                    self.stop_claude().await;
+                    if !self.handed_over {
+                        self.stop_claude().await;
+                    }
                     let _ = reply.send(());
                     break;
                 }
@@ -637,15 +746,26 @@ impl Actor {
                 text,
                 images,
                 files,
+                priority,
+                stops_question,
                 reply,
-            } => {
-                let queued = self.accept_prompt(text, images, &files);
-                let ok = queued.is_ok();
-                let _ = reply.send(queued);
-                if ok {
+            } => match (self.accept_prompt(text, images, &files), priority) {
+                (Err(e), _) => {
+                    let _ = reply.send(Err(e));
+                }
+                (Ok(_), Priority::Later) if stops_question && self.asked() => {
+                    let r = self.stop_question().await;
+                    let _ = reply.send(r);
+                }
+                (Ok(_), Priority::Later) => {
+                    let _ = reply.send(Ok(()));
                     self.pump().await;
                 }
-            }
+                (Ok(id), priority) => {
+                    let r = self.send_now(&id, priority).await;
+                    let _ = reply.send(r);
+                }
+            },
             Cmd::Interrupt(reply) => {
                 self.queue.clear();
                 let r = match (&self.claude, self.turn.is_some()) {
@@ -747,7 +867,7 @@ impl Actor {
                 let _ = reply.send(r);
             }
             Cmd::SteerQueued(id, reply) => {
-                let r = self.steer(&id).await;
+                let r = self.send_now(&id, Priority::Next).await;
                 let _ = reply.send(r);
             }
             Cmd::ReorderQueue(ids, reply) => {
@@ -813,11 +933,17 @@ impl Actor {
                 let _ = reply.send(Ok(()));
                 self.pump().await;
             }
+            Cmd::Recap(owner, reply) => self.start_recap(owner, reply).await,
             Cmd::Claude(reply) => {
                 let _ = reply.send(self.claude.clone());
             }
             Cmd::Status(reply) => {
                 let _ = reply.send((self.status, self.claude.is_some()));
+            }
+            #[cfg(unix)]
+            Cmd::Detach(reply) => {
+                let survivor = self.detach().await;
+                let _ = reply.send(survivor);
             }
             Cmd::Shutdown(reply) => {
                 let _ = reply.send(());
@@ -831,7 +957,7 @@ impl Actor {
         text: String,
         images: Vec<ImageInput>,
         files: &[FileInput],
-    ) -> Result<(), SessionError> {
+    ) -> Result<String, SessionError> {
         if files.len() > MAX_FILES {
             return Err(SessionError::InvalidFile(format!(
                 "{} files; at most {MAX_FILES} per prompt",
@@ -879,8 +1005,9 @@ impl Actor {
                 project: self.project.clone(),
             });
         }
+        let id = ulid::Ulid::new().to_string();
         self.queue.push_back(Queued {
-            id: ulid::Ulid::new().to_string(),
+            id: id.clone(),
             text,
             ids,
             images,
@@ -888,7 +1015,7 @@ impl Actor {
             attached,
             replay: false,
         });
-        Ok(())
+        Ok(id)
     }
 
     /// Starts the next queued prompt when no turn runs.
@@ -902,12 +1029,13 @@ impl Actor {
     }
 
     async fn start_turn(&mut self, q: Queued) {
+        let first = !q.replay && self.log.turns() == 0;
         if !q.replay {
-            let first = self.log.turns() == 0;
             if !self.emit(EventKind::UserPrompt {
                 text: q.text.clone(),
                 images: q.ids.clone(),
                 files: q.files.clone(),
+                from: None,
             }) {
                 return;
             }
@@ -921,6 +1049,7 @@ impl Actor {
             self.queue.clear();
             return;
         }
+        let title_from = first.then(|| q.text.clone());
         let message = user_message(q);
         self.turn = Some(Turn::Prompted(vec![message.uuid.clone()]));
         self.interrupted = false;
@@ -930,20 +1059,152 @@ impl Actor {
             Some(c) => c.send_prompt(&message).await.map_err(|e| e.to_string()),
             None => Err("Claude Code is not running".to_owned()),
         };
-        if let Err(e) = sent {
-            self.turn = None;
-            self.emit(EventKind::Error {
-                kind: ErrorKind::Generic,
-                message: format!("could not send the prompt: {e}"),
-            });
-            self.stop_claude().await;
-            self.set_status(SessionStatus::Idle, Some(ErrorKind::Generic));
+        match sent {
+            Ok(()) => {
+                if let Some(prompt) = title_from {
+                    self.generate_title(&prompt);
+                }
+            }
+            Err(e) => {
+                self.turn = None;
+                self.emit(EventKind::Error {
+                    kind: ErrorKind::Generic,
+                    message: format!("could not send the prompt: {e}"),
+                });
+                self.stop_claude().await;
+                self.set_status(SessionStatus::Idle, Some(ErrorKind::Generic));
+            }
         }
     }
 
-    /// Sends queued prompt `id` now. Into a running turn it goes straight to Claude, which reads it at its next
-    /// step; with none running it goes first in the queue and starts.
-    async fn steer(&mut self, id: &str) -> Result<(), SessionError> {
+    /// Asks Claude Code to name the session from its first prompt, the way its own sessions are named, while
+    /// the turn runs. The name replaces the first-line title unless the user set one meanwhile; on failure that
+    /// title stays.
+    fn generate_title(&self, prompt: &str) {
+        let Some(claude) = self.claude.clone() else {
+            return;
+        };
+        let (ctx, id, project) = (Arc::clone(&self.ctx), self.id.clone(), self.project.clone());
+        let request = serde_json::json!({
+            "subtype": "generate_session_title",
+            "description": prompt,
+            "persist": false,
+        });
+        tokio::spawn(async move {
+            let title = match claude.control(&request).await {
+                Ok(reply) => reply
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned(),
+                Err(e) => {
+                    tracing::warn!(session = %id.0, error = %e, "Claude Code could not name the session");
+                    return;
+                }
+            };
+            if title.is_empty() {
+                return;
+            }
+            let changed = ctx.store().set_auto_title(&id, &title).unwrap_or(false);
+            if changed {
+                let _ = ctx.pushes.send(ControlPush::SessionsChanged { project });
+            }
+        });
+    }
+
+    /// Sends `/recap` to the CLI as a turn of the host's own: neither the prompt nor the reply joins the
+    /// conversation, and the status stays as it is. `reply` is answered once the recap is logged; see
+    /// `Request::Recap` for when there is none and what `owner` changes.
+    async fn start_recap(&mut self, owner: bool, reply: Reply<()>) {
+        let busy = self.turn.is_some() || !self.queue.is_empty() || !self.pending.is_empty();
+        if busy {
+            let _ = reply.send(if owner {
+                Err(SessionError::Busy)
+            } else {
+                Ok(())
+            });
+            return;
+        }
+        let last_turn = match self.log.read_tail(1) {
+            Ok(events) => events,
+            Err(e) => {
+                let _ = reply.send(Err(e.into()));
+                return;
+            }
+        };
+        let ran = last_turn
+            .iter()
+            .any(|ev| matches!(ev.kind, EventKind::Done { .. } | EventKind::Error { .. }));
+        let recapped = last_turn
+            .iter()
+            .any(|ev| matches!(ev.kind, EventKind::Recap { .. }));
+        if !ran || (recapped && !owner) || (self.claude.is_none() && !owner) {
+            let _ = reply.send(Ok(()));
+            return;
+        }
+        if self.claude.is_none() && !self.spawn_claude().await {
+            let _ = reply.send(Err(SessionError::Claude(
+                "could not start Claude Code; the conversation says why".to_owned(),
+            )));
+            return;
+        }
+        let message = UserMessage::text("/recap");
+        let uuid = message.uuid.clone();
+        let sent = match &self.claude {
+            Some(c) => c.send_prompt(&message).await.map_err(|e| e.to_string()),
+            None => Err("Claude Code is not running".to_owned()),
+        };
+        if let Err(e) = sent {
+            let _ = reply.send(Err(SessionError::Claude(e)));
+            return;
+        }
+        self.turn = Some(Turn::Recap {
+            uuid,
+            text: String::new(),
+        });
+        self.recap_reply = Some(reply);
+    }
+
+    /// Answers whoever waits for the recap that just ended.
+    fn end_recap(&mut self, result: Result<(), SessionError>) {
+        if let Some(reply) = self.recap_reply.take() {
+            let _ = reply.send(result);
+        }
+    }
+
+    /// An event of the recap turn: its text is kept, and its end logs the recap and lets queued prompts start.
+    async fn on_recap_event(&mut self, ev: AgentEvent) {
+        let Some(Turn::Recap { uuid, text }) = &mut self.turn else {
+            return;
+        };
+        match &ev {
+            AgentEvent::Text(piece) => text.push_str(piece),
+            AgentEvent::Done(r) if answers(r, uuid) => {
+                let recap = text.trim().to_owned();
+                self.turn = None;
+                if !recap.is_empty() {
+                    self.emit(EventKind::Recap { text: recap });
+                }
+                self.end_recap(Ok(()));
+                self.pump().await;
+            }
+            AgentEvent::Error(e) => {
+                tracing::warn!(session = %self.id.0, error = ?e, "the recap failed");
+                self.turn = None;
+                self.end_recap(Err(SessionError::Claude(
+                    "the recap failed; the host log says why".to_owned(),
+                )));
+                self.pump().await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Sends queued prompt `id` now. Into a running turn it goes straight to Claude with `priority`: `Next`
+    /// reads it at the turn's next step, `Now` aborts the turn and starts on it (`Later` leaves it to the CLI's
+    /// own queue). With none running it goes first in the queue and starts.
+    async fn send_now(&mut self, id: &str, priority: Priority) -> Result<(), SessionError> {
         let Some(q) = self
             .queue
             .iter()
@@ -952,13 +1213,17 @@ impl Actor {
         else {
             return Err(SessionError::NoSuchQueued(id.to_owned()));
         };
-        let Some(claude) = self.claude.as_ref().filter(|_| self.turn.is_some()) else {
+        let conversing = self
+            .turn
+            .as_ref()
+            .is_some_and(|t| !matches!(t, Turn::Recap { .. }));
+        let Some(claude) = self.claude.as_ref().filter(|_| conversing) else {
             self.queue.push_front(q);
             self.pump().await;
             return Ok(());
         };
         let (text, images, files) = (q.text.clone(), q.ids.clone(), q.files.clone());
-        let message = user_message(q);
+        let message = user_message(q).with_priority(to_sdk_priority(priority));
         claude
             .send_prompt(&message)
             .await
@@ -972,18 +1237,25 @@ impl Actor {
             text,
             images,
             files,
+            from: None,
         });
         Ok(())
     }
 
     /// Starts `claude` for this session. On failure the error is logged and the session is `Stopped`.
     async fn spawn_claude(&mut self) -> bool {
-        let (project, resume) = {
+        let (project, resume, fork) = {
             let store = self.ctx.store();
-            (
-                store.project(&self.project),
-                store.session(&self.id).and_then(|r| r.claude_session_id),
-            )
+            let record = store.session(&self.id);
+            let (resume, fork) = match record {
+                Some(r) => match r.claude_session_id {
+                    Some(id) => (Some(id), None),
+                    // A child that never ran: it starts as a fork of its parent's conversation.
+                    None => (r.fork.as_ref().map(|f| f.claude_session.clone()), r.fork),
+                },
+                None => (None, None),
+            };
+            (store.project(&self.project), resume, fork)
         };
         let Some(project) = project.filter(|p| !p.missing) else {
             let path = self
@@ -1042,29 +1314,7 @@ impl Actor {
             None => self.ctx.env.clone(),
         };
         env.push((DAEMON_PID_VAR.to_owned(), std::process::id().to_string()));
-        let asks = self.asks_tx.clone();
-        let can_use_tool = CanUseTool::new(move |req| {
-            let asks = asks.clone();
-            async move {
-                let (reply, rx) = oneshot::channel();
-                if asks.send(Ask::Tool(req, reply)).is_err() {
-                    return ToolDecision::deny("the cove session ended");
-                }
-                rx.await
-                    .unwrap_or_else(|_| ToolDecision::deny("the request was withdrawn"))
-            }
-        });
-        let asks = self.asks_tx.clone();
-        let on_elicitation = OnElicitation::new(move |req| {
-            let asks = asks.clone();
-            async move {
-                let (reply, rx) = oneshot::channel();
-                if asks.send(Ask::Elicit(req, reply)).is_err() {
-                    return ElicitationResponse::cancel();
-                }
-                rx.await.unwrap_or_else(|_| ElicitationResponse::cancel())
-            }
-        });
+        let (can_use_tool, on_elicitation) = self.handlers();
         let (extra_args, allowed_tools) = match &self.ctx.mcp_base {
             Some(base) => {
                 let config = serde_json::json!({ "mcpServers": { crate::mcp::SERVER: {
@@ -1083,6 +1333,8 @@ impl Actor {
             allowed_tools,
             cwd: Some(project.path.into()),
             resume,
+            fork_session: fork.is_some(),
+            resume_session_at: fork.and_then(|f| f.uuid),
             permission_mode: Some(to_sdk_mode(self.mode)),
             model: self.model.clone(),
             effort: self.effort.map(to_sdk_effort),
@@ -1117,6 +1369,101 @@ impl Actor {
                 format!("could not start Claude Code: {e}"),
             ),
         }
+    }
+
+    /// What answers the CLI's questions: they go to this session's person as `Ask`s.
+    fn handlers(&self) -> (CanUseTool, OnElicitation) {
+        let asks = self.asks_tx.clone();
+        let can_use_tool = CanUseTool::new(move |req| {
+            let asks = asks.clone();
+            async move {
+                let (reply, rx) = oneshot::channel();
+                if asks.send(Ask::Tool(req, reply)).is_err() {
+                    return ToolDecision::deny("the cove session ended");
+                }
+                rx.await
+                    .unwrap_or_else(|_| ToolDecision::deny("the request was withdrawn"))
+            }
+        });
+        let asks = self.asks_tx.clone();
+        let on_elicitation = OnElicitation::new(move |req| {
+            let asks = asks.clone();
+            async move {
+                let (reply, rx) = oneshot::channel();
+                if asks.send(Ask::Elicit(req, reply)).is_err() {
+                    return ElicitationResponse::cancel();
+                }
+                rx.await.unwrap_or_else(|_| ElicitationResponse::cancel())
+            }
+        });
+        (can_use_tool, on_elicitation)
+    }
+
+    /// Stops driving `claude` without ending it, for a restart that keeps it running. `None` leaves it to the
+    /// shutdown: no `claude` runs, a recap waits for an answer in this process, or the SDK refused.
+    #[cfg(unix)]
+    async fn detach(&mut self) -> Option<Survivor> {
+        if matches!(self.turn, Some(Turn::Recap { .. })) {
+            return None;
+        }
+        let (detached, fds) = match self.claude.as_ref()?.detach().await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(session = %self.id.0, error = %e, "claude cannot keep running across the restart");
+                return None;
+            }
+        };
+        self.claude = None;
+        self.events = None;
+        self.handed_over = true;
+        let saved = Saved {
+            detached,
+            turn: self.turn.clone(),
+            seat: self.account.take().map(|lease| lease.id.clone()),
+            status: self.status,
+            task_tools: self.task_tools.clone(),
+            interrupted: self.interrupted,
+            rate_limited: self.rate_limited,
+        };
+        Some(Survivor { saved, fds })
+    }
+
+    /// Drives the `claude` the host before the restart detached: its turn goes on. `false` when it cannot be
+    /// taken over (it ended meanwhile, say); the session then starts as after any restart.
+    #[cfg(unix)]
+    async fn adopt(&mut self, survivor: Survivor) -> bool {
+        let Survivor { saved, fds } = survivor;
+        let (can_use_tool, on_elicitation) = self.handlers();
+        let opts = SessionOptions {
+            include_partial: true,
+            can_use_tool: Some(can_use_tool),
+            on_elicitation: Some(on_elicitation),
+            ..SessionOptions::default()
+        };
+        let session = match Session::adopt(saved.detached, fds, opts).await {
+            Ok(session) => session,
+            Err(e) => {
+                tracing::warn!(session = %self.id.0, error = %e, "cannot take over the claude that kept running");
+                return false;
+            }
+        };
+        // Its environment names the seat, so only that seat's lease fits.
+        self.account = saved.seat.as_deref().and_then(|seat| match self.ctx.accounts.checkout(Some(seat)) {
+            Ok(Checkout::Account(lease)) if lease.id == seat => Some(lease),
+            _ => None,
+        });
+        self.last_seat = saved.seat;
+        self.events = Some(Agent::new(session.clone()).watch());
+        self.claude = Some(session);
+        self.turn = saved.turn;
+        self.task_tools = saved.task_tools;
+        self.interrupted = saved.interrupted;
+        self.rate_limited = saved.rate_limited;
+        if self.status != saved.status {
+            self.set_status(saved.status, None);
+        }
+        tracing::info!(session = %self.id.0, "claude kept running across the restart");
+        true
     }
 
     fn fail_start(&mut self, kind: ErrorKind, message: String) -> bool {
@@ -1296,6 +1643,35 @@ impl Actor {
     }
 
     /// Drops every open request; the CLI sees them denied or cancelled.
+    /// Whether Claude waits on a question in the running turn.
+    fn asked(&self) -> bool {
+        self.turn.is_some()
+            && self.pending.values().any(|p| {
+                matches!(
+                    p,
+                    Pending::Tool {
+                        ask: ToolAsk::Question,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// Stops the running turn as Esc does in the CLI, closing its open requests; the queue stays, so the
+    /// next prompt starts when the stopped turn ends.
+    async fn stop_question(&mut self) -> Result<(), SessionError> {
+        let Some(c) = self.claude.clone() else {
+            return Ok(());
+        };
+        self.interrupted = true;
+        let r = c
+            .interrupt()
+            .await
+            .map_err(|e| SessionError::Claude(e.to_string()));
+        self.withdraw_pending("message");
+        r
+    }
+
     fn withdraw_pending(&mut self, by: &str) {
         for request_id in std::mem::take(&mut self.pending).into_keys() {
             self.emit(EventKind::RequestResolved {
@@ -1307,6 +1683,9 @@ impl Actor {
     }
 
     async fn on_agent_event(&mut self, ev: AgentEvent) {
+        if matches!(self.turn, Some(Turn::Recap { .. })) {
+            return self.on_recap_event(ev).await;
+        }
         if matches!(&ev, AgentEvent::System { subtype, .. } if subtype == "init")
             && self.turn.is_none()
         {
@@ -1330,6 +1709,13 @@ impl Actor {
                 if let Some(model) = data.get("model").and_then(Value::as_str) {
                     self.model = Some(model.to_owned());
                 }
+                // Known from the start, so a first turn cut off before its end (a crash, a host restart) still
+                // resumes its conversation.
+                self.remember_claude_id(
+                    data.get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                );
             }
             AgentEvent::Done(r) => self.remember_claude_id(r.session_id.clone()),
             AgentEvent::Error(e) => {
@@ -1350,7 +1736,15 @@ impl Actor {
             .flatten()
         {
             Some(done) => Some(done),
-            None => map_event(&ev, &self.ctx.host_name),
+            None => match &ev {
+                AgentEvent::Message { uuid } => self.claude_id().map(|claude_session| {
+                    EventKind::ClaudeMessage {
+                        uuid: uuid.clone(),
+                        claude_session,
+                    }
+                }),
+                _ => map_event(&ev, &self.ctx.host_name),
+            },
         };
         if matches!(mapped, Some(EventKind::RateLimited { .. })) {
             self.rate_limited = true;
@@ -1398,6 +1792,7 @@ impl Actor {
             _ => None,
         };
         let tasks_changed = matches!(mapped, Some(EventKind::BackgroundTasks { .. }));
+        let shells = self.running_shells();
         if let Some(EventKind::BackgroundTasks { tasks }) = &mut mapped {
             for t in tasks.iter_mut() {
                 t.tool_use_id = self.task_tools.get(&t.id).cloned();
@@ -1409,6 +1804,9 @@ impl Actor {
         }
         if tasks_changed {
             self.settle_status();
+            if self.running_shells() != shells {
+                self.publish_shells();
+            }
         }
         if self.turn.as_mut().is_some_and(|t| t.ended_by(&ev)) {
             self.turn = None;
@@ -1437,6 +1835,14 @@ impl Actor {
         }
     }
 
+    /// The Claude session id this session's conversation has now.
+    fn claude_id(&self) -> Option<String> {
+        self.ctx
+            .store()
+            .session(&self.id)
+            .and_then(|r| r.claude_session_id)
+    }
+
     fn remember_claude_id(&mut self, id: Option<String>) {
         let Some(id) = id.filter(|s| !s.is_empty()) else {
             return;
@@ -1446,13 +1852,20 @@ impl Actor {
             .session(&self.id)
             .is_some_and(|r| r.claude_session_id.as_deref() != Some(id.as_str()))
         {
-            let _ = store.update_session(&self.id, |r| r.claude_session_id = Some(id));
+            // A child has its own conversation now: later starts resume it, not the parent's.
+            let _ = store.update_session(&self.id, |r| {
+                r.claude_session_id = Some(id);
+                r.fork = None;
+            });
         }
     }
 
     async fn on_claude_exit(&mut self) {
-        // `stop_claude` ends the turn, so whether one was running is read first.
-        let mid_turn = self.turn.is_some();
+        // `stop_claude` ends the turn, so whether one was running is read first. A recap is not the owner's turn.
+        let mid_turn = self
+            .turn
+            .as_ref()
+            .is_some_and(|t| !matches!(t, Turn::Recap { .. }));
         self.stop_claude().await;
         if mid_turn {
             self.emit(EventKind::Error {
@@ -1471,6 +1884,9 @@ impl Actor {
         }
         self.account = None;
         self.clear_tasks();
+        self.end_recap(Err(SessionError::Claude(
+            "Claude Code stopped before the recap was ready".to_owned(),
+        )));
         if self.turn.take().is_some() || self.status == SessionStatus::Running {
             self.set_status(SessionStatus::Idle, None);
         }
@@ -1645,9 +2061,37 @@ impl Actor {
     /// Forgets the tasks of a `claude` process that is gone; readers see the list empty.
     fn clear_tasks(&mut self) {
         self.task_tools.clear();
+        let shells = self.running_shells();
         if !std::mem::take(&mut self.tasks).is_empty() {
             self.emit(EventKind::BackgroundTasks { tasks: Vec::new() });
         }
+        if shells != 0 {
+            self.publish_shells();
+        }
+    }
+
+    /// Background shells still running: they outlive the turn without holding it.
+    fn running_shells(&self) -> u32 {
+        let n = self
+            .tasks
+            .iter()
+            .filter(|t| t.kind == TaskKind::Shell && t.is_running())
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    /// Records the running shells for the session list, and tells every client.
+    fn publish_shells(&self) {
+        let shells = self.running_shells();
+        let _ = self
+            .ctx
+            .store()
+            .update_session(&self.id, |r| r.info.shells = shells);
+        self.push(ControlPush::ShellsChanged {
+            session: self.id.clone(),
+            project: self.project.clone(),
+            shells,
+        });
     }
 
     async fn stop_task(&mut self, task_id: &str) -> Result<(), SessionError> {
@@ -1910,12 +2354,14 @@ fn context_use(usage: &Value) -> Option<ContextUse> {
 /// Claude's message for a prompt: its text, then its images.
 /// The turn Claude is in, from what the CLI reports: every turn opens with `init` and ends with one `result`,
 /// which names the prompts it answered or, for a turn the CLI started itself, carries `origin`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Turn {
     /// Prompts this session sent (`UserMessage::uuid`) that no `result` has answered yet.
     Prompted(Vec<String>),
     /// A turn the CLI started itself: a background task finished, or another session sent a message.
     Own,
+    /// The host's `/recap` (`UserMessage::uuid`), and the recap text so far.
+    Recap { uuid: String, text: String },
 }
 
 impl Turn {
@@ -2001,6 +2447,14 @@ fn to_sdk_mode(mode: PermissionMode) -> claude_code_agent::PermissionMode {
         PermissionMode::AcceptEdits => claude_code_agent::PermissionMode::AcceptEdits,
         PermissionMode::Plan => claude_code_agent::PermissionMode::Plan,
         PermissionMode::BypassPermissions => claude_code_agent::PermissionMode::BypassPermissions,
+    }
+}
+
+fn to_sdk_priority(priority: Priority) -> claude_code_agent::protocol::Priority {
+    match priority {
+        Priority::Later => claude_code_agent::protocol::Priority::Later,
+        Priority::Next => claude_code_agent::protocol::Priority::Next,
+        Priority::Now => claude_code_agent::protocol::Priority::Now,
     }
 }
 

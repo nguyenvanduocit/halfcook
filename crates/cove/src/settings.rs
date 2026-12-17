@@ -1,12 +1,13 @@
-//! Settings, in the main area: the hosts (on this Mac and found on the tailnet) and this Mac's Tailscale node.
+//! Settings, in the main area: the hosts (on this Mac, added with a connect link, and found on the tailnet) and
+//! this Mac's Tailscale node.
 use gui::component::{dynamic_view, show};
 use gui::events::{Key, KeyEvent, NamedKey};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, div, icon, text, text_bound};
-use shadcn::{ButtonSize, ButtonVariant, button, theme};
+use shadcn::{ButtonSize, ButtonVariant, button, input, theme};
 
 use crate::app::{
-    AMBER, App, GREEN, HostView, State, column, dot, host_label, open_url, row, send,
+    AMBER, App, GREEN, HostView, State, column, dot, fail, host_label, open_url, row, send,
 };
 use crate::net::{Cmd, SignIn};
 use crate::present;
@@ -52,6 +53,11 @@ pub(crate) fn settings(app: App) -> Element {
                                     move |(hosts, unreached)| host_rows(hosts, unreached, page),
                                 )),
                             ))
+                            .child(section(
+                                "Connect with a link",
+                                "Reach a host without Tailscale, through its address on your network. Run cove-host token add on the host and paste the link it prints.",
+                                connect_link(&app),
+                            ))
                             .child(section("Tailscale", "This Mac's own node on your tailnet, which reaches the other hosts.", tailscale(s)))
                             .into_element()
                     })),
@@ -88,7 +94,12 @@ fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Elemen
                                 "windows" => "Windows",
                                 _ => "Cove host",
                             };
-                            let sessions: usize = h.projects.iter().map(|p| p.sessions.len()).sum();
+                            let sessions: usize = h
+                                .projects
+                                .iter()
+                                .flat_map(|p| &p.sessions)
+                                .filter(|x| x.parent.is_none())
+                                .count();
                             let project_unit = if h.projects.len() == 1 {
                                 "project"
                             } else {
@@ -183,6 +194,35 @@ fn section(title: &str, about: &str, body: Div) -> Div {
         .child(body)
 }
 
+/// A field for a `cove://connect?…` link; a valid one is kept and its host reached.
+fn connect_link(app: &App) -> Div {
+    let link = gui::Signal::new(String::new());
+    let app = app.clone();
+    row(8.0)
+        .child(
+            div().flex_grow(1.0).min_width(0.0).child(
+                input()
+                    .input_type(gui::InputType::Password)
+                    .model(link)
+                    .placeholder("cove://connect?url=…&token=…"),
+            ),
+        )
+        .child(
+            button(ButtonVariant::Default, ButtonSize::Sm)
+                .child("Connect")
+                .disabled(move || link.with(|v| v.trim().is_empty()))
+                .on_click(
+                    move |_| match link.with(|v| v.parse::<cove_net::DirectRoute>()) {
+                        Ok(route) => {
+                            link.set(String::new());
+                            send(&app, Cmd::AddDirect { route });
+                        }
+                        Err(e) => fail(format!("Not a connect link: {e}")),
+                    },
+                ),
+        )
+}
+
 fn host_rows(
     hosts: &[HostView],
     unreached: &[(String, String)],
@@ -194,12 +234,18 @@ fn host_rows(
         .border(1.0)
         .border_color(t.border)
         .overflow(Overflow::Hidden);
-    let reached = hosts.iter().map(|h| (Some(h.name.clone()), h.label.clone(), h.up, h.local));
+    let reached = hosts
+        .iter()
+        .map(|h| (Some(h.name.clone()), h.label.clone(), h.up, h.local));
     let waiting = unreached
         .iter()
         .map(|(_, label)| (None, label.clone(), false, label == crate::net::THIS_MAC));
     for (i, (key, label, up, local)) in reached.chain(waiting).enumerate() {
-        let how = if local { "on this Mac" } else { "found automatically" };
+        let how = if local {
+            "on this Mac"
+        } else {
+            "on another machine"
+        };
         list = list.child(
             row(12.0)
                 .named("settings-host")

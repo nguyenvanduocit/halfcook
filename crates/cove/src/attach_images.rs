@@ -137,26 +137,6 @@ pub fn pick_files() -> Result<Vec<(String, Vec<u8>)>, String> {
         .collect()
 }
 
-/// The clipboard's image as PNG bytes; `None` when it holds none. Reads the clipboard, never writes it.
-pub fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
-    let img = match clipboard.get_image() {
-        Ok(img) => img,
-        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
-        Err(e) => return Err(format!("clipboard: {e}")),
-    };
-    let (w, h) = (
-        u32::try_from(img.width).map_err(|e| e.to_string())?,
-        u32::try_from(img.height).map_err(|e| e.to_string())?,
-    );
-    let rgba = image::RgbaImage::from_raw(w, h, img.bytes.into_owned())
-        .ok_or_else(|| "clipboard: the image's size does not match its pixels".to_owned())?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    rgba.write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|e| format!("clipboard: {e}"))?;
-    Ok(Some(png.into_inner()))
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

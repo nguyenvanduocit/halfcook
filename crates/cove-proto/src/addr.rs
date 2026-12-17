@@ -69,7 +69,14 @@ impl SessionLink {
 
 impl fmt::Display for SessionLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}{}{}", Self::PREFIX, self.host_id, Self::SESSIONS, self.session)
+        write!(
+            f,
+            "{}{}{}{}",
+            Self::PREFIX,
+            self.host_id,
+            Self::SESSIONS,
+            self.session
+        )
     }
 }
 
@@ -111,7 +118,7 @@ impl<'de> Deserialize<'de> for AgentAddr {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::{Request, SessionId, decode, encode};
+    use crate::{Priority, Request, SessionId, decode, encode};
 
     #[test]
     fn agent_addr_round_trips() {
@@ -124,7 +131,12 @@ mod tests {
         assert_eq!(l.host_id, "h-01");
         assert_eq!(l.session, SessionId("01JF".into()));
         assert_eq!(l.to_string(), "cove://hosts/h-01/sessions/01JF");
-        for bad in ["cove://hosts//sessions/x", "cove://hosts/h/sessions/", "cove://hosts/h/x/sessions/y", "h/x"] {
+        for bad in [
+            "cove://hosts//sessions/x",
+            "cove://hosts/h/sessions/",
+            "cove://hosts/h/x/sessions/y",
+            "h/x",
+        ] {
             assert!(bad.parse::<SessionLink>().is_err(), "{bad}");
         }
 
@@ -147,6 +159,7 @@ mod tests {
             from: "a/01X".parse().unwrap(),
             text: "hi".into(),
             files: vec![],
+            priority: Priority::Next,
         };
         let text = encode(&req).unwrap();
         assert!(text.contains(r#""from":"a/01X""#), "{text}");

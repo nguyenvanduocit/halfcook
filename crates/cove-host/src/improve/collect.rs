@@ -28,8 +28,10 @@ pub async fn host_parts(
     claude_env: &[(String, String)],
 ) -> Vec<Part> {
     let session = match agents.status(me).await {
-        Ok(info) => serde_json::to_string_pretty(&json!({ "address": me.to_string(), "session": info }))
-            .unwrap_or_else(|e| format!("cannot write the session: {e}")),
+        Ok(info) => {
+            serde_json::to_string_pretty(&json!({ "address": me.to_string(), "session": info }))
+                .unwrap_or_else(|e| format!("cannot write the session: {e}"))
+        }
         Err(e) => format!("cannot read the session {me}: {e}"),
     };
     let transcript = match agents.transcript(me, TURNS, None).await {
@@ -56,11 +58,15 @@ pub async fn host_parts(
 async fn host_text(me: &AgentAddr, claude_env: &[(String, String)]) -> String {
     let mut command = tokio::process::Command::new(crate::launcher::claude_binary(claude_env));
     if !claude_env.is_empty() {
-        command.env_clear().envs(claude_env.iter().map(|(k, v)| (k, v)));
+        command
+            .env_clear()
+            .envs(claude_env.iter().map(|(k, v)| (k, v)));
     }
     let claude = tokio::time::timeout(CLAUDE_VERSION_WAIT, command.arg("--version").output()).await;
     let claude = match claude {
-        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        Ok(Ok(out)) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
         Ok(Ok(out)) => format!("failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
         Ok(Err(e)) => format!("cannot run: {e}"),
         Err(_) => "no answer in 5 s".to_owned(),

@@ -1,6 +1,7 @@
 //! What the client remembers across launches: the session it had open and the choices last made.
 use std::path::{Path, PathBuf};
 
+use cove_net::DirectRoute;
 use cove_proto::{Effort, PermissionMode, SessionId};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,36 @@ impl Remembered {
         )?;
         std::fs::rename(tmp, path)
     }
+}
+
+/// The direct routes added with a connect link. Each carries a token, so the file is 0600.
+#[must_use]
+pub fn direct_file() -> PathBuf {
+    state_dir().join("direct.json")
+}
+
+/// Reads the direct routes; a missing or unreadable file holds none.
+#[must_use]
+pub fn load_direct(path: &Path) -> Vec<DirectRoute> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Writes the direct routes through a rename, readable by this user only.
+pub fn save_direct(path: &Path, routes: &[DirectRoute]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec_pretty(routes).map_err(std::io::Error::other)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&tmp)?, &bytes)?;
+    std::fs::rename(tmp, path)
 }
 
 /// The client's state directory.

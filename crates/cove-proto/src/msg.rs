@@ -59,6 +59,42 @@ pub struct SessionInfo {
     /// How hard the model thinks; `None` is Claude's default.
     #[serde(default)]
     pub effort: Option<Effort>,
+    /// Background shells (`run_in_background`) still running: a build or a dev server that outlives the turn.
+    #[serde(default)]
+    pub shells: u32,
+    /// Set on a child session: a fork or side chat started from another session's conversation. Children are not
+    /// listed in the sidebar; they open in their parent's side panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Parent>,
+}
+
+/// Where a child session came from. Never changes after the child is created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parent {
+    pub session: SessionId,
+    /// The `seq` in the parent's log the child's conversation ends at: what it knows of the parent.
+    pub at: u64,
+    pub kind: ChildKind,
+}
+
+/// How cove treats a child session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildKind {
+    /// A conversation of its own, in the parent's folder. It can be moved to the sidebar.
+    Fork,
+    /// A conversation beside the parent's, for asking about its work. It always goes with its parent.
+    SideChat,
+}
+
+/// The child a `CreateSession` makes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewChild {
+    pub session: SessionId,
+    /// The parent `seq` to start from: a `ClaudeMessage` marker. `None` is the latest one.
+    #[serde(default)]
+    pub at: Option<u64>,
+    pub kind: ChildKind,
 }
 
 /// Effort levels, as `claude --effort` takes them.
@@ -150,6 +186,57 @@ pub struct FileInput {
     /// The file's name; the host keeps only its last component.
     pub name: String,
     pub data_base64: String,
+}
+
+/// When a prompt reaches a session that is running a turn: the Claude Agent SDK's prompt priority. An idle
+/// session starts on it at once whatever its priority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    /// Waits in the session's queue until the running turn ends.
+    #[default]
+    Later,
+    /// Goes into the running turn: Claude reads it at its next step.
+    Next,
+    /// Aborts the running turn, then starts on it. Prompts already queued stay queued.
+    Now,
+}
+
+impl Priority {
+    pub fn is_later(&self) -> bool {
+        *self == Priority::Later
+    }
+}
+
+/// Who wrote a prompt that Claude Code started a turn on by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PromptFrom {
+    /// Another Claude Code session sent it with `SendMessage`; `address` is where to reply.
+    Peer {
+        name: Option<String>,
+        address: String,
+    },
+    /// A loop or schedule wakeup (`loop_wakeup`, `schedule_wakeup`).
+    Wakeup { source: String },
+    /// Any other source (Remote Control, a finished background task, …); `origin` is the kind Claude Code
+    /// named, if any.
+    Other { origin: Option<String> },
+}
+
+impl PromptFrom {
+    /// Who sent it, for a transcript: "Message from cove-8c", "Scheduled wakeup".
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            PromptFrom::Peer { name, address } => {
+                format!("Message from {}", name.as_deref().unwrap_or(address))
+            }
+            PromptFrom::Wakeup { .. } => "Scheduled wakeup".to_owned(),
+            PromptFrom::Other { origin: Some(o) } => format!("Started by Claude Code ({o})"),
+            PromptFrom::Other { origin: None } => "Started by Claude Code".to_owned(),
+        }
+    }
 }
 
 /// A terminal the host runs in a project's folder.
@@ -279,6 +366,9 @@ pub enum Request {
         /// The effort the session starts with; `None` is Claude's default.
         #[serde(default)]
         effort: Option<Effort>,
+        /// Makes a child of this session; `project` is then the parent's, and mode, model and effort default to it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<NewChild>,
     },
     RenameSession {
         session: SessionId,
@@ -289,6 +379,11 @@ pub enum Request {
         archived: bool,
     },
     DeleteSession {
+        session: SessionId,
+    },
+    /// Makes a fork a session of its own: its log gains the parent's conversation up to the fork point and it
+    /// leaves the parent, so archiving or deleting the parent no longer touches it.
+    MoveToSidebar {
         session: SessionId,
     },
     Attach {
@@ -305,8 +400,15 @@ pub enum Request {
         image: ImageId,
     },
     /// An image file on the host that a reply shows: `path` absolute, `~/`-relative or relative to the session's
-    /// project. Answered with `Image`, only for PNG, JPEG, GIF or WebP.
+    /// project. Answered with `Image` (or `Named` for a bare name several files have), only for PNG, JPEG,
+    /// GIF or WebP.
     ReadImage {
+        session: SessionId,
+        path: String,
+    },
+    /// A text file on the host that a reply cites, `path` as for `ReadImage`. Answered with `Text` (or `Named`
+    /// for a bare name several files have), refused unless it is UTF-8; an older host refuses it as `Unsupported`.
+    ReadFile {
         session: SessionId,
         path: String,
     },
@@ -329,13 +431,16 @@ pub enum Request {
     Interrupt {
         session: SessionId,
     },
-    /// A message from another agent: queued as a prompt that starts with `From: <from>`.
+    /// A message from another agent: a prompt that starts with `From: <from>`, taken in as `priority` says. A
+    /// host older than `priority` ignores it and queues the message.
     Deliver {
         session: SessionId,
         from: crate::AgentAddr,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileInput>,
+        #[serde(default, skip_serializing_if = "Priority::is_later")]
+        priority: Priority,
     },
     /// What fills the session's context window, counted exactly by its CLI. Answered with `ContextDetail`; an
     /// older host refuses it as `Unsupported`, a session whose CLI is not running as `NotFound`.
@@ -399,6 +504,35 @@ pub enum Request {
     /// An older host refuses it as `Unsupported`.
     RestartCli {
         session: SessionId,
+    },
+    /// Asks the session's CLI for a recap; it is logged as an `EventKind::Recap`, and the answer comes once it is.
+    /// Answered `Ok` without one when the session never finished a turn. Without `owner` (the app asks on its own)
+    /// it is also answered `Ok` without one while a turn runs, when no CLI runs (its prompt cache may be cold), or
+    /// when the newest recap already follows the last turn. With `owner` (the owner pressed the button) it starts
+    /// the CLI when none runs, recaps even after an earlier recap, and fails while a turn runs. An older host
+    /// refuses it as `Unsupported`.
+    Recap {
+        session: SessionId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        owner: bool,
+    },
+    /// Restarts the host: it answers, then runs its program again, so a newly installed cove-host takes over. On
+    /// macOS and Linux every session's CLI keeps running and the new program takes it over, its turn going on;
+    /// `fresh` stops them instead, as Windows always does. Once back, it messages `notify` (a session, on any
+    /// host) and every session the restart cut off. A tailnet caller may only name a session of its own host. An
+    /// older host refuses it as `Unsupported`, and one that predates `fresh` stops every CLI.
+    RestartHost {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<crate::AgentAddr>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh: bool,
+    },
+    /// Ends one process under the session's CLI: SIGTERM, then a kill after a grace period. The CLI itself is
+    /// refused (`Forbidden`, `RestartCli` ends it), a pid outside its tree as `NotFound`. An older host refuses it
+    /// as `Unsupported`.
+    KillProcess {
+        session: SessionId,
+        pid: u32,
     },
     /// Stops one background task of the session.
     StopTask {
@@ -582,6 +716,7 @@ pub enum Response {
         ticket: Ticket,
     },
     Events {
+        #[serde(deserialize_with = "crate::codec::known_events")]
         events: Vec<SessionEvent>,
     },
     Image {
@@ -591,6 +726,16 @@ pub enum Response {
     File {
         name: String,
         data_base64: String,
+    },
+    /// A text file's content; `truncated`: the host sent only its start.
+    Text {
+        text: String,
+        truncated: bool,
+    },
+    /// The answer to `ReadImage` or `ReadFile` for a bare file name several files in the project have: their
+    /// paths, relative to the project.
+    Named {
+        paths: Vec<String>,
     },
     SelfImproveTarget {
         project: Option<ProjectId>,
@@ -658,6 +803,12 @@ pub enum ControlPush {
         session: SessionId,
         project: ProjectId,
         effort: Option<Effort>,
+    },
+    /// The number of the session's running background shells changed. An older app skips it.
+    ShellsChanged {
+        session: SessionId,
+        project: ProjectId,
+        shells: u32,
     },
     /// The project's terminals changed. An older app skips it.
     TerminalsChanged {
@@ -758,9 +909,6 @@ pub struct ContextItem {
 /// A session's CLI and every process under it, read on the host.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SessionProcesses {
-    /// The CLI's version (`2.1.348`), when known.
-    #[serde(default)]
-    pub cli_version: Option<String>,
     /// The CLI first, then its descendants depth first; empty while no CLI runs for the session.
     #[serde(default)]
     pub processes: Vec<ProcessInfo>,
@@ -881,6 +1029,9 @@ pub enum EventKind {
         images: Vec<ImageId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileRef>,
+        /// Set when the owner did not write this prompt: Claude Code started the turn on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<PromptFrom>,
     },
     Text {
         text: String,
@@ -959,6 +1110,23 @@ pub enum EventKind {
         block: DraftBlock,
         offset: u64,
         text: String,
+    },
+    /// Where the session stands, in under 40 words, from the CLI's `/recap`: made for an owner who was away when
+    /// a turn ended. Not part of the conversation; the newest one stands until a later turn.
+    Recap {
+        text: String,
+    },
+    /// Claude's id for the assistant message logged just before, in Claude session `claude_session`: a point a
+    /// child session can fork from. Not shown.
+    ClaudeMessage {
+        uuid: String,
+        claude_session: String,
+    },
+    /// The first event of a child session: where it came from.
+    ForkedFrom {
+        session: SessionId,
+        at: u64,
+        kind: ChildKind,
     },
 }
 

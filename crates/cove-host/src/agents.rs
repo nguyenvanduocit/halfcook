@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use cove_net::{Caller, Control, Handler as _, NetError};
 use cove_proto::{
-    FileInput,
-    AgentAddr, ControlPush, ErrorCode, PermissionMode, Project, ProjectId, Request, Response,
-    SessionId, SessionInfo, SessionLink, SessionStatus,
+    AgentAddr, ControlPush, ErrorCode, FileInput, NewChild, PermissionMode, Priority, Project,
+    ProjectId,
+    Request, Response, SessionId, SessionInfo, SessionLink, SessionStatus,
 };
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
@@ -225,9 +225,9 @@ impl Agents {
     async fn call(&self, host: &str, req: Request) -> Result<Response, AgentError> {
         let d = self.daemon()?;
         let resp = if host == d.self_name().await {
-            match d.dispatch(&Caller::Local, req).await {
-                Ok(r) | Err(r) => r,
-            }
+            d.dispatch(&Caller::Local, req)
+                .await
+                .unwrap_or_else(Response::from)
         } else {
             let c = d.peers().control(d.node().await, host).await?;
             let reach = d.peers().reach_timeout();
@@ -299,7 +299,14 @@ impl Agents {
         let probes = others.into_iter().map(|name| {
             let (d, node) = (d.clone(), node.clone());
             async move {
-                let id = d.peers().control(node, &name).await.ok()?.host()?.id.clone();
+                let id = d
+                    .peers()
+                    .control(node, &name)
+                    .await
+                    .ok()?
+                    .host()?
+                    .id
+                    .clone();
                 (id == link.host_id).then_some(name)
             }
         });
@@ -502,12 +509,14 @@ impl Agents {
             .map(drop)
     }
 
+    /// Creates a session; with `parent`, a child of that session on the same host (`project` is then ignored).
     pub async fn create_session(
         &self,
         host: &str,
         project: ProjectId,
         title: Option<String>,
         mode: PermissionMode,
+        parent: Option<NewChild>,
     ) -> Result<AgentAddr, AgentError> {
         match self
             .call(
@@ -518,6 +527,7 @@ impl Agents {
                     mode,
                     model: None,
                     effort: None,
+                    parent,
                 },
             )
             .await?
@@ -543,26 +553,33 @@ impl Agents {
         let given = crate::files::read_attachments(paths)?;
         let (host, project) = self.report_target().await?;
         let d = self.daemon()?;
-        let parts = crate::improve::collect::host_parts(self, me, d.state_dir(), d.claude_env()).await;
+        let parts =
+            crate::improve::collect::host_parts(self, me, d.state_dir(), d.claude_env()).await;
         // The caller's files and the report's text share the budget with the host's parts.
-        let fixed = given
-            .iter()
-            .fold(text.len(), |n, f| n.saturating_add(f.data_base64.len() / 4 * 3));
-        let (mut parts, cut) =
-            crate::improve::report::fit(parts, fixed, cove_proto::FILE_BUDGET).map_err(|size| {
-                AgentError::BadInput(format!(
-                    "the report is {} MB even with the log and transcript cut; attach fewer files",
-                    size / (1024 * 1024)
-                ))
-            })?;
+        let fixed = given.iter().fold(text.len(), |n, f| {
+            n.saturating_add(f.data_base64.len() / 4 * 3)
+        });
+        let (mut parts, cut) = crate::improve::report::fit(parts, fixed, cove_proto::FILE_BUDGET)
+            .map_err(|size| {
+            AgentError::BadInput(format!(
+                "the report is {} MB even with the log and transcript cut; attach fewer files",
+                size / (1024 * 1024)
+            ))
+        })?;
         if !cut.is_empty() {
-            parts.push(crate::improve::report::Part::text("trimmed.txt", cut.join("\n")));
+            parts.push(crate::improve::report::Part::text(
+                "trimmed.txt",
+                cut.join("\n"),
+            ));
         }
         let mut files: Vec<FileInput> = parts
             .into_iter()
             .map(|p| FileInput {
                 name: p.name,
-                data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, p.bytes),
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    p.bytes,
+                ),
             })
             .collect();
         files.extend(given);
@@ -574,6 +591,7 @@ impl Agents {
                 project,
                 Some(format!("self-improve: {heading}")),
                 PermissionMode::BypassPermissions,
+                None,
             )
             .await?;
         let prompt = format!(
@@ -602,7 +620,8 @@ impl Agents {
                 _ => None,
             }
         });
-        let mut found: Vec<(String, ProjectId)> = join_all(asked).await.into_iter().flatten().collect();
+        let mut found: Vec<(String, ProjectId)> =
+            join_all(asked).await.into_iter().flatten().collect();
         match found.len() {
             0 => Err(AgentError::NotFound(
                 "no cove host takes Cove problem reports; on the Mac that has the cove checkout, run \
@@ -645,6 +664,14 @@ impl Agents {
         self.call(&target.host, req).await.map(drop)
     }
 
+    /// Makes the fork `target` a session of its own, listed with the top-level sessions.
+    pub async fn move_to_sidebar(&self, target: &AgentAddr) -> Result<(), AgentError> {
+        let req = Request::MoveToSidebar {
+            session: session_of(target)?,
+        };
+        self.call(&target.host, req).await.map(drop)
+    }
+
     /// Queues `text` with `files` as a prompt of `to`, signed `from`. Returns once the target host accepted it.
     /// With `watch`, `from` hears what happens to `to` until it next has nothing running.
     pub async fn send(
@@ -653,19 +680,20 @@ impl Agents {
         to: &AgentAddr,
         text: &str,
         files: &[FileInput],
+        priority: Priority,
         watch: bool,
     ) -> Result<(), AgentError> {
         if !watch {
-            return self.deliver(from, to, text, files).await;
+            return self.deliver_as(from, to, text, files, priority).await;
         }
         let key = (watcher(from)?, to.clone());
         if self.daemon()?.watches().open(&key) {
-            return self.deliver(from, to, text, files).await;
+            return self.deliver_as(from, to, text, files, priority).await;
         }
         // Subscribed before the message goes out, so a turn that fails at once is still heard.
         let sub = self.subscribe(&to.host).await?;
         let before = self.status(to).await?;
-        self.deliver(from, to, text, files).await?;
+        self.deliver_as(from, to, text, files, priority).await?;
         // The message starts an idle session; a busy one takes it after what it is doing.
         let prev = match before.status {
             SessionStatus::Idle => SessionStatus::Running,
@@ -678,12 +706,25 @@ impl Agents {
             .await
     }
 
+    /// Queues a message in `to`'s session.
     async fn deliver(
         &self,
         from: &AgentAddr,
         to: &AgentAddr,
         text: &str,
         files: &[FileInput],
+    ) -> Result<(), AgentError> {
+        self.deliver_as(from, to, text, files, Priority::Later)
+            .await
+    }
+
+    async fn deliver_as(
+        &self,
+        from: &AgentAddr,
+        to: &AgentAddr,
+        text: &str,
+        files: &[FileInput],
+        priority: Priority,
     ) -> Result<(), AgentError> {
         // A host older than files ignores them in a delivery, so it is asked first. `GetFile` came with them: a
         // host that answers it (a missing file is an answer) stores what a delivery carries.
@@ -692,7 +733,9 @@ impl Agents {
                 session: session_of(to)?,
                 file: cove_proto::FileId("0".repeat(16)),
             };
-            if let Err(AgentError::Host(ErrorCode::Unsupported, _)) = self.call(&to.host, probe).await {
+            if let Err(AgentError::Host(ErrorCode::Unsupported, _)) =
+                self.call(&to.host, probe).await
+            {
                 return Err(AgentError::BadInput(format!(
                     "host {} is too old to receive files; update its cove-host, or send the text alone",
                     to.host
@@ -704,6 +747,7 @@ impl Agents {
             from: from.clone(),
             text: text.to_owned(),
             files: files.to_vec(),
+            priority,
         };
         self.call(&to.host, req).await.map(drop)
     }
@@ -846,6 +890,48 @@ impl Agents {
         };
         self.deliver(&host, me, &n.text(target, outcome.as_deref()), &[])
             .await
+    }
+
+    /// Settles a restart once this host is back: sends each message it owes, signed by this host. A target
+    /// whose host does not answer yet (the tailnet comes up after the socket) is tried again for a minute.
+    pub fn announce_restart(&self, pending: crate::restart::Pending) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let Ok(host) = this.self_name().await else {
+                return;
+            };
+            let program = crate::restart::program();
+            let from = AgentAddr {
+                host: host.clone(),
+                session: None,
+            };
+            for (to, text) in
+                crate::restart::notices(&pending, &host, &program, crate::restart::now_ms())
+            {
+                let (this, from) = (this.clone(), from.clone());
+                tokio::spawn(async move {
+                    for _ in 0..30 {
+                        match this.deliver(&from, &to, &text, &[]).await {
+                            Ok(()) => return,
+                            Err(e) => {
+                                tracing::warn!(%to, error = %e, "restart notice not delivered yet");
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                    }
+                    tracing::error!(%to, "restart notice not delivered");
+                });
+            }
+        });
+    }
+
+    /// Restarts cove-host on `host`; once back it messages `me`, when `me` is a session. `fresh` stops the CLIs
+    /// instead of keeping them running.
+    pub async fn restart_host(&self, me: &AgentAddr, host: &str, fresh: bool) -> Result<(), AgentError> {
+        let notify = me.session.is_some().then(|| me.clone());
+        self.call(host, Request::RestartHost { notify, fresh })
+            .await
+            .map(drop)
     }
 
     pub async fn status(&self, target: &AgentAddr) -> Result<SessionInfo, AgentError> {

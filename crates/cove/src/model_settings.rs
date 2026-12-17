@@ -4,8 +4,10 @@
 use cove_proto::{Effort, ModelInfo, ModelSource};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
-use gui::{Element, Icon, Signal, icon, text};
-use shadcn::{ButtonSize, ButtonVariant, SelectSize, button, dialog, input, select, theme};
+use gui::{Computed, Element, Icon, Signal, icon, text, text_bound};
+use shadcn::{
+    ButtonSize, ButtonVariant, SelectSize, button, dialog, input, select, theme, tooltip,
+};
 
 use crate::app::{App, Pane, State, column, open_info, row, send, set_open_effort, set_open_model};
 use crate::net::Cmd;
@@ -22,8 +24,9 @@ const ALL_EFFORTS: [Effort; 5] = [
     Effort::Max,
 ];
 
-/// The model and effort pickers for `pane`'s session, and the custom model dialog they open.
-pub(crate) fn model_settings(app: App, pane: Pane) -> Element {
+/// The model and effort pickers for `pane`'s session, and the custom model dialog they open. While `compact`,
+/// the pickers show only their glyphs.
+pub(crate) fn model_settings(app: App, pane: Pane, compact: Computed<bool>) -> Element {
     let st = app.s;
     let custom_open = Signal::new(false);
     let (pick_app, effort_app, dialog_app) = (app.clone(), app.clone(), app);
@@ -41,6 +44,7 @@ pub(crate) fn model_settings(app: App, pane: Pane) -> Element {
                     "Model",
                     groups.clone(),
                     true,
+                    compact,
                     current,
                     move |v| {
                         if v == CUSTOM {
@@ -69,6 +73,7 @@ pub(crate) fn model_settings(app: App, pane: Pane) -> Element {
                     "Effort",
                     vec![(None, items)],
                     false,
+                    compact,
                     move || {
                         present::effort_value(open_info(st, pane).and_then(|x| x.effort)).to_owned()
                     },
@@ -150,17 +155,30 @@ fn model_groups(models: &[ModelInfo], current: &str) -> Vec<Group> {
     ]
 }
 
-/// A quiet select in the composer's toolbar: `glyph`, then the chosen item's label. Empty groups are left out;
-/// `custom` adds "Custom…" under a separator, picked as [`CUSTOM`].
+/// A quiet select in the composer's toolbar: `glyph`, then the chosen item's label. While `compact`, only the
+/// glyph shows and the label moves into a tooltip. Empty groups are left out; `custom` adds "Custom…" under a
+/// separator, picked as [`CUSTOM`].
 pub(crate) fn quiet_select(
     glyph: Icon,
     placeholder: &'static str,
     groups: Vec<Group>,
     custom: bool,
-    value: impl Fn() -> String + 'static,
+    compact: Computed<bool>,
+    value: impl Fn() -> String + Clone + 'static,
     on_change: impl Fn(&str) + 'static,
 ) -> Element {
-    select(
+    let label = {
+        let (groups, value) = (groups.clone(), value.clone());
+        move || {
+            let v = value();
+            groups
+                .iter()
+                .flat_map(|(_, items)| items)
+                .find(|(item, _)| *item == v)
+                .map_or(v.clone(), |(_, label)| label.clone())
+        }
+    };
+    let picker = select(
         gui::Bind::value(move || Some(value())).on_change(move |v: Option<String>| {
             if let Some(v) = v {
                 on_change(&v);
@@ -168,9 +186,18 @@ pub(crate) fn quiet_select(
         }),
         move |cx| {
             let groups = groups.clone();
+            let s = cx.primitive();
             vec![
                 cx.display(icon(glyph).size(14.0)),
-                cx.value(placeholder),
+                cx.display(show(
+                    move || !compact.get(),
+                    move || {
+                        text_bound(move || s.shown().unwrap_or_else(|| placeholder.to_owned()))
+                            .truncate(true)
+                            .nowrap(true)
+                            .min_width(0.0)
+                    },
+                )),
                 cx.content(move |c| {
                     let mut parts = Vec::new();
                     for (heading, items) in groups.iter().filter(|(_, items)| !items.is_empty()) {
@@ -203,8 +230,10 @@ pub(crate) fn quiet_select(
     .background(None::<gui::Color>)
     .text_size(13.0)
     .font_weight(500)
-    .text_color(theme().muted_foreground)
-    .into_element()
+    .text_color(theme().muted_foreground);
+    tooltip(gui::div().child(picker), text_bound(label))
+        .enabled_when(move || compact.get())
+        .into_element()
 }
 
 /// Takes a model id for `pane`'s session: used once, or saved on its host first. Lists the host's saved ids,

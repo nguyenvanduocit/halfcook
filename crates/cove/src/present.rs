@@ -1,7 +1,7 @@
 //! What the client shows for wire data, and the answers it sends back (pure).
 use std::collections::BTreeMap;
 
-use cove_proto::{Effort, ErrorKind, PermissionMode, SessionStatus};
+use cove_proto::{Effort, ErrorKind, PermissionMode};
 use serde_json::Value;
 
 /// One option of an AskUserQuestion question.
@@ -354,18 +354,6 @@ pub fn folder_name(path: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_owned()
-}
-
-
-/// A session status in words, for the sidebar and the header.
-#[must_use]
-pub fn status_word(s: SessionStatus) -> &'static str {
-    match s {
-        SessionStatus::Idle => "idle",
-        SessionStatus::Running => "running",
-        SessionStatus::WaitingForUser => "waiting for you",
-        SessionStatus::Stopped => "stopped",
-    }
 }
 
 /// How long before `now` (Unix seconds) the RFC 3339 time `at` was, as [`ago_secs`] says it; empty when `at`

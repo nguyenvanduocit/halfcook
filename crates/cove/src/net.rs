@@ -1,13 +1,15 @@
-//! Background networking: the client's Tailscale node and one reconnecting connection per host, on a tokio
-//! runtime in its own thread. The UI sends [`Cmd`]s and hears [`Note`]s.
+//! Background networking: the client's Tailscale node, the direct routes added with a connect link, and one
+//! reconnecting connection per host, on a tokio runtime in its own thread. The UI sends [`Cmd`]s and hears
+//! [`Note`]s.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cove_net::{AuthState, Control, Dialer, Link, NetError, Node, Resilient};
+use cove_net::{AuthState, Control, Dialer, DirectRoute, Link, NetError, Node, Resilient};
 
+use crate::file_view::Read;
 use crate::hosts::Channel;
 use cove_proto::{
     AttachFrom, ContextDetail, ControlPush, Effort, ErrorCode, HostInfo, HostModels, ImageId,
@@ -44,37 +46,24 @@ pub enum Cmd {
         mode: PermissionMode,
         model: Option<String>,
         effort: Option<Effort>,
+        /// Makes a fork or side chat of this session instead; `project` is the parent's.
+        parent: Option<cove_proto::NewChild>,
     },
     /// Stream this session's events (the last turns first), alongside the other open sessions' streams.
-    Open {
-        host: String,
-        session: SessionId,
-    },
+    Open { host: String, session: SessionId },
     /// Stop streaming this session's events: no pane shows it any more.
-    Close {
-        host: String,
-        session: SessionId,
-    },
+    Close { host: String, session: SessionId },
     LoadBefore {
         host: String,
         session: SessionId,
         before_seq: u64,
     },
     /// Sub-folders of `path` on the host (its home and the recent folders when `None`), for the project picker.
-    ListFolders {
-        host: String,
-        path: Option<String>,
-    },
+    ListFolders { host: String, path: Option<String> },
     /// What fills a session's context window; answered with `Note::ContextDetail`.
-    GetContextDetail {
-        host: String,
-        session: SessionId,
-    },
+    GetContextDetail { host: String, session: SessionId },
     /// A session's CLI process tree; answered with `Note::Processes`.
-    GetProcesses {
-        host: String,
-        session: SessionId,
-    },
+    GetProcesses { host: String, session: SessionId },
     /// The bytes of an image a user message carries.
     GetImage {
         host: String,
@@ -88,12 +77,21 @@ pub enum Cmd {
         path: String,
         key: String,
     },
+    /// A text file on the host that a reply cites; answered with `Note::Text` under `key`.
+    ReadFile {
+        host: String,
+        session: SessionId,
+        path: String,
+        key: String,
+    },
     /// An http(s) image a reply shows, downloaded by this app; answered with `Note::Image` under `key`.
     FetchImage { url: String, key: String },
     /// An image a tool result carries (base64), decoded off the UI thread; answered with `Note::Image` under `key`.
     DecodeImage { data_base64: String, key: String },
-    /// A prompt; when it is not delivered the UI hears `Note::Undelivered` with all of it, to offer a retry.
+    /// A prompt, named `id`: the UI hears `Note::Delivered` once the host has it, or `Note::Undelivered` with all
+    /// of it, to offer a retry.
     Prompt {
+        id: u64,
         host: String,
         session: SessionId,
         text: String,
@@ -108,30 +106,24 @@ pub enum Cmd {
         to: std::path::PathBuf,
     },
     /// List the host's projects and their sessions again (a project the UI does not know appeared).
-    Refresh {
-        host: String,
-    },
+    Refresh { host: String },
     /// Delete a project with its sessions; the host refuses while a turn runs in it.
-    DeleteProject {
-        host: String,
-        project: ProjectId,
-    },
-    /// A request answered by `Ok` or an error: interrupt, answers, mode.
-    Send {
-        host: String,
-        req: Request,
-    },
+    DeleteProject { host: String, project: ProjectId },
+    /// Archive a session: the host stops its Claude Code first, then answers.
+    ArchiveSession { host: String, session: SessionId },
+    /// A request answered by `Ok` or an error (interrupt, answers, mode), named `id`: the UI hears
+    /// `Note::Answered` either way.
+    Send { id: u64, host: String, req: Request },
     /// Replace the model ids saved on a host that lists models.
-    SaveModels {
-        host: String,
-        ids: Vec<String>,
-    },
+    SaveModels { host: String, ids: Vec<String> },
     /// Ask Claude Code on a host for its models again.
-    ScanModels {
-        host: String,
-    },
+    ScanModels { host: String },
+    /// Ask a session for a recap because the owner pressed for one, and tell when it is ready.
+    Recap { host: String, session: SessionId },
     /// Copy account tokens between the connected hosts of each pool group now, and tell the outcome.
     SyncAccounts,
+    /// Keep `route` (from a connect link) and reach the host on it, now and after every launch.
+    AddDirect { route: DirectRoute },
 }
 
 /// The client node's sign-in state.
@@ -178,6 +170,12 @@ pub enum Note {
         host: String,
         result: Result<HostModels, String>,
     },
+    /// A recap the owner asked for is logged, or could not be made.
+    Recapped {
+        host: String,
+        session: SessionId,
+        result: Result<(), String>,
+    },
     Sessions {
         host: String,
         project: ProjectId,
@@ -218,6 +216,12 @@ pub enum Note {
         host: String,
         session: SessionId,
         effort: Option<Effort>,
+    },
+    /// The number of a session's running background shells changed on its host.
+    Shells {
+        host: String,
+        session: SessionId,
+        shells: u32,
     },
     Event {
         host: String,
@@ -262,19 +266,35 @@ pub enum Note {
         image: ImageId,
         shown: Result<gui::ImageSource, String>,
     },
+    /// The answer to `ReadFile`, or to a `ReadImage` that named several files.
+    Text {
+        key: String,
+        read: crate::file_view::Read,
+    },
     /// A sent file was saved to `to`, or why not.
     Saved {
         to: std::path::PathBuf,
         result: Result<(), String>,
     },
-    /// A prompt that did not reach the host, and why.
+    /// The host has prompt `id` (`Cmd::Prompt`): it shows next in its transcript or its queue.
+    Delivered { id: u64 },
+    /// The host answered request `id` (`Cmd::Send`); `error` says why it refused or was not reached, in words.
+    Answered { id: u64, error: Option<String> },
+    /// Prompt `id` did not reach the host, and why.
     Undelivered {
+        id: u64,
         host: String,
         session: SessionId,
         text: String,
         images: Vec<ImageInput>,
         files: Vec<cove_proto::FileInput>,
         error: String,
+    },
+    /// The host archived the session, or says why it did not.
+    SessionArchived {
+        host: String,
+        session: SessionId,
+        error: Option<String>,
     },
     /// The host deleted the project.
     ProjectDeleted {
@@ -308,8 +328,8 @@ pub struct Folders {
 
 type Notify = Arc<dyn Fn(Note) + Send + Sync>;
 
-/// Starts the network thread. Hosts are found on this Mac's socket and among the tailnet's peers
-/// named `cove-host-…`; routes that answer with the same host ID are one host. `local` replaces the
+/// Starts the network thread. Hosts are found on this Mac's socket, on the saved direct routes and among
+/// the tailnet's peers named `cove-host-…`; routes that answer with the same host ID are one host. `local` replaces the
 /// socket path and turns Tailscale off (development and tests). `channel` picks this app's own node.
 pub fn start(
     local: Option<PathBuf>,
@@ -413,6 +433,11 @@ async fn run(
         }
     };
     let this_mac = Dialer::local(socket);
+    let direct_path = crate::hosts::direct_file();
+    let mut direct: Vec<Arc<DirectRoute>> = crate::hosts::load_direct(&direct_path)
+        .into_iter()
+        .map(Arc::new)
+        .collect();
     let mut node: Option<Arc<Node>> = None;
     let mut account_tick = tokio::time::interval(ACCOUNT_SYNC_EVERY);
     let mut discover_tick = tokio::time::interval(DISCOVER_EVERY);
@@ -421,6 +446,9 @@ async fn run(
             _ = account_tick.tick() => net.sync_accounts(false),
             _ = discover_tick.tick() => {
                 net.probe(this_mac.clone(), &probed_tx);
+                for route in &direct {
+                    net.probe(Dialer::Direct(route.clone()), &probed_tx);
+                }
                 if let Some(n) = &node {
                     for name in tailnet_hosts(n).await {
                         net.probe(Dialer::Tailnet(n.clone(), name), &probed_tx);
@@ -429,6 +457,21 @@ async fn run(
             }
             cmd = rx.recv() => match cmd {
                 None => return,
+                Some(Cmd::AddDirect { route }) => {
+                    let mut saved: Vec<DirectRoute> = direct
+                        .iter()
+                        .filter(|r| r.address() != route.address())
+                        .map(|r| (**r).clone())
+                        .collect();
+                    saved.push(route);
+                    if let Err(e) = crate::hosts::save_direct(&direct_path, &saved) {
+                        notify(Note::Failed(format!("Saving the connection: {e}")));
+                    }
+                    // A new token for an address already held replaces the old route.
+                    net.forget(&saved.last().map(DirectRoute::address).unwrap_or_default().to_owned());
+                    direct = saved.into_iter().map(Arc::new).collect();
+                    discover_tick.reset_immediately();
+                }
                 Some(cmd) => net.handle(cmd),
             },
             Some((dialer, probed)) = probed_rx.recv() => net.probed(dialer, probed, node.as_ref()),
@@ -471,28 +514,23 @@ async fn tailnet_hosts(node: &Node) -> Vec<String> {
 /// How a route is shown before its host answers.
 fn route_label(dialer: &Dialer) -> String {
     match dialer {
-        Dialer::Tailnet(_, name) => name
-            .strip_prefix(HOST_PREFIX)
-            .unwrap_or(name)
-            .to_owned(),
+        Dialer::Tailnet(_, name) => name.strip_prefix(HOST_PREFIX).unwrap_or(name).to_owned(),
+        Dialer::Direct(r) => r.address().to_owned(),
         _ => THIS_MAC.to_owned(),
     }
 }
 
 impl Net {
     /// Reaches `dialer` once to learn which host it leads to, unless a host holds it already.
-    fn probe(
-        &mut self,
-        dialer: Dialer,
-        probed: &mpsc::UnboundedSender<(Dialer, Probed)>,
-    ) {
+    fn probe(&mut self, dialer: Dialer, probed: &mpsc::UnboundedSender<(Dialer, Probed)>) {
         let route = dialer.route();
         if self.routes.contains_key(&route) || !self.probing.insert(route) {
             return;
         }
         let tx = probed.clone();
         tokio::spawn(async move {
-            let answer = match tokio::time::timeout(PROBE_TIMEOUT, Control::connect(&dialer)).await {
+            let answer = match tokio::time::timeout(PROBE_TIMEOUT, Control::connect(&dialer)).await
+            {
                 Ok(Ok(c)) => Ok(c.host().cloned()),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("no answer".to_owned()),
@@ -514,7 +552,9 @@ impl Net {
             }
         };
         self.set_unreached(&route, None);
-        let key = info.as_ref().map_or_else(|| route.clone(), |h| h.id.clone());
+        let key = info
+            .as_ref()
+            .map_or_else(|| route.clone(), |h| h.id.clone());
         let local = dialer.rank() == 0;
         let label = match &info {
             _ if local => THIS_MAC.to_owned(),
@@ -557,6 +597,16 @@ impl Net {
                 _ => self.later.push((key, name)),
             }
         }
+    }
+
+    /// Lets go of `route` everywhere, so the next probe reaches it afresh (with a new token, say).
+    fn forget(&mut self, route: &str) {
+        if let Some(host) = self.routes.remove(route)
+            && let Some(r) = self.hosts.get(&host)
+        {
+            r.remove_route(route);
+        }
+        self.set_unreached(route, None);
     }
 
     /// Shows `route` as found but not reached (`Some(label)`), or stops showing it (`None`).
@@ -716,6 +766,13 @@ impl Net {
                         session,
                         effort,
                     }),
+                    Ok(ControlPush::ShellsChanged {
+                        session, shells, ..
+                    }) => notify(Note::Shells {
+                        host: h.clone(),
+                        session,
+                        shells,
+                    }),
                     Ok(ControlPush::ModelsChanged { models }) => notify(Note::Models {
                         host: h.clone(),
                         models,
@@ -737,8 +794,9 @@ impl Net {
         if let Cmd::FetchImage { url, key } = cmd {
             let notify = self.notify.clone();
             tokio::task::spawn_blocking(move || {
-                let shown = download(&url)
-                    .and_then(|bytes| crate::attach_images::decode(&bytes, crate::attach_images::REPLY));
+                let shown = download(&url).and_then(|bytes| {
+                    crate::attach_images::decode(&bytes, crate::attach_images::REPLY)
+                });
                 notify(Note::Image {
                     image: ImageId(key),
                     shown,
@@ -774,18 +832,48 @@ impl Net {
             | Cmd::GetProcesses { host, .. }
             | Cmd::GetImage { host, .. }
             | Cmd::ReadImage { host, .. }
+            | Cmd::ReadFile { host, .. }
             | Cmd::Prompt { host, .. }
             | Cmd::SaveFile { host, .. }
             | Cmd::DeleteProject { host, .. }
+            | Cmd::ArchiveSession { host, .. }
             | Cmd::Refresh { host }
             | Cmd::Send { host, .. }
             | Cmd::SaveModels { host, .. }
-            | Cmd::ScanModels { host } => host,
-            Cmd::SyncAccounts | Cmd::FetchImage { .. } | Cmd::DecodeImage { .. } => return,
+            | Cmd::ScanModels { host }
+            | Cmd::Recap { host, .. } => host,
+            // The run loop takes `AddDirect`: it owns the saved routes.
+            Cmd::SyncAccounts
+            | Cmd::FetchImage { .. }
+            | Cmd::DecodeImage { .. }
+            | Cmd::AddDirect { .. } => return,
         }
         .clone();
         let Some(r) = self.hosts.get(&host).cloned() else {
-            (self.notify)(Note::Failed(format!("{host}: not a known host")));
+            let error = format!("{host}: not a known host");
+            (self.notify)(match cmd {
+                Cmd::Send { id, .. } => Note::Answered {
+                    id,
+                    error: Some(error),
+                },
+                Cmd::Prompt {
+                    id,
+                    host,
+                    session,
+                    text,
+                    images,
+                    files,
+                } => Note::Undelivered {
+                    id,
+                    host,
+                    session,
+                    text,
+                    images,
+                    files,
+                    error,
+                },
+                _ => Note::Failed(error),
+            });
             return;
         };
         let notify = self.notify.clone();
@@ -793,7 +881,8 @@ impl Net {
             Cmd::Close { .. }
             | Cmd::SyncAccounts
             | Cmd::FetchImage { .. }
-            | Cmd::DecodeImage { .. } => {}
+            | Cmd::DecodeImage { .. }
+            | Cmd::AddDirect { .. } => {}
             Cmd::CreateProject {
                 name,
                 path,
@@ -825,6 +914,7 @@ impl Net {
                 mode,
                 model,
                 effort,
+                parent,
                 ..
             } => {
                 tokio::spawn(async move {
@@ -835,6 +925,7 @@ impl Net {
                             mode,
                             model,
                             effort,
+                            parent,
                         })
                         .await
                     {
@@ -859,12 +950,14 @@ impl Net {
                 }
                 let stream = tokio::spawn(async move {
                     // The history in one reply, so the window draws it in one frame; then the live events after it.
+                    // A connection that drops first sends it again on the next one, so the window never keeps the
+                    // transcript it last saw.
                     let req = Request::LoadBefore {
                         session: session.clone(),
                         before_seq: u64::MAX,
                         turns: TURNS,
                     };
-                    let from = match r.call(req).await {
+                    let from = match r.call_until_answered(req).await {
                         Ok(Response::Events { events }) => {
                             let next = events.last().map_or(1, |e| e.seq.saturating_add(1));
                             notify(Note::Opened {
@@ -1021,6 +1114,13 @@ impl Net {
                         Ok(Response::Image { data_base64, .. }) => {
                             crate::attach_images::shown(&data_base64, crate::attach_images::REPLY)
                         }
+                        Ok(Response::Named { paths }) => {
+                            notify(Note::Text {
+                                key: key.clone(),
+                                read: Read::Choices(paths),
+                            });
+                            Err("several files have this name".to_owned())
+                        }
                         Ok(other) => Err(format!("unexpected reply {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
@@ -1030,7 +1130,21 @@ impl Net {
                     });
                 });
             }
+            Cmd::ReadFile {
+                session, path, key, ..
+            } => {
+                tokio::spawn(async move {
+                    let read = match r.call(Request::ReadFile { session, path }).await {
+                        Ok(Response::Text { text, truncated }) => Read::Ready { text, truncated },
+                        Ok(Response::Named { paths }) => Read::Choices(paths),
+                        Ok(other) => Read::Failed(format!("unexpected reply {other:?}")),
+                        Err(e) => Read::Failed(e.to_string()),
+                    };
+                    notify(Note::Text { key, read });
+                });
+            }
             Cmd::Prompt {
+                id,
                 session,
                 text,
                 images,
@@ -1044,15 +1158,17 @@ impl Net {
                         images: images.clone(),
                         files: files.clone(),
                     };
-                    if let Err(e) = r.call(req).await {
-                        notify(Note::Undelivered {
+                    match r.call(req).await {
+                        Ok(_) => notify(Note::Delivered { id }),
+                        Err(e) => notify(Note::Undelivered {
+                            id,
                             host,
                             session,
                             text,
                             images,
                             files,
                             error: e.to_string(),
-                        });
+                        }),
                     }
                 });
             }
@@ -1061,11 +1177,12 @@ impl Net {
             } => {
                 tokio::spawn(async move {
                     let saved = match r.call(Request::GetFile { session, file }).await {
-                        Ok(Response::File { data_base64, .. }) => {
-                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64)
-                                .map_err(|e| e.to_string())
-                                .and_then(|bytes| std::fs::write(&to, bytes).map_err(|e| e.to_string()))
-                        }
+                        Ok(Response::File { data_base64, .. }) => base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            data_base64,
+                        )
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| std::fs::write(&to, bytes).map_err(|e| e.to_string())),
                         Ok(other) => Err(format!("unexpected answer: {other:?}")),
                         Err(e) => Err(e.to_string()),
                     };
@@ -1094,6 +1211,23 @@ impl Net {
                     }
                 });
             }
+            Cmd::ArchiveSession { session, .. } => {
+                tokio::spawn(async move {
+                    let error = r
+                        .call(Request::ArchiveSession {
+                            session: session.clone(),
+                            archived: true,
+                        })
+                        .await
+                        .err()
+                        .map(|e| refusal(&e));
+                    notify(Note::SessionArchived {
+                        host,
+                        session,
+                        error,
+                    });
+                });
+            }
             Cmd::SaveModels { ids, .. } => {
                 tokio::spawn(async move {
                     match r.call(Request::SetSavedModels { ids }).await {
@@ -1115,11 +1249,37 @@ impl Net {
                     notify(Note::Scanned { host, result });
                 });
             }
-            Cmd::Send { req, .. } => {
+            Cmd::Recap { session, .. } => {
                 tokio::spawn(async move {
-                    if let Err(e) = r.call(req).await {
-                        notify(Note::Failed(format!("{host}: {}", refusal(&e))));
-                    }
+                    let req = Request::Recap {
+                        session: session.clone(),
+                        owner: true,
+                    };
+                    let result = match r.call(req).await {
+                        Ok(Response::Ok) => Ok(()),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(refusal(&e)),
+                    };
+                    notify(Note::Recapped {
+                        host,
+                        session,
+                        result,
+                    });
+                });
+            }
+            Cmd::Send { id, req, .. } => {
+                // The app asks for a recap on its own, not the owner: its failure is not theirs to read.
+                let quiet = matches!(req, Request::Recap { .. });
+                tokio::spawn(async move {
+                    let error = match r.call(req).await {
+                        Err(e) if quiet => {
+                            tracing::info!(%host, error = %e, "no recap");
+                            None
+                        }
+                        Err(e) => Some(format!("{host}: {}", refusal(&e))),
+                        Ok(_) => None,
+                    };
+                    notify(Note::Answered { id, error });
                 });
             }
         }
@@ -1127,7 +1287,8 @@ impl Net {
 }
 
 /// Why a session has no context or processes to show: no CLI runs for it.
-pub(crate) const NOT_RUNNING: &str = "Claude is not running in this session; its next prompt starts it.";
+pub(crate) const NOT_RUNNING: &str =
+    "Claude is not running in this session; its next prompt starts it.";
 
 /// Why a call failed, in words; a host older than the request says it does not do that yet.
 fn refusal(e: &NetError) -> String {
@@ -1253,7 +1414,14 @@ async fn refresh(r: &Resilient, host: &str, notify: &Notify) {
     list_host(r, host, notify).await;
 }
 
-async fn share_pool(r: &Resilient, host: &str, on_this_mac: &AtomicBool, notify: &Notify, pools: &Pools, production: bool) {
+async fn share_pool(
+    r: &Resilient,
+    host: &str,
+    on_this_mac: &AtomicBool,
+    notify: &Notify,
+    pools: &Pools,
+    production: bool,
+) {
     let mut keys = Counts::new();
     let mut group = None;
     loop {

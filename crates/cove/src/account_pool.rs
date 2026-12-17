@@ -354,10 +354,10 @@ fn setup(
             .child(crate::app::mono(command.clone()))
             .child(row(8.0).child(button(ButtonVariant::Outline,ButtonSize::Sm)
                 .child(gui::text_bound(move ||if copied.get(){"Copied".to_owned()}else{format!("Copy {shell} command")}))
-                .on_click(move |_|match arboard::Clipboard::new().and_then(|mut c|c.set_text(command.clone())){
+                .on_click(move |_|gui::clipboard::write(command.clone(),(),gui::port(move |(wrote,()):(gui::clipboard::Wrote,())|match wrote{
                     Ok(())=>copied.set(true),
                     Err(_)=>fail("Could not copy the setup command."),
-                })));
+                })))));
     }
     box_view.into_element()
 }
@@ -533,10 +533,14 @@ fn add_form(
                     }))
                     .on_click(move |_| match command() {
                         None => fail("Enter a valid email address."),
-                        Some(c) => match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(c)) {
-                            Ok(()) => copied.set(true),
-                            Err(_) => fail("Could not copy the add command."),
-                        },
+                        Some(c) => gui::clipboard::write(
+                            c,
+                            (),
+                            gui::port(move |(wrote, ()): (gui::clipboard::Wrote, ())| match wrote {
+                                Ok(()) => copied.set(true),
+                                Err(_) => fail("Could not copy the add command."),
+                            }),
+                        ),
                     }),
             ),
         )

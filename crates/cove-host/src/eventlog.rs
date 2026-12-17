@@ -2,7 +2,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cove_proto::{EventKind, SessionEvent, SessionId};
+use cove_proto::{EventKind, RequestId, SessionEvent, SessionId, SessionStatus};
 
 use crate::store::StoreError;
 
@@ -29,6 +29,11 @@ pub struct EventLog {
     offsets: Vec<u64>,
     /// Seqs of `UserPrompt` events, ascending.
     turn_starts: Vec<u64>,
+    /// Requests asked and not yet resolved.
+    open_requests: std::collections::BTreeSet<RequestId>,
+    /// A `UserPrompt`, or a `Running`/`WaitingForUser` status, came after the last `Done` or `Error`: a turn is under
+    /// way. An `Idle` status does not close it: the host writes one while it shuts down mid-turn.
+    turn_open: bool,
     len: u64,
 }
 
@@ -60,6 +65,8 @@ impl EventLog {
             sink,
             offsets: Vec::new(),
             turn_starts: Vec::new(),
+            open_requests: std::collections::BTreeSet::new(),
+            turn_open: false,
             len: 0,
         };
         let mut pos = 0usize;
@@ -89,8 +96,27 @@ impl EventLog {
 
     fn index(&mut self, ev: &SessionEvent, offset: u64) {
         self.offsets.push(offset);
-        if matches!(ev.kind, EventKind::UserPrompt { .. }) {
-            self.turn_starts.push(ev.seq);
+        match &ev.kind {
+            EventKind::UserPrompt { .. } => {
+                self.turn_starts.push(ev.seq);
+                self.turn_open = true;
+            }
+            // A turn Claude Code starts by itself (a task notification, a peer message) logs no prompt, only the status.
+            EventKind::StatusChanged {
+                status: SessionStatus::Running | SessionStatus::WaitingForUser,
+                ..
+            } => self.turn_open = true,
+            EventKind::Done { .. } | EventKind::Error { .. } => self.turn_open = false,
+            EventKind::PermissionRequested { request_id, .. }
+            | EventKind::QuestionRequested { request_id, .. }
+            | EventKind::PlanRequested { request_id, .. }
+            | EventKind::ElicitationRequested { request_id, .. } => {
+                self.open_requests.insert(request_id.clone());
+            }
+            EventKind::RequestResolved { request_id, .. } => {
+                self.open_requests.remove(request_id);
+            }
+            _ => {}
         }
     }
 
@@ -116,6 +142,18 @@ impl EventLog {
     #[must_use]
     pub fn turns(&self) -> usize {
         self.turn_starts.len()
+    }
+
+    /// Requests the log shows asked and not resolved, oldest id first.
+    #[must_use]
+    pub fn open_requests(&self) -> Vec<RequestId> {
+        self.open_requests.iter().cloned().collect()
+    }
+
+    /// The log shows a turn started and not yet ended by a `Done` or `Error`.
+    #[must_use]
+    pub fn turn_open(&self) -> bool {
+        self.turn_open
     }
 
     #[must_use]
@@ -224,6 +262,7 @@ mod tests {
             text: format!("p{i}"),
             images: vec![],
             files: vec![],
+            from: None,
         }
     }
 

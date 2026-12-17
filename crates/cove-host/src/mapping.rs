@@ -1,7 +1,8 @@
 //! Claude Code SDK events → cove wire events.
 use claude_code_agent::{AgentEvent, TurnErrorKind};
 use cove_proto::{
-    ContextCategory, ContextDetail, ContextItem, ErrorKind, EventKind, TaskInfo, TaskKind,
+    ContextCategory, ContextDetail, ContextItem, ErrorKind, EventKind, PromptFrom, TaskInfo,
+    TaskKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -63,6 +64,40 @@ pub fn map_event(e: &AgentEvent, host: &str) -> Option<EventKind> {
             }
             EventKind::RateLimited {
                 resets_at: reset_time(info),
+            }
+        }
+        // A turn Claude Code started on a prompt the owner did not send: shown as that prompt, with its sender.
+        AgentEvent::IncomingPrompt(p) => {
+            let (text, from) = match &p.peer {
+                Some(peer) => (
+                    peer.body.clone(),
+                    PromptFrom::Peer {
+                        name: peer.from_name.clone(),
+                        address: peer.from.clone(),
+                    },
+                ),
+                None => (
+                    p.content.clone(),
+                    match &p.wakeup_source {
+                        Some(source) => PromptFrom::Wakeup {
+                            source: source.clone(),
+                        },
+                        None => PromptFrom::Other {
+                            origin: p
+                                .origin
+                                .as_ref()
+                                .and_then(|o| o.get("kind"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        },
+                    },
+                ),
+            };
+            EventKind::UserPrompt {
+                text,
+                images: vec![],
+                files: vec![],
+                from: Some(from),
             }
         }
         AgentEvent::Done(result) => EventKind::Done {
@@ -410,7 +445,8 @@ fn fit_to(parts: Vec<ContextCategory>, total: u64) -> Vec<ContextCategory> {
         return parts;
     }
     let scale = |n: u64| {
-        u64::try_from(u128::from(n).saturating_mul(u128::from(total)) / u128::from(sum)).unwrap_or(n)
+        u64::try_from(u128::from(n).saturating_mul(u128::from(total)) / u128::from(sum))
+            .unwrap_or(n)
     };
     parts
         .into_iter()

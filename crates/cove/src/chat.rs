@@ -5,26 +5,29 @@ use std::rc::Rc;
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{
-    Callback, Computed, Element, Icon, Key, KeyEvent, NamedKey, Signal, TextField,
-    div, icon, text, text_bound,
+    Callback, Computed, Element, Icon, Key, KeyEvent, NamedKey, Signal, TextField, div, icon, text,
+    text_bound,
 };
 use shadcn::{
     BadgeVariant, Button, ButtonSize, ButtonVariant, MessageScrollerDirection,
     MessageScrollerProps, PanelConstraints, ResizableOptions, TraceStatus, badge, button,
-    message_scroller, message_scroller_provider, progress, resizable_panel_group, spinner, theme,
-    tooltip, trace, trace_icon, trace_line, trace_title,
+    message_scroller, message_scroller_provider, resizable_panel_group, spinner, theme, tooltip,
+    trace, trace_icon, trace_line, trace_title,
 };
 
 use crate::app::{column, row};
 use crate::chat_parts::{
-    Part, Role, RunState, Todo, TodoState, Turn, duration, run_state, run_title, turn_text,
+    Outgoing, Part, Role, RunState, Stand, Todo, TodoState, Turn, duration, run_state, run_title,
+    sending_turn, turn_text,
 };
-use crate::items::{Cx, Opens, Step, item_view, step, thought};
+use crate::items::{Cx, Step, item_view, step, thought};
 use crate::model_settings::quiet_select;
 use crate::view::Item;
 
 /// Where the thread and the composer sit: one centred column.
 const COLUMN: f32 = 760.0;
+/// Narrower than this, the composer's pickers show only their glyphs, so its toolbar stays on one line.
+const COMPOSER_COMPACT: f32 = 560.0;
 /// The tallest an open run of steps grows before it scrolls.
 const RUN_MAX_HEIGHT: f32 = 460.0;
 
@@ -46,6 +49,11 @@ pub(crate) struct ChatProps {
     pub cx: Cx,
     pub turns: Rc<dyn Fn() -> Vec<Turn>>,
     pub busy: Rc<dyn Fn() -> bool>,
+    /// Prompts on their way to the host, oldest first: after the thread, or above the composer while a turn runs
+    /// (the host queues them).
+    pub sending: Rc<dyn Fn() -> Vec<Outgoing>>,
+    /// Stop was pressed and the host has not answered yet.
+    pub stopping: Rc<dyn Fn() -> bool>,
     pub actions: ChatActions,
     pub draft: Signal<String>,
     /// The host's queue as `(id, text)`; `on_queue` gets the list after the user removes one.
@@ -55,8 +63,6 @@ pub(crate) struct ChatProps {
     pub can_steer: Rc<dyn Fn() -> bool>,
     pub on_steer: Callback<String>,
     pub todos: Rc<dyn Fn() -> Vec<Todo>>,
-    /// Tokens used and the window, when the host knows both.
-    pub context: Rc<dyn Fn() -> Option<(u64, u64)>>,
     /// The permission modes as `(value, label)`.
     pub modes: Vec<(String, String)>,
     pub mode: Rc<dyn Fn() -> String>,
@@ -70,8 +76,8 @@ pub(crate) struct ChatProps {
     pub header: Slot,
     pub before_thread: Slot,
     pub banner: Slot,
-    /// In the composer's toolbar after Attach: the model and effort pickers.
-    pub settings: Slot,
+    /// In the composer's toolbar after Attach: the model and effort pickers, glyphs only while the flag holds.
+    pub settings: Rc<dyn Fn(Computed<bool>) -> Element>,
     /// Inside the composer above the text, while `has_attachments` holds.
     pub attachments: Slot,
     pub has_attachments: Rc<dyn Fn() -> bool>,
@@ -157,11 +163,7 @@ pub(crate) fn chat(p: ChatProps) -> Element {
                         cx.group(
                             |d| d,
                             [
-                                cx.panel(
-                                    0,
-                                    PanelConstraints::default(),
-                                    surface(p.clone()),
-                                ),
+                                cx.panel(0, PanelConstraints::default(), surface(p.clone())),
                                 cx.handle(0, false, false),
                                 cx.panel(
                                     1,
@@ -181,13 +183,23 @@ pub(crate) fn chat(p: ChatProps) -> Element {
 /// The thread, the dock and the composer.
 fn surface(p: Rc<ChatProps>) -> Element {
     let t = theme();
-    let turns = {
-        let f = p.turns.clone();
-        Computed::new(move || f())
-    };
     let busy = {
         let f = p.busy.clone();
         Computed::new(move || f())
+    };
+    let sending = {
+        let f = p.sending.clone();
+        Computed::new(move || f())
+    };
+    let turns = {
+        let f = p.turns.clone();
+        Computed::new(move || {
+            let mut all = f();
+            if !busy.get() {
+                all.extend(sending.with(|v| v.iter().map(sending_turn).collect::<Vec<_>>()));
+            }
+            all
+        })
     };
     // The answer the user stopped: it says "Stopped".
     let stopped = Signal::new(None::<String>);
@@ -213,7 +225,7 @@ fn surface(p: Rc<ChatProps>) -> Element {
         .margin_x(Length::Auto)
         .padding_x(16.0)
         .padding_bottom(|| crate::app::bottom_gap(12.0))
-        .child(dock(&p))
+        .child(dock(&p, busy, sending))
         .child(composer(&p, busy, stop, stopped));
     column(0.0)
         .named("chat-surface")
@@ -268,7 +280,7 @@ fn thread(
                                         .child(turn_view(&p, turn, stopped))
                                 },
                             )
-                            .gap(24.0)
+                            .gap(16.0)
                             .viewport(|v| v.padding_top(16.0).padding_bottom(8.0)),
                     )
                     .child(state.button(MessageScrollerDirection::End))
@@ -293,9 +305,15 @@ fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>
     let live = Computed::new(move || turn.with(|t| t.live));
     let shown = Computed::new(move || turn.with(|t| t.parts.clone()));
     let parts = parts_view(p.cx.clone(), shown, live);
-    let footer = match role {
-        Role::User => Element::Empty,
-        Role::Assistant => answer_footer(p, turn, key, stopped),
+    let sending = gui::untrack(|| turn.with(|t| t.sending.clone()));
+    let footer = match (role, &sending) {
+        (Role::User, Some(o)) => sending_caption(o).justify_content(Justify::End).into_element(),
+        (Role::User, None) => Element::Empty,
+        (Role::Assistant, _) => answer_footer(p, turn, key, stopped),
+    };
+    let parts = match sending {
+        Some(_) => div().opacity(0.6).child(parts).into_element(),
+        None => parts,
     };
     column(if role == Role::User { 2.0 } else { 4.0 })
         .child(parts)
@@ -325,16 +343,22 @@ fn parts_view(cx: Cx, parts: Computed<Vec<Part>>, live: Computed<bool>) -> Eleme
     .into_element()
 }
 
-/// A part: the thought Claude is writing, open; an item as cove draws it; or a run of steps grouped into one row
+/// A part: the latest thought, open; an item as cove draws it; or a run of steps grouped into one row
 /// that opens to them.
 fn part_view(cx: &Cx, part: &Part) -> Element {
     match part {
         Part::One {
             key,
             item,
-            streaming: true,
+            stand: stand @ (Stand::Open | Stand::Writing),
         } => match item.as_ref() {
-            Item::Thinking { text } => thought(cx, &format!("writing/{key}"), text, true),
+            Item::Thinking { text } => thought(
+                cx,
+                &format!("latest/{key}"),
+                text,
+                true,
+                *stand == Stand::Writing,
+            ),
             other => item_view(cx, key, other),
         },
         Part::One { key, item, .. } => item_view(cx, key, item),
@@ -357,16 +381,7 @@ fn part_view(cx: &Cx, part: &Part) -> Element {
                     )
                     .into_element()
             });
-            step(
-                cx,
-                key,
-                s,
-                Opens::Rows {
-                    max_height: Some(RUN_MAX_HEIGHT),
-                },
-                None,
-                Some(body),
-            )
+            step(cx, key, s, Some(RUN_MAX_HEIGHT), None, Some(body))
         }
     }
 }
@@ -389,6 +404,30 @@ fn ticking_now() -> Signal<i64> {
     let now = Signal::new(crate::app::now_unix());
     tick(now);
     now
+}
+
+/// How long a prompt may wait for its host before its caption says it is still waiting.
+const SLOW_SECS: i64 = 5;
+
+/// A spinner and where prompt `o` stands: sending, then still waiting for its host after `SLOW_SECS`, counting.
+fn sending_caption(o: &Outgoing) -> gui::Div {
+    let (since, to) = (o.since, o.to.clone());
+    let now = ticking_now();
+    row(6.0)
+        .named("chat-sending")
+        .text_color(theme().muted_foreground)
+        .child(spinner().size(12.0))
+        .child(
+            text_bound(move || {
+                let waited = now.get().saturating_sub(since);
+                if waited < SLOW_SECS {
+                    "Sending…".to_owned()
+                } else {
+                    format!("Still waiting for {to} · {}", duration(waited))
+                }
+            })
+            .text_size(12.0),
+        )
 }
 
 /// Under an answer. While it runs: a spinner and how long it has worked so far. Once finished: Copy, Retry, how
@@ -436,10 +475,12 @@ fn answer_footer(
                         );
                     }))
                     .child(match retry {
-                        Some(retry) => quiet_icon("chat-retry", "Retry", Icon::RefreshCw, move || {
-                            retry(k.clone());
-                        })
-                        .into_element(),
+                        Some(retry) => {
+                            quiet_icon("chat-retry", "Retry", Icon::RefreshCw, move || {
+                                retry(k.clone());
+                            })
+                            .into_element()
+                        }
                         None => Element::Empty,
                     })
                     .child({
@@ -490,8 +531,9 @@ fn quiet_icon(
         .on_click(move |_| f())
 }
 
-/// Above the composer: cove's banner, Claude's latest todo list and the queue.
-fn dock(p: &ChatProps) -> Element {
+/// Above the composer: cove's banner, Claude's latest todo list, the queue, and while a turn runs, the prompts on
+/// their way to join the queue.
+fn dock(p: &ChatProps, busy: Computed<bool>, sending: Computed<Vec<Outgoing>>) -> Element {
     let todos = p.todos.clone();
     let queue = p.queue.clone();
     let listed = queue.clone();
@@ -529,6 +571,31 @@ fn dock(p: &ChatProps) -> Element {
                 )
             },
         ))
+        .child(each(
+            move || if busy.get() { sending.get() } else { Vec::new() },
+            |o: &Outgoing| o.id,
+            move |r| dynamic_view(move || r.item(), joining_queue),
+        ))
+        .into_element()
+}
+
+/// A prompt on its way to join the queue, dimmed, with where it stands.
+fn joining_queue(o: &Outgoing) -> Element {
+    let t = theme();
+    row(8.0)
+        .named("chat-joining")
+        .padding_x(10.0)
+        .padding_y(6.0)
+        .radius(8.0)
+        .background(t.muted)
+        .child(
+            text(o.text.split_whitespace().collect::<Vec<_>>().join(" "))
+                .line_clamp(2)
+                .flex_grow(1.0)
+                .min_width(0.0)
+                .text_color(t.muted_foreground),
+        )
+        .child(sending_caption(o).flex_shrink(0.0))
         .into_element()
 }
 
@@ -600,14 +667,8 @@ fn next_mode(modes: &[(String, String)], current: &str) -> Option<String> {
         .map(|(v, _)| v.clone())
 }
 
-/// How full the context window is, in percent.
-fn context_share(used: u64, window: u64) -> f32 {
-    let share = u128::from(used).saturating_mul(100) / u128::from(window.max(1));
-    u8::try_from(share.min(100)).map_or(100.0, f32::from)
-}
-
-/// The composer: its attachments over the draft, then Attach, the settings, the permission mode, the context meter
-/// and Send or Stop. Enter sends in any status (the host queues a prompt sent during a turn); Shift+Enter breaks
+/// The composer: its attachments over the draft, then Attach, the settings, the permission mode and Send
+/// or Stop. Enter sends in any status (the host queues a prompt sent during a turn); Shift+Enter breaks
 /// the line; nothing is sent while an input method composes. Escape on an empty draft stops the turn; Shift+Tab
 /// moves to the next mode; ⌘V attaches the clipboard's image.
 fn composer(
@@ -649,6 +710,7 @@ fn composer(
     let (modes, mode, on_mode) = (p.modes.clone(), p.mode.clone(), p.on_mode.clone());
     let (key_modes, key_mode, key_on_mode) = (modes.clone(), mode.clone(), on_mode.clone());
     let (key_stop, key_send, paste) = (stop.clone(), send.clone(), p.on_paste.clone());
+    let stopping = p.stopping.clone();
     let area = gui::text_input(&field)
         .multiline()
         .named("chat-input")
@@ -694,8 +756,9 @@ fn composer(
     let (attachments, has_attachments) = (p.attachments.clone(), p.has_attachments.clone());
     let pick = p.on_pick_files.clone();
     let settings = p.settings.clone();
-    let context = p.context.clone();
-    let shown = context.clone();
+    // The composer's width comes from its pane, never from the toolbar, so this cannot flip back and forth.
+    let width = Signal::new(f32::INFINITY);
+    let compact = Computed::new(move || width.get() < COMPOSER_COMPACT);
     // In a narrow pane its controls wrap onto a second line rather than run out of the composer.
     let toolbar = row(2.0)
         .flex_wrap(true)
@@ -713,7 +776,7 @@ fn composer(
                 .into_element(),
             None => Element::Empty,
         })
-        .child(settings())
+        .child(settings(compact))
         .child(if modes.is_empty() {
             Element::Empty
         } else {
@@ -722,6 +785,7 @@ fn composer(
                 "Mode",
                 vec![(None, modes)],
                 false,
+                compact,
                 move || mode(),
                 move |v| {
                     on_mode.call(v.to_owned());
@@ -730,34 +794,22 @@ fn composer(
             .into_element()
         })
         .child(
-            // The context meter and Send stay at the right end, of the first line or of the line they wrap onto.
+            // Send stays at the right end, of the first line or of the line it wraps onto.
             row(2.0)
                 .flex_grow(1.0)
                 .justify_content(Justify::End)
-                .child(show(
-                    move || shown().is_some(),
-                    move || {
-                        let context = context.clone();
-                        let share = Computed::new(move || {
-                            context().map_or(0.0, |(used, window)| context_share(used, window))
-                        });
-                        row(6.0)
-                            .named("chat-context")
-                            .width(120.0)
-                            .padding_right(6.0)
-                            .child(progress(move || share.get()).flex_grow(1.0))
-                            .child(
-                                text_bound(move || format!("{:.0}%", share.get()))
-                                    .text_size(12.0)
-                                    .text_color(theme().muted_foreground),
-                            )
-                    },
-                ))
                 .child(dynamic_view(
-                    move || busy.get(),
-                    move |busy: &bool| {
+                    move || (busy.get(), stopping()),
+                    move |(busy, stopping): &(bool, bool)| {
                         let (stop, send) = (stop.clone(), send.clone());
-                        if *busy {
+                        if *busy && *stopping {
+                            button(ButtonVariant::Default, ButtonSize::IconSm)
+                                .named("chat-stop")
+                                .aria_label("Stopping")
+                                .disabled(true)
+                                .child(spinner().size(14.0))
+                                .into_element()
+                        } else if *busy {
                             button(ButtonVariant::Default, ButtonSize::IconSm)
                                 .named("chat-stop")
                                 .aria_label("Stop")
@@ -780,6 +832,11 @@ fn composer(
     let focused = field.focus;
     column(0.0)
         .named("chat-composer")
+        .on_measured(move |placed| {
+            if width.get_untracked() != placed.bounds.width {
+                width.set(placed.bounds.width);
+            }
+        })
         .radius(12.0)
         .border(1.0)
         .border_color(move || {

@@ -103,6 +103,8 @@ pub(crate) struct State {
     pub(crate) hosts: Signal<Vec<HostView>>,
     /// The open session and everything about showing it.
     pub(crate) pane: Pane,
+    /// The child session (fork or side chat) the side panel shows, beside its parent in `pane`.
+    pub(crate) child: Pane,
     /// Folded sidebar sections: `h:<host>` and `p:<host>/<project id>`.
     pub(crate) folded: Signal<BTreeSet<String>>,
     /// Settings shows in the main area while this holds.
@@ -126,13 +128,25 @@ pub(crate) struct State {
     pub(crate) pf_listings: Signal<BTreeMap<String, Listing>>,
     /// Images of sent messages, by id.
     pub(crate) images: Signal<BTreeMap<String, Shot>>,
+    /// Text files replies cite, by host, session and path (see `file_view`).
+    pub(crate) texts: Signal<BTreeMap<String, crate::file_view::Read>>,
     /// Each session's last known status by (host, session id), from every status push and, for sessions not
     /// yet in it, from session lists: the notification rules compare against it.
     pub(crate) statuses: Signal<BTreeMap<(String, String), SessionStatus>>,
+    /// Sessions making a recap the owner asked for, by (host, session id).
+    pub(crate) recapping: Signal<BTreeSet<(String, String)>>,
     /// The last prompt that did not reach its host, offered for a retry.
     pub(crate) undelivered: Signal<Option<Undelivered>>,
+    /// Prompts on their way to their host, shown in their chat until the host shows them.
+    pub(crate) sending: Signal<Vec<Sending>>,
+    /// Requests whose host has not answered yet.
+    pub(crate) waiting: Signal<Vec<Waiting>>,
     /// The project whose deletion waits for a confirmation: host, id, name.
     pub(crate) deleting: Signal<Option<(String, ProjectId, String)>>,
+    /// The host whose restart waits for a confirmation.
+    pub(crate) restarting: Signal<Option<String>>,
+    /// Sessions being archived: shown sealed until their host answers.
+    pub(crate) archiving: Signal<BTreeSet<(String, SessionId)>>,
     /// The session open when cove last ran: opened once its host lists it, forgotten if the host doesn't.
     pub(crate) reopen: Signal<Option<(String, SessionId)>>,
     /// Unix seconds, renewed every minute: the sidebar's session ages read it.
@@ -152,6 +166,32 @@ pub(crate) struct Undelivered {
     pub(crate) files: Vec<cove_proto::FileInput>,
     pub(crate) error: String,
 }
+
+/// A prompt on its way to its host.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sending {
+    pub(crate) id: u64,
+    /// The prompt, its `error` unused.
+    pub(crate) prompt: Undelivered,
+    /// When it was sent, in unix seconds.
+    pub(crate) since: i64,
+    /// The host has it: it stays until the host's transcript or queue shows it, or `SHOWN_WITHIN` passes.
+    pub(crate) delivered: bool,
+}
+
+/// A request sent to a host that has not answered yet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Waiting {
+    pub(crate) id: u64,
+    pub(crate) req: Request,
+    /// The loading toast shown once it took longer than `LATE`.
+    pub(crate) toast: Option<shadcn::ToastId>,
+}
+
+/// How long a request may wait for its host before a toast says it is still waiting.
+const LATE: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a delivered prompt stays on screen while its host's transcript or queue does not show it yet.
+const SHOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The main area: the session it shows (none: the start page) and everything about showing it.
 #[derive(Clone, Copy)]
@@ -227,6 +267,8 @@ pub(crate) struct App {
     /// The transcripts of sessions opened before, by (host, session id): shown at once when one is opened again,
     /// while its history is fetched anew.
     seen: Rc<std::cell::RefCell<BTreeMap<(String, String), Transcript>>>,
+    /// The last id given to a prompt or request sent to a host.
+    last_id: Rc<Cell<u64>>,
 }
 
 /// The app's root render: in its scope, the theme, the state, the network thread and the window's content.
@@ -293,6 +335,7 @@ fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Loca
         sign_in: Signal::new(SignIn::Starting(String::new())),
         hosts: Signal::new(Vec::new()),
         pane: Pane::new(),
+        child: Pane::new(),
         folded: Signal::new(BTreeSet::new()),
         settings_open: Signal::labeled("settings_open", false),
         list_open: Signal::labeled("list_open", true),
@@ -307,9 +350,15 @@ fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Loca
         pf_root: Signal::new(String::new()),
         pf_listings: Signal::new(BTreeMap::new()),
         images: Signal::new(BTreeMap::new()),
+        texts: Signal::new(BTreeMap::new()),
         statuses: Signal::new(BTreeMap::new()),
+        recapping: Signal::new(BTreeSet::new()),
         undelivered: Signal::new(None),
+        sending: Signal::new(Vec::new()),
+        waiting: Signal::new(Vec::new()),
         deleting: Signal::new(None),
+        restarting: Signal::new(None),
+        archiving: Signal::new(BTreeSet::new()),
         reopen: Signal::new(last),
         now: Signal::new(now_unix()),
     };
@@ -345,6 +394,7 @@ fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Loca
         picked,
         devtools,
         seen: Rc::default(),
+        last_id: Rc::default(),
     };
     let opener = app.clone();
     let clicks: Clicks = gui::mailbox(move |(host, session): (String, SessionId)| {
@@ -397,6 +447,18 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             });
             if let Err(e) = result {
                 fail(format!("{host}: scanning models: {e}"));
+            }
+        }
+        Note::Recapped {
+            host,
+            session,
+            result,
+        } => {
+            s.recapping.update(|r| {
+                r.remove(&(host.clone(), session.0.clone()));
+            });
+            if let Err(e) = result {
+                fail(format!("{host}: recap: {e}"));
             }
         }
         Note::Projects {
@@ -452,14 +514,26 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 forget_last(app);
             }
         }
+        Note::Delivered { id } => {
+            s.sending.update(|v| {
+                if let Some(p) = v.iter_mut().find(|p| p.id == id) {
+                    p.delivered = true;
+                }
+            });
+            gui::clock::after(SHOWN_WITHIN, move || {
+                s.sending.update(|v| v.retain(|p| p.id != id));
+            });
+        }
         Note::Undelivered {
+            id,
             host,
             session,
             text,
             images,
             files,
             error,
-        } => {
+        } => gui::batch(|| {
+            s.sending.update(|v| v.retain(|p| p.id != id));
             s.undelivered.set(Some(Undelivered {
                 host,
                 session,
@@ -468,7 +542,13 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 files,
                 error,
             }));
-        }
+        }),
+        Note::Answered { id, error } => answered(s, id, error),
+        Note::SessionArchived {
+            host,
+            session,
+            error,
+        } => session_archived(app, host, session, error),
         Note::ProjectDeleted { host, project } => {
             let mut gone = Vec::new();
             with_host(s, &host, |h| {
@@ -520,10 +600,19 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                     .find(|p| p.project.id == session.project_id)
                     && !p.sessions.iter().any(|x| x.id == session.id)
                 {
-                    p.sessions.insert(0, session);
+                    p.sessions.insert(0, session.clone());
                 }
             });
-            open_session(app, host.clone(), id.clone());
+            // A fork or side chat opens in its parent's side panel; the parent stays in the main pane.
+            if let Some(parent) = &session.parent {
+                let key = (host.clone(), parent.session.clone());
+                s.pane
+                    .side
+                    .update(|t| t.open(Some(&key), crate::side_tabs::SideTab::Child(id.clone())));
+                show_child(app, host.clone(), id.clone());
+            } else {
+                open_session(app, host.clone(), id.clone());
+            }
             if let Some(pane) = pane_showing(s, &host, &id) {
                 pane.focus_composer.set(true);
             }
@@ -543,11 +632,19 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             session,
             effort,
         } => store_info(s, &host, &session, |x| x.effort = effort),
+        Note::Shells {
+            host,
+            session,
+            shells,
+        } => store_info(s, &host, &session, |x| x.shells = shells),
         Note::Live {
             host,
             session,
             live,
         } => {
+            shown_by_host(s, &host, &session, |text| {
+                live.queue.iter().any(|q| q.text == text)
+            });
             if let Some(pane) = pane_showing(s, &host, &session) {
                 pane.live.set(live);
             }
@@ -571,6 +668,9 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             }
         }
         Note::Event { host, ev } => {
+            if let EventKind::UserPrompt { from: None, .. } = &ev.kind {
+                shown_by_host(s, &host, &ev.session, |_| true);
+            }
             if let Some(pane) = pane_showing(s, &host, &ev.session) {
                 fetch_images(app, &host, std::slice::from_ref(&ev));
                 pane.transcript.update(|t| t.apply(ev));
@@ -639,12 +739,18 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
         }
         Note::Saved { to, result } => match result {
             Ok(()) => {
-                toast(Toast::new(ToastKind::Success, "File saved").description(to.display().to_string()));
+                toast(
+                    Toast::new(ToastKind::Success, "File saved")
+                        .description(to.display().to_string()),
+                );
             }
             Err(e) => fail(format!("Could not save {}: {e}", to.display())),
         },
         Note::Image { image, shown } => s.images.update(|m| {
             m.insert(image.0, shown.map_or_else(Shot::Failed, Shot::Ready));
+        }),
+        Note::Text { key, read } => s.texts.update(|m| {
+            m.insert(key, read);
         }),
         Note::Host { host, label, local } => s.hosts.update(|hs| {
             match hs.iter_mut().find(|h| h.name == host) {
@@ -696,6 +802,7 @@ fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
         session,
         title,
         status,
+        reason,
         ..
     } = push
     else {
@@ -717,6 +824,14 @@ fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
         .update(|m| prev = m.insert((host.to_owned(), session.0.clone()), *status));
     tracing::debug!(%host, session = %session.0, ?prev, ?status, "session status changed");
     let visible = pane_showing(s, host, session).map(|_| session.clone());
+    let finished = matches!(
+        prev,
+        Some(SessionStatus::Running | SessionStatus::WaitingForUser)
+    ) && *status == SessionStatus::Idle
+        && reason.is_none();
+    if finished && !seen(s, host, session) {
+        recap_if_still_away(app, host, session);
+    }
     let Some(note) = prev.and_then(|p| {
         notify_rules::decide(p, push, visible.as_ref(), gui::interact::window_active())
     }) else {
@@ -730,6 +845,36 @@ fn status_changed(app: &App, clicks: &Clicks, host: &str, push: &ControlPush) {
     if let Err(e) = posted {
         fail(e);
     }
+}
+
+/// How long the owner stays away from a session that finished before the host is asked for its recap, so it is
+/// ready when they come back. Under the host's idle limit (5 minutes), while the session's CLI still runs warm.
+const RECAP_AWAY: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Whether the owner sees `session`: it is in a pane of the focused window.
+fn seen(s: State, host: &str, session: &SessionId) -> bool {
+    gui::interact::window_active() && pane_showing(s, host, session).is_some()
+}
+
+/// After `RECAP_AWAY`, asks `host` for the recap of `session` if it is still idle and still unseen.
+fn recap_if_still_away(app: &App, host: &str, session: &SessionId) {
+    let (app, host, session) = (app.clone(), host.to_owned(), session.clone());
+    gui::clock::after(RECAP_AWAY, move || {
+        let s = app.s;
+        let idle = s.statuses.with_untracked(|m| {
+            m.get(&(host.clone(), session.0.clone())) == Some(&SessionStatus::Idle)
+        });
+        if idle && !seen(s, &host, &session) {
+            request(
+                &app,
+                host.clone(),
+                Request::Recap {
+                    session: session.clone(),
+                    owner: false,
+                },
+            );
+        }
+    });
 }
 
 /// Asks for the images of user messages among `events` that are not loaded or loading.
@@ -768,9 +913,9 @@ fn with_host(s: State, host: &str, f: impl FnOnce(&mut HostView)) {
     });
 }
 
-/// The pane, when it shows `session` of `host`.
+/// The pane that shows `session` of `host`: the main one, or the side panel's for a child session.
 fn pane_showing(s: State, host: &str, session: &SessionId) -> Option<Pane> {
-    Some(s.pane).filter(|p| p.shows(host, session))
+    [s.pane, s.child].into_iter().find(|p| p.shows(host, session))
 }
 
 /// The session the pane shows. Tracks it.
@@ -799,6 +944,104 @@ fn clear_pane(app: &App, pane: Pane) {
     });
 }
 
+/// The first delivered prompt to `session` on `host` that `shows` (by its text) leaves the screen: the host shows
+/// it now.
+fn shown_by_host(s: State, host: &str, session: &SessionId, shows: impl Fn(&str) -> bool) {
+    let at = s.sending.with_untracked(|v| {
+        v.iter().position(|p| {
+            p.delivered
+                && p.prompt.host == host
+                && p.prompt.session == *session
+                && shows(&p.prompt.text)
+        })
+    });
+    if let Some(at) = at {
+        s.sending.update(|v| {
+            v.remove(at);
+        });
+    }
+}
+
+/// The next id for a prompt or request sent to a host.
+pub(crate) fn next_id(app: &App) -> u64 {
+    let id = app.last_id.get().wrapping_add(1);
+    app.last_id.set(id);
+    id
+}
+
+/// Sends `req` to `host` and keeps it in `s.waiting` until the host answers. If no answer came within `LATE`, a
+/// loading toast says what it waits for, unless a button shows that already (`late_words`).
+pub(crate) fn request(app: &App, host: String, req: Request) {
+    let s = app.s;
+    let id = next_id(app);
+    if let Some(words) = late_words(&req, &host_label(s, &host)) {
+        gui::clock::after(LATE, move || {
+            if s.waiting.with_untracked(|w| w.iter().any(|x| x.id == id)) {
+                let shown = shadcn::toast::loading(words.clone());
+                s.waiting.update(|w| {
+                    if let Some(x) = w.iter_mut().find(|x| x.id == id) {
+                        x.toast = Some(shown);
+                    }
+                });
+            }
+        });
+    }
+    s.waiting.update(|w| {
+        w.push(Waiting {
+            id,
+            req: req.clone(),
+            toast: None,
+        });
+    });
+    send(app, Cmd::Send { id, host, req });
+}
+
+/// What the toast of `req` to host `label` says while it waits; `None` for a request whose own button shows that
+/// it waits (Stop, the answers to Claude's cards) or that the owner did not ask for (a recap).
+fn late_words(req: &Request, label: &str) -> Option<String> {
+    let what = match req {
+        Request::Interrupt { .. }
+        | Request::AnswerPermission { .. }
+        | Request::AnswerQuestion { .. }
+        | Request::AnswerPlan { .. }
+        | Request::AnswerElicitation { .. }
+        | Request::Recap { .. } => return None,
+        Request::RestartCli { .. } => "Restarting Claude".to_owned(),
+        Request::KillProcess { pid, .. } => format!("Stopping process {pid}"),
+        Request::StopTask { .. } => "Stopping the task".to_owned(),
+        Request::SetPermissionMode { .. } => "Switching the mode".to_owned(),
+        Request::SetModel { .. } => "Switching the model".to_owned(),
+        Request::SetEffort { .. } => "Switching the effort".to_owned(),
+        Request::SetAccount { .. } => "Switching the account".to_owned(),
+        Request::RestartHost { .. } => "Restarting cove-host".to_owned(),
+        Request::SteerQueued { .. } => "Sending the queued message".to_owned(),
+        Request::EditQueued { .. } | Request::RemoveQueued { .. } | Request::ReorderQueue { .. } => {
+            "Changing the queue".to_owned()
+        }
+        _ => return Some(format!("Waiting for {label}…")),
+    };
+    Some(format!("{what} on {label}…"))
+}
+
+/// The host answered request `id`: it stops waiting, and its toast goes, or says why it failed.
+fn answered(s: State, id: u64, error: Option<String>) {
+    let Some(done) = s.waiting.with_untracked(|w| w.iter().find(|x| x.id == id).cloned()) else {
+        return;
+    };
+    s.waiting.update(|w| w.retain(|x| x.id != id));
+    match (done.toast, error) {
+        (Some(shown), Some(e)) => shadcn::toast::update(shown, Toast::new(ToastKind::Error, e)),
+        (Some(shown), None) => shadcn::toast::dismiss(shown),
+        (None, Some(e)) => fail(e),
+        (None, None) => {}
+    }
+}
+
+/// Whether a request that `is` picks out still waits for its host's answer.
+pub(crate) fn waiting_for(s: State, is: impl Fn(&Request) -> bool) -> bool {
+    s.waiting.with(|w| w.iter().any(|x| is(&x.req)))
+}
+
 pub(crate) fn send(app: &App, cmd: Cmd) {
     if app.net.send(cmd).is_err() {
         fail("The network thread has stopped; restart cove.");
@@ -808,13 +1051,7 @@ pub(crate) fn send(app: &App, cmd: Cmd) {
 /// Sends a request about `pane`'s session, built from its id.
 pub(crate) fn send_open(app: &App, pane: Pane, req: impl FnOnce(SessionId) -> Request) {
     if let Some((host, session)) = pane.open.get_untracked() {
-        send(
-            app,
-            Cmd::Send {
-                host,
-                req: req(session),
-            },
-        );
+        request(app, host, req(session));
     }
 }
 
@@ -832,27 +1069,47 @@ pub(crate) fn save_remembered(app: &App) {
 }
 
 /// Archives a session: the host stops it and leaves it out of the list; a prompt to it later brings it back.
+/// Its row and pane stay sealed until the host answers.
 pub(crate) fn archive_session(app: &App, host: String, session: SessionId) {
-    let s = app.s;
     let key = (host.clone(), session.clone());
-    if let Some(pane) = pane_showing(s, &host, &session) {
-        clear_pane(app, pane);
+    if app.s.archiving.with_untracked(|a| a.contains(&key)) {
+        return;
     }
-    if s.remembered
+    app.s.archiving.update(|a| {
+        a.insert(key);
+    });
+    send(app, Cmd::ArchiveSession { host, session });
+}
+
+/// The host answered an archive: on success the row and pane go in one frame, on failure the seal lifts.
+fn session_archived(app: &App, host: String, session: SessionId, error: Option<String>) {
+    let s = app.s;
+    let key = (host, session);
+    gui::batch(|| {
+        s.archiving.update(|a| {
+            a.remove(&key);
+        });
+        if error.is_some() {
+            return;
+        }
+        let (host, session) = (&key.0, &key.1);
+        with_host(s, host, |h| {
+            for p in &mut h.projects {
+                p.sessions.retain(|x| x.id != *session);
+            }
+        });
+        if let Some(pane) = pane_showing(s, host, session) {
+            clear_pane(app, pane);
+        }
+    });
+    if let Some(e) = error {
+        fail(format!("{}: could not archive the session: {e}", key.0));
+    } else if s
+        .remembered
         .with_untracked(|r| r.last_session.as_ref() == Some(&key))
     {
         forget_last(app);
     }
-    send(
-        app,
-        Cmd::Send {
-            host,
-            req: Request::ArchiveSession {
-                session,
-                archived: true,
-            },
-        },
-    );
 }
 
 /// Shows `session` of `host` in the pane, unless it already shows it.
@@ -865,9 +1122,24 @@ pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     }
 }
 
-/// Opens `session` of `host` in `pane`, in place of what it showed.
+/// Opens `session` of `host` in `pane`, in place of what it showed, and remembers it as the last session.
 fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
-    let s = app.s;
+    app.s
+        .remembered
+        .update(|r| r.last_session = Some((host.clone(), session.clone())));
+    save_remembered(app);
+    load_into(app, pane, host, session);
+}
+
+/// Shows child session `session` of `host` in the side panel's pane, unless it shows it already.
+pub(crate) fn show_child(app: &App, host: String, session: SessionId) {
+    if !app.s.child.shows(&host, &session) {
+        load_into(app, app.s.child, host, session);
+    }
+}
+
+/// Loads `session` of `host` into `pane`, in place of what it showed.
+fn load_into(app: &App, pane: Pane, host: String, session: SessionId) {
     // Keep the session being left, and show the one being opened as it was last seen.
     stop_streaming(app, pane);
     let cached = app
@@ -888,9 +1160,6 @@ fn show_in(app: &App, pane: Pane, host: String, session: SessionId) {
         pane.live.set(SessionLive::default());
         pane.open.set(Some((host.clone(), session.clone())));
     });
-    s.remembered
-        .update(|r| r.last_session = Some((host.clone(), session.clone())));
-    save_remembered(app);
     pane.jump.set(true);
     send(app, Cmd::Open { host, session });
 }
@@ -909,6 +1178,33 @@ pub(crate) fn new_session(app: &App, host: String, project: ProjectId) {
             mode,
             model,
             effort,
+            parent: None,
+        },
+    );
+}
+
+/// Starts a fork or side chat of `pane`'s session from its point `at` (`None`: its latest); it opens in the side
+/// panel once the host made it.
+pub(crate) fn new_child(app: &App, pane: Pane, kind: cove_proto::ChildKind, at: Option<u64>) {
+    let Some((host, session)) = pane.open.get_untracked() else {
+        return;
+    };
+    let Some((_, project)) = app
+        .s
+        .hosts
+        .with_untracked(|hs| find_session(hs, &host, &session))
+    else {
+        return;
+    };
+    send(
+        app,
+        Cmd::CreateSession {
+            host,
+            project: project.id,
+            mode: PermissionMode::Default,
+            model: None,
+            effort: None,
+            parent: Some(cove_proto::NewChild { session, at, kind }),
         },
     );
 }
@@ -941,13 +1237,7 @@ pub(crate) fn set_open_mode(app: &App, pane: Pane, mode: PermissionMode) {
     store_info(s, &host, &session, |x| x.mode = mode);
     s.remembered.update(|r| r.last_mode = mode);
     save_remembered(app);
-    send(
-        app,
-        Cmd::Send {
-            host,
-            req: Request::SetPermissionMode { session, mode },
-        },
-    );
+    request(app, host, Request::SetPermissionMode { session, mode });
 }
 
 /// Switches `pane`'s session to `model` (`None`: Claude's default), and remembers it for new sessions.
@@ -960,13 +1250,7 @@ pub(crate) fn set_open_model(app: &App, pane: Pane, model: Option<String>) {
     store_info(s, &host, &session, |x| x.model = stored);
     s.remembered.update(|r| r.last_model.clone_from(&model));
     save_remembered(app);
-    send(
-        app,
-        Cmd::Send {
-            host,
-            req: Request::SetModel { session, model },
-        },
-    );
+    request(app, host, Request::SetModel { session, model });
 }
 
 /// Switches `pane`'s session to `effort` (`None`: Claude's default), and remembers it for new sessions.
@@ -978,13 +1262,7 @@ pub(crate) fn set_open_effort(app: &App, pane: Pane, effort: Option<Effort>) {
     store_info(s, &host, &session, |x| x.effort = effort);
     s.remembered.update(|r| r.last_effort = effort);
     save_remembered(app);
-    send(
-        app,
-        Cmd::Send {
-            host,
-            req: Request::SetEffort { session, effort },
-        },
-    );
+    request(app, host, Request::SetEffort { session, effort });
 }
 
 /// Applies `f` to `session` of `host` in the client's copy of the host's sessions.
@@ -1050,9 +1328,15 @@ pub(crate) fn load_older(app: &App, pane: Pane) {
 }
 
 pub(crate) fn open_url(url: &str) {
-    if let Err(e) = std::process::Command::new("open").arg(url).spawn() {
-        fail(format!("Could not open {url}: {e}"));
-    }
+    gui::open::url(
+        url.to_owned(),
+        url.to_owned(),
+        gui::port(|(opened, url): (gui::open::Opened, String)| {
+            if let Err(e) = opened {
+                fail(format!("Could not open {url}: {e}"));
+            }
+        }),
+    );
 }
 
 pub(crate) fn find_session(
@@ -1075,8 +1359,7 @@ pub(crate) fn find_session(
 /// The project a new session goes to: the shown session's, else the one last open; `None` when neither is
 /// listed. Tracks `hosts`, the pane and `remembered`.
 pub(crate) fn current_project(s: State) -> Option<(String, ProjectId)> {
-    let (host, id) =
-        shown_session(s).or_else(|| s.remembered.with(|r| r.last_session.clone()))?;
+    let (host, id) = shown_session(s).or_else(|| s.remembered.with(|r| r.last_session.clone()))?;
     s.hosts
         .with(|hs| find_session(hs, &host, &id))
         .map(|(_, p)| (host, p.id))
@@ -1114,8 +1397,16 @@ pub(crate) fn session_link(host: &str, session: &SessionId) -> String {
 /// Puts the session's link on the clipboard and says so.
 pub(crate) fn copy_session_link(host: &str, session: &SessionId) {
     let link = session_link(host, session);
-    gui::clipboard::write(link.clone(), (), gui::port(|_: (gui::clipboard::Wrote, ())| {}));
-    toast(Toast::new(ToastKind::Success, "Link copied").description(link));
+    gui::clipboard::write(
+        link.clone(),
+        link,
+        gui::port(|(wrote, link): (gui::clipboard::Wrote, String)| match wrote {
+            Ok(()) => {
+                toast(Toast::new(ToastKind::Success, "Link copied").description(link));
+            }
+            Err(e) => fail(format!("Could not copy the link: {e}")),
+        }),
+    );
 }
 
 /// Seconds since the Unix epoch, now.
@@ -1204,7 +1495,8 @@ fn root(app: App) -> Element {
     let main = app.clone();
     // What the system draws over (a phone's status bar and notch) stays clear; at the bottom, the content along the
     // edge keeps clear of it itself (`bottom_gap`), so the page's own margin and the inset do not add up.
-    let inset = |side: fn(gui::Edges<f32>) -> f32| move || gui::environment::safe_area().map_or(0.0, side);
+    let inset =
+        |side: fn(gui::Edges<f32>) -> f32| move || gui::environment::safe_area().map_or(0.0, side);
     div()
         .size(pct(100.0))
         .display(Display::Flex)
@@ -1232,7 +1524,8 @@ fn root(app: App) -> Element {
             }
         }))
         .child(dialogs::new_project(app.clone()))
-        .child(dialogs::delete_project(app))
+        .child(dialogs::delete_project(app.clone()))
+        .child(dialogs::restart_host(app))
         .child(toaster_at(shadcn::ToasterPosition::TopCenter))
         .into_element()
 }
@@ -1291,8 +1584,13 @@ mod tests {
             .try_init();
         let socket = std::env::var_os("COVE_HOST_SOCKET").map(PathBuf::from);
         let path = std::env::var("COVE_SCRIPT").unwrap();
-        let mut scenario =
-            gui::app::Scenario::measuring(setup(socket, Channel::Release, gui::devtools::Local::new()), 1280, 852, 1.0).unwrap();
+        let mut scenario = gui::app::Scenario::measuring(
+            setup(socket, Channel::Release, gui::devtools::Local::new()),
+            1280,
+            852,
+            1.0,
+        )
+        .unwrap();
         // COVE_WINDOW_INACTIVE: the window starts without the keyboard focus, as cove.app opened in the background.
         if std::env::var_os("COVE_WINDOW_INACTIVE").is_some() {
             scenario.set_window_active(false);
@@ -1339,7 +1637,7 @@ mod tests {
             EventKind::UserPrompt { text: "spacing hơi lớn đó".into(), images: vec![cove_proto::ImageId("wide".into())], files: vec![
                 cove_proto::FileRef { id: cove_proto::FileId("a1".into()), name: "cove-host.log".into(), size: 482_311 },
                 cove_proto::FileRef { id: cove_proto::FileId("b2".into()), name: "metrics.json".into(), size: 2_140 },
-            ] },
+            ], from: None },
             EventKind::Thinking { text: "Looking at the rows.".into() },
             EventKind::Text { text: "Mình sẽ mở Todo, **chuẩn hóa tiêu chí nghiệm thu** và bổ sung ví dụ.".into() },
             EventKind::ToolUse { id: "t1".into(), name: "Bash".into(), input: serde_json::json!({"command": "cargo check"}), server: false },
@@ -1350,7 +1648,28 @@ mod tests {
             EventKind::ToolResult { tool_use_id: "t2".into(), content: serde_json::json!([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "mock"}}]), is_error: false, structured: None },
             EventKind::Text { text: "The whole client compiles now:\n\n![the build](shots/wide.png)\n\nand ![a missing one](https://example.invalid/x.png) after.".into() },
             EventKind::Done { cost_usd: Some(10.8576) },
-            EventKind::UserPrompt { text: "dọn build rồi chạy lại".into(), images: vec![], files: vec![] },
+            EventKind::UserPrompt { text: "Done with crates/cove-host/src/session.rs, it is yours to edit.".into(), images: vec![], files: vec![],
+                from: Some(cove_proto::PromptFrom::Peer { name: Some("cove-8c".into()), address: "uds:/tmp/cc-socks/25538.sock".into() }) },
+            EventKind::ToolUse { id: "q1".into(), name: "AskUserQuestion".into(), input: serde_json::json!({"questions": [
+                {"question": "Where should a session's recap show?", "header": "Recap", "multiSelect": false, "options": [
+                    {"label": "Details tab (Recommended)", "description": ""}, {"label": "Above the composer", "description": ""}]},
+                {"question": "Which titles should the AI rename?", "header": "Titles", "multiSelect": true, "options": [
+                    {"label": "Auto titles", "description": ""}, {"label": "All", "description": ""}]}]}), server: false },
+            EventKind::ToolResult { tool_use_id: "q1".into(), content: serde_json::json!("answered"), is_error: false,
+                structured: Some(serde_json::json!({"answers": {"Where should a session's recap show?": "Details tab (Recommended)"}})) },
+            EventKind::Thinking { text: "Details tab it is.".into() },
+            EventKind::ToolUse { id: "t6".into(), name: "Bash".into(), input: serde_json::json!({"command": "cargo check"}), server: false },
+            EventKind::ToolResult { tool_use_id: "t6".into(), content: serde_json::json!("ok"), is_error: false, structured: None },
+            EventKind::Text { text: "Thanks, editing it now.".into() },
+            EventKind::ToolUse { id: "m1".into(), name: "SendMessage".into(), input: serde_json::json!({
+                "to": "uds:/tmp/cc-socks/25538.sock", "summary": "Ack session.rs handoff",
+                "message": "Noted. session.rs is mine now; I'll message you before I touch daemon.rs.\n\nIf you need it back, say so and I'll stop at the next compile."}), server: false },
+            EventKind::ToolResult { tool_use_id: "m1".into(), content: serde_json::json!("sent"), is_error: false, structured: None },
+            EventKind::ToolUse { id: "m2".into(), name: "SendMessage".into(), input: serde_json::json!({
+                "to": "uds:/tmp/cc-socks/10600.sock", "message": "Dev A reinstall is finished."}), server: false },
+            EventKind::ToolResult { tool_use_id: "m2".into(), content: serde_json::json!("sent"), is_error: false, structured: None },
+            EventKind::Done { cost_usd: Some(0.12) },
+            EventKind::UserPrompt { text: "dọn build rồi chạy lại".into(), images: vec![], files: vec![], from: None },
             EventKind::ToolUse { id: "t3".into(), name: "TodoWrite".into(), input: serde_json::json!({"todos": [
                 {"content": "Clean target", "activeForm": "Cleaning target", "status": "completed"},
                 {"content": "Rebuild cove", "activeForm": "Rebuilding cove", "status": "in_progress"},
@@ -1361,8 +1680,27 @@ mod tests {
             EventKind::Text { text: "Two numbers:\n\n| profile | time |\n|---|---|\n| dev-app | 6 m 22 s |\n\n```bash\nscripts/cargo build --profile dev-app\n```\n".into() },
             EventKind::ToolUse { id: "t5".into(), name: "Bash".into(), input: serde_json::json!({"command": "rm -rf target"}), server: false },
             EventKind::PermissionRequested { request_id: cove_proto::RequestId("r1".into()), tool_use_id: Some("t5".into()), tool_name: "Bash".into(), input: serde_json::json!({"command": "rm -rf target"}), decision_reason: None, suggestions: None },
-            EventKind::Thinking { text: "The build dir is 49 GB; deleting it frees the disk, then a full rebuild takes about six minutes.".into() },
-            EventKind::StatusChanged { status: SessionStatus::Running, account: None },
+            EventKind::Thinking { text: "The build dir is 49 GB; deleting it frees the disk, then a full rebuild takes about six minutes.\n\nAsking first: a rebuild blocks the other sessions on this Mac.".into() },
+            // A question still waiting for the user: only its question card shows, no "Claude asked" yet.
+            EventKind::ToolUse { id: "q2".into(), name: "AskUserQuestion".into(), input: serde_json::json!({"questions": [
+                {"question": "Rebuild now?", "header": "Rebuild", "multiSelect": false, "options": [
+                    {"label": "Yes (Recommended)", "description": "Delete target and rebuild cove now. The rebuild takes about six minutes and blocks every other session on this Mac until it finishes."},
+                    {"label": "Later", "description": "Keep the build dir; the disk stays full."}]},
+                {"question": "Which crates should the rebuild include?", "header": "Crates", "multiSelect": true, "options": [
+                    {"label": "cove", "description": "The desktop app."},
+                    {"label": "cove-host", "description": "The host daemon; restarting it cuts every session mid-turn."},
+                    {"label": "Every crate in the workspace, including cove-proto, cove-net and the integration test binaries", "description": "Slowest; rebuilds what the other two leave out."},
+                    {"label": "None", "description": ""}]}]}), server: false },
+            EventKind::QuestionRequested { request_id: cove_proto::RequestId("r2".into()), questions: serde_json::json!([
+                {"question": "Rebuild now?", "header": "Rebuild", "multiSelect": false, "options": [
+                    {"label": "Yes (Recommended)", "description": "Delete target and rebuild cove now. The rebuild takes about six minutes and blocks every other session on this Mac until it finishes."},
+                    {"label": "Later", "description": "Keep the build dir; the disk stays full."}]},
+                {"question": "Which crates should the rebuild include?", "header": "Crates", "multiSelect": true, "options": [
+                    {"label": "cove", "description": "The desktop app."},
+                    {"label": "cove-host", "description": "The host daemon; restarting it cuts every session mid-turn."},
+                    {"label": "Every crate in the workspace, including cove-proto, cove-net and the integration test binaries", "description": "Slowest; rebuilds what the other two leave out."},
+                    {"label": "None", "description": ""}]}]) },
+            EventKind::StatusChanged { status: SessionStatus::WaitingForUser, account: None },
         ];
         let component = move || {
             let (events, session) = (events.clone(), session.clone());
@@ -1397,7 +1735,10 @@ mod tests {
                 app.s.images.update(|m| {
                     m.insert("wide".into(), Shot::Ready(sent));
                     m.insert("tool/t2/image/0".into(), Shot::Ready(replied.clone()));
-                    m.insert(format!("{}\n{}\nshots/wide.png", crate::net::THIS_MAC, session.0), Shot::Ready(replied));
+                    m.insert(
+                        format!("{}\n{}\nshots/wide.png", crate::net::THIS_MAC, session.0),
+                        Shot::Ready(replied),
+                    );
                 });
                 let mut t = Transcript::default();
                 for (seq, kind) in (1..).zip(events.clone()) {
@@ -1412,10 +1753,12 @@ mod tests {
                     });
                 }
                 let pane = app.s.pane;
-                pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
+                pane.open
+                    .set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
                 pane.transcript.update(|old| *old = t);
                 pane.loaded.set(true);
-                pane.attached.set(vec![crate::attach_images::attach(&png, 0, 0).unwrap()]);
+                pane.attached
+                    .set(vec![crate::attach_images::attach(&png, 0, 0).unwrap()]);
                 pane.attached_files.set(vec![
                     crate::attach_files::AttachedFile {
                         id: 1,
@@ -1444,14 +1787,165 @@ mod tests {
 
     #[test]
     #[ignore = "development aid: writes a picture"]
+    fn mock_archiving() {
+        use cove_proto::{EventKind, SessionEvent, TitleSource};
+        let component = || {
+            gui::component::once::component(|| {
+                shadcn::install(cove_theme(), shadcn::VEGA);
+                let app = start(
+                    Some(PathBuf::from("/nonexistent/cove-mock.sock")),
+                    Channel::DevA,
+                    gui::devtools::Local::new(),
+                );
+                app.s.reopen.set(None);
+                let project = Project {
+                    id: ProjectId("p1".into()),
+                    name: "cove".into(),
+                    path: "/Users/me/projects/cove".into(),
+                    missing: false,
+                };
+                let info = |id: &str, title: &str, status| SessionInfo {
+                    id: SessionId(id.into()),
+                    project_id: project.id.clone(),
+                    title: title.into(),
+                    title_source: TitleSource::User,
+                    created_at: "2026-12-17T09:00:00Z".into(),
+                    status,
+                    archived: false,
+                    mode: PermissionMode::Default,
+                    model: None,
+                    effort: None,
+                    shells: 0,
+                    parent: None,
+                };
+                let mut host = HostView::new("mac".into(), "work-mac".into(), true);
+                host.projects = vec![ProjectView {
+                    project: project.clone(),
+                    sessions: vec![
+                        info(
+                            "01A",
+                            "Archive feels slow in the sidebar",
+                            SessionStatus::Running,
+                        ),
+                        info(
+                            "01B",
+                            "Session recap in the Details tab",
+                            SessionStatus::Idle,
+                        ),
+                        info("01C", "AI session titles", SessionStatus::WaitingForUser),
+                    ],
+                }];
+                app.s.hosts.set(vec![host]);
+                let mut t = Transcript::default();
+                for (seq, kind) in (1..).zip([
+                    EventKind::UserPrompt {
+                        text: "archive còn chậm, sidebar đổi sau cùng".into(),
+                        images: vec![],
+                        files: vec![],
+                        from: None,
+                    },
+                    EventKind::Text {
+                        text: "The host waits for the CLI to exit before it tells the window."
+                            .into(),
+                    },
+                    EventKind::Done {
+                        cost_usd: Some(0.31),
+                    },
+                ]) {
+                    t.apply(SessionEvent {
+                        session: SessionId("01A".into()),
+                        seq,
+                        at: format!("2026-12-17T09:00:{:02}Z", seq * 7),
+                        truncated: false,
+                        kind,
+                    });
+                }
+                let pane = app.s.pane;
+                pane.open.set(Some(("mac".into(), SessionId("01A".into()))));
+                pane.transcript.update(|old| *old = t);
+                pane.loaded.set(true);
+                app.s.archiving.update(|a| {
+                    a.insert(("mac".into(), SessionId("01A".into())));
+                });
+                root(app)
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1100, 640, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        println!(
+            "{}",
+            session.run("screenshot target/mock-archiving.png").unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "development aid: writes a picture"]
+    fn mock_restart_host() {
+        let component = || {
+            gui::component::once::component(|| {
+                shadcn::install(cove_theme(), shadcn::VEGA);
+                let app = start(
+                    Some(PathBuf::from("/nonexistent/cove-mock.sock")),
+                    Channel::DevA,
+                    gui::devtools::Local::new(),
+                );
+                app.s.reopen.set(None);
+                app.s.hosts.set(vec![
+                    HostView::new("mac".into(), "work-mac".into(), true),
+                    HostView::new("mini".into(), "mini-host".into(), false),
+                ]);
+                app.s.statuses.update(|m| {
+                    m.insert(("mac".into(), "01A".into()), SessionStatus::Running);
+                    m.insert(("mac".into(), "01B".into()), SessionStatus::WaitingForUser);
+                    m.insert(("mac".into(), "01C".into()), SessionStatus::Running);
+                    m.insert(("mac".into(), "01D".into()), SessionStatus::Idle);
+                });
+                root(app)
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1100, 700, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        for step in [
+            "hover \"work-mac\"",
+            "click #host-menu",
+            "screenshot target/mock-restart-menu.png",
+            "click \"Restart host…\"",
+            "screenshot target/mock-restart-dialog.png",
+        ] {
+            println!(
+                "> {step}\n{}",
+                session.run(step).unwrap_or_else(|e| format!("error: {e}"))
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "development aid: writes a picture"]
     fn mock_agent_pane() {
         use cove_proto::{EventKind, SessionEvent, TaskInfo, TaskKind};
         let session = SessionId("mock".into());
-        let sub = |kind: EventKind| EventKind::Subagent { parent_tool_use_id: "agent1".into(), event: Box::new(kind) };
-        let tool = |id: &str, name: &str, input: serde_json::Value| {
-            sub(EventKind::ToolUse { id: id.into(), name: name.into(), input, server: false })
+        let sub = |kind: EventKind| EventKind::Subagent {
+            parent_tool_use_id: "agent1".into(),
+            event: Box::new(kind),
         };
-        let done = |id: &str| sub(EventKind::ToolResult { tool_use_id: id.into(), content: serde_json::json!("ok"), is_error: false, structured: None });
+        let tool = |id: &str, name: &str, input: serde_json::Value| {
+            sub(EventKind::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+                server: false,
+            })
+        };
+        let done = |id: &str| {
+            sub(EventKind::ToolResult {
+                tool_use_id: id.into(),
+                content: serde_json::json!("ok"),
+                is_error: false,
+                structured: None,
+            })
+        };
         let task = TaskInfo {
             id: "a3d79ab66f8040616".into(),
             description: "Fix cove UI bugs 1-3".into(),
@@ -1460,7 +1954,7 @@ mod tests {
             tool_use_id: Some("agent1".into()),
         };
         let mut events = vec![
-            EventKind::UserPrompt { text: "sửa 3 bug UI giúp tao".into(), images: vec![], files: vec![] },
+            EventKind::UserPrompt { text: "sửa 3 bug UI giúp tao".into(), images: vec![], files: vec![], from: None },
             EventKind::ToolUse { id: "bg1".into(), name: "Bash".into(), server: false,
                 input: serde_json::json!({"command": "apt-get install -y luarocks >/dev/null 2>&1", "run_in_background": true}) },
             EventKind::ToolResult { tool_use_id: "bg1".into(), content: serde_json::json!("Command running in background"), is_error: false, structured: None },
@@ -1487,7 +1981,7 @@ mod tests {
                 sub(EventKind::Text { text: "All three are fixed and checked in Dev A:\n\n1. Title wraps at word ends.\n2. The row count matches.\n3. The panel keeps its width.".into() }),
                 EventKind::BackgroundTasks { tasks: vec![] },
                 EventKind::Done { cost_usd: None },
-                EventKind::UserPrompt { text: "Send this message to background agent a3d79ab66f8040616 with the SendMessage tool, word for word, and do nothing else:\n\nAlso check the dark theme.".into(), images: vec![], files: vec![] },
+                EventKind::UserPrompt { text: "Send this message to background agent a3d79ab66f8040616 with the SendMessage tool, word for word, and do nothing else:\n\nAlso check the dark theme.".into(), images: vec![], files: vec![], from: None },
                 EventKind::ToolUse { id: "send1".into(), name: "SendMessage".into(), server: false,
                     input: serde_json::json!({"to": "a3d79ab66f8040616", "message": "Also check the dark theme."}) },
                 EventKind::ToolResult { tool_use_id: "send1".into(), content: serde_json::json!("Resuming agent"), is_error: false, structured: None },
@@ -1518,13 +2012,15 @@ mod tests {
                     });
                 }
                 let pane = app.s.pane;
-                pane.open.set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
+                pane.open
+                    .set(Some((crate::net::THIS_MAC.to_owned(), session.clone())));
                 pane.transcript.update(|old| *old = t);
                 pane.loaded.set(true);
                 let at = pane.open.get_untracked();
                 pane.side.update(|s| {
                     s.open(at.as_ref(), crate::side_tabs::SideTab::Context);
                     s.open(at.as_ref(), crate::side_tabs::SideTab::Tasks);
+                    s.open(at.as_ref(), crate::side_tabs::SideTab::Processes);
                 });
                 crate::side_tabs::open_agent(pane, "agent1".into());
                 pane.context_detail.set(Some(Ok(mock_context())));
@@ -1534,19 +2030,58 @@ mod tests {
             .into_element()
         };
         // COVE_MOCK_WIDTH: a wider window, for a wider side panel.
-        let width = std::env::var("COVE_MOCK_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1280);
+        let width = std::env::var("COVE_MOCK_WIDTH")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(1280);
         let scenario = gui::app::Scenario::measuring(component, width, 820, 2.0).unwrap();
         let mut session = gui::devtools::Session::new(scenario).unwrap();
         let name = if finished { "finished" } else { "running" };
-        println!("{}", session.run(&format!("screenshot target/mock-agent-{name}.png")).unwrap());
-        for (tab, shot) in [("side-tasks", "tasks"), ("side-context", "context"), ("side-details", "details")] {
+        println!(
+            "{}",
+            session
+                .run(&format!("screenshot target/mock-agent-{name}.png"))
+                .unwrap()
+        );
+        for (tab, shot) in [
+            ("side-tasks", "tasks"),
+            ("side-context", "context"),
+            ("side-details", "details"),
+        ] {
             println!("{}", session.run(&format!("click #{tab}")).unwrap());
-            println!("{}", session.run(&format!("screenshot target/real-side-{shot}-{name}.png")).unwrap());
+            println!(
+                "{}",
+                session
+                    .run(&format!("screenshot target/real-side-{shot}-{name}.png"))
+                    .unwrap()
+            );
         }
-        for step in ["click #side-context", "click Skills", "click Memory files", "click #context-more", "screenshot target/real-side-context-open.png", "click #side-details"] {
+        for step in [
+            "click #side-context",
+            "click Skills",
+            "click Memory files",
+            "click #context-more",
+            "screenshot target/real-side-context-open.png",
+            "click #side-details",
+        ] {
             println!("{}", session.run(step).unwrap());
         }
-        for step in ["click #side-details", "screenshot target/real-side-closed.png", "click #side-agent", "screenshot target/real-side-reopened.png"] {
+        for step in [
+            "click #side-processes",
+            "screenshot target/real-side-processes.png",
+            "rclick build-script-build",
+            "screenshot target/real-side-processes-menu.png",
+            "key Escape",
+            "click #side-details",
+        ] {
+            println!("{}", session.run(step).unwrap());
+        }
+        for step in [
+            "click #side-details",
+            "screenshot target/real-side-closed.png",
+            "click #side-agent",
+            "screenshot target/real-side-reopened.png",
+        ] {
             println!("{}", session.run(step).unwrap_or_else(|e| e));
         }
     }
@@ -1560,9 +2095,19 @@ mod tests {
             tokens,
             items,
         };
-        let item = |name: &str, detail: &str, tokens: u64| ContextItem { name: name.into(), detail: detail.into(), tokens };
+        let item = |name: &str, detail: &str, tokens: u64| ContextItem {
+            name: name.into(),
+            detail: detail.into(),
+            tokens,
+        };
         let skills = (0..14)
-            .map(|i| item(&format!("skill-{i}"), &format!("~/.claude/skills/skill-{i}/SKILL.md · User"), 400 - i * 20))
+            .map(|i| {
+                item(
+                    &format!("skill-{i}"),
+                    &format!("~/.claude/skills/skill-{i}/SKILL.md · User"),
+                    400 - i * 20,
+                )
+            })
             .collect();
         cove_proto::ContextDetail {
             model: Some("claude-opus-5-5".into()),
@@ -1572,37 +2117,87 @@ mod tests {
             every_request: vec![
                 cat("system_prompt", "System prompt", 2_700, vec![]),
                 cat("system_tools", "Built-in tools", 11_700, vec![]),
-                cat("memory_files", "Memory files", 7_400, vec![item("CLAUDE.md", "~/.claude/CLAUDE.md · User", 7_400)]),
+                cat(
+                    "memory_files",
+                    "Memory files",
+                    7_400,
+                    vec![item("CLAUDE.md", "~/.claude/CLAUDE.md · User", 7_400)],
+                ),
                 cat("skills", "Skills", 14_500, skills),
                 cat("custom_agents", "Custom agents", 241, vec![]),
                 cat("mcp_tools", "MCP tools", 0, vec![]),
             ],
             conversation: vec![
                 cat("user_messages", "Your prompts", 400, vec![]),
-                cat("attachments", "Attachments", 1_400, vec![item("hook_success", "", 1_000), item("hook_additional_context", "", 400)]),
+                cat(
+                    "attachments",
+                    "Attachments",
+                    1_400,
+                    vec![
+                        item("hook_success", "", 1_000),
+                        item("hook_additional_context", "", 400),
+                    ],
+                ),
             ],
             not_loaded: vec![cat("deferred_tools", "Deferred tools", 18_600, vec![])],
         }
     }
 
-    /// A CLI with three processes under it, for the panel's pictures.
+    /// A CLI with a build four levels under it, for the panel's pictures.
     fn mock_processes() -> cove_proto::SessionProcesses {
-        let p = |pid: u32, depth: u8, name: &str, args: &str, cpu: f32, mb: u64, secs: u64| cove_proto::ProcessInfo {
-            pid,
-            depth,
-            name: name.into(),
-            args: args.into(),
-            cpu_percent: cpu,
-            memory_bytes: mb * 1024 * 1024,
-            running_secs: secs,
+        let p = |pid: u32, depth: u8, name: &str, args: &str, cpu: f32, mb: u64, secs: u64| {
+            cove_proto::ProcessInfo {
+                pid,
+                depth,
+                name: name.into(),
+                args: args.into(),
+                cpu_percent: cpu,
+                memory_bytes: mb * 1024 * 1024,
+                running_secs: secs,
+            }
         };
         cove_proto::SessionProcesses {
-            cli_version: Some("2.1.348".into()),
             processes: vec![
-                p(99290, 0, "claude", "--output-format stream-json --resume 01M9abc", 0.4, 171, 4_440),
+                p(
+                    99290,
+                    0,
+                    "claude",
+                    "--output-format stream-json --resume 01M9abc",
+                    0.4,
+                    171,
+                    4_440,
+                ),
                 p(99355, 1, "memory", "mcp", 0.0, 14, 4_440),
                 p(99361, 1, "node", "paseo-mcp/dist/index.js", 0.0, 19, 4_440),
-                p(10422, 1, "bash", "-c scripts/cargo nextest run --workspace", 2.7, 14, 38),
+                p(
+                    10422,
+                    1,
+                    "zsh",
+                    "-c source ~/.zshrc && cargo build",
+                    0.0,
+                    3,
+                    27,
+                ),
+                p(10431, 2, "cargo", "build -p cove", 4.0, 139, 27),
+                p(
+                    10502,
+                    3,
+                    "rustc",
+                    "--crate-name cove --edition=2024",
+                    60.0,
+                    333,
+                    20,
+                ),
+                p(10510, 3, "build-script-build", "", 1.1, 4, 11),
+                p(
+                    10533,
+                    4,
+                    "cc",
+                    "-O3 -ffunction-sections -fdata-sections",
+                    0.0,
+                    8,
+                    0,
+                ),
             ],
         }
     }

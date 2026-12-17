@@ -5,6 +5,10 @@
 - [T-004](tasks/T-004-new-session-is-a-draft-screen.md) New session is a draft screen, not a real session — high/M
 
 ## Todo
+- [T-020](tasks/T-020-terminal-on-the-host.md) Terminal on the host — high/L
+- [T-019](tasks/T-019-child-sessions.md) Child sessions: fork and side chat — high/L
+- [T-017](tasks/T-017-ai-session-titles.md) AI session titles — high/S
+- [T-018](tasks/T-018-session-recap.md) Session recap in Details — high/M
 - [T-001](tasks/T-001-tool-call-header-uses-description.md) Tool call header uses the input's description — medium/XS
 - [T-003](tasks/T-003-new-session-focuses-composer.md) New session focuses the composer — medium/S
 - [T-002](tasks/T-002-thinking-not-italic.md) Thinking block renders upright, not italic — low/XS
@@ -21,6 +25,7 @@
 - [T-014](tasks/T-014-self-improve-tool.md) self_improve tool — high/M
 - [T-016](tasks/T-016-side-panel-tabs.md) Side panel: Details, Context, Background tasks, Processes, agents — high/L
 - [T-013](tasks/T-013-file-attachments.md) File attachments — high/M
+- [T-012](tasks/T-012-devtools-covered-window.md) gui devtools answer while the app window is covered (shadcn-rs ADR-0056) — high/M
 - [T-009](tasks/T-009-apply-cargo-build-analysis.md) Apply Cargo build analysis — medium/M
 - [T-008](tasks/T-008-speed-up-cove-builds.md) Speed up Cove builds — high/M
 - [T-006](tasks/T-006-merge-cove-worktrees.md) Merge Cove worktrees — high/M
