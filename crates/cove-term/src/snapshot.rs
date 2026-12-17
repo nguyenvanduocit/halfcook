@@ -10,19 +10,17 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 use crate::screen::{MouseMode, Screen, vs16_widened};
 
-pub fn snapshot(screen: &Screen) -> Vec<u8> {
-    let term = screen.term();
-    let grid = term.grid();
-    let modes = screen.modes();
-    let mut out = String::new();
+/// The visible grid as ANSI, with the cursor's style and position.
+struct Dump {
+    /// Scrollback, screen, then the cursor position.
+    body: String,
+    /// The style the next character is written in.
+    template: Style,
+}
 
-    // The main screen of an alternate-screen program is not reachable; the alternate grid is
-    // what is on display, so enter it first.
-    out.push_str("\x1b[0m\x1b[H\x1b[2J");
-    if modes.alt_screen {
-        out.push_str("\x1b[?1049h\x1b[0m\x1b[H\x1b[2J");
-    }
-
+fn dump(screen: &Screen) -> Dump {
+    let grid = screen.term().grid();
+    let mut out = String::from("\x1b[0m\x1b[H");
     let top = grid.topmost_line().0;
     let bottom = grid.bottommost_line().0;
     let cols = grid.columns();
@@ -59,9 +57,36 @@ pub fn snapshot(screen: &Screen) -> Vec<u8> {
         }
     }
 
+    style.switch_to(Style::default(), &mut out);
+    let cursor = grid.cursor.point;
+    let _ = write!(out, "\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1);
+    Dump {
+        body: out,
+        template: Style::of(&grid.cursor.template),
+    }
+}
+
+/// A screen as ANSI. Takes `&mut` because the main screen under an alternate-screen program is
+/// only reachable by swapping the two grids out and back.
+pub fn snapshot(screen: &mut Screen) -> Vec<u8> {
+    let modes = screen.modes();
+    let active = dump(screen);
+    let mut out = String::from("\x1b[0m\x1b[H\x1b[2J");
+    if modes.alt_screen {
+        screen.swap_alt();
+        let main = dump(screen);
+        screen.swap_alt();
+        out.push_str(&main.body);
+        out.push_str("\x1b[?1049h\x1b[0m\x1b[H\x1b[2J");
+        // Swapping back clears the alternate grid; put it back.
+        let mut restore = active.body.clone();
+        active.template.write(&mut restore);
+        screen.feed(restore.as_bytes());
+    }
+    out.push_str(&active.body);
+
     // Preamble: style of the next character, modes, title, directory, cursor.
-    let template = &grid.cursor.template;
-    Style::of(template).write(&mut out);
+    active.template.write(&mut out);
     let flag = |on: bool, code: &str| {
         if on {
             format!("\x1b[?{code}h")
@@ -92,8 +117,6 @@ pub fn snapshot(screen: &Screen) -> Vec<u8> {
     if let Some(cwd) = screen.cwd() {
         let _ = write!(out, "\x1b]7;file://{}\x07", percent_encode(&cwd));
     }
-    let cursor = grid.cursor.point;
-    let _ = write!(out, "\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1);
     out.into_bytes()
 }
 

@@ -245,6 +245,11 @@ impl Screen {
         &self.term
     }
 
+    /// Swap the main and alternate grids. Entering the alternate screen clears it.
+    pub(crate) fn swap_alt(&mut self) {
+        self.term.swap_alt();
+    }
+
     pub(crate) fn cursor_visible(&self) -> bool {
         self.term.mode().contains(TermMode::SHOW_CURSOR)
     }

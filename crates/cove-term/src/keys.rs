@@ -164,10 +164,14 @@ fn function_key(n: u8, mods: Mods) -> Vec<u8> {
     }
 }
 
-/// Pasted text. A paste cannot end the bracket early: the end marker inside it is removed.
+/// Pasted text. A bracketed paste cannot end its own bracket: control characters are dropped.
 pub fn encode_paste(text: &str, modes: &Modes) -> Vec<u8> {
     if modes.bracketed_paste {
-        let clean = text.replace("\x1b[201~", "");
+        // Controls could rebuild the end marker or be read as keystrokes: keep only text.
+        let clean: String = text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
         text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()

@@ -6,6 +6,7 @@ use cove_term::{
 };
 
 const FIXTURE: &str = concat!(
+    "main one\r\nmain two\r\n",
     "\x1b[1;34mdir\x1b[0m  \x1b[32mfile.rs\x1b[0m  \x1b[48;5;236;38;2;255;128;0morange\x1b[0m\r\n",
     "$ vim\r\n",
     "\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H",
@@ -26,11 +27,28 @@ fn assert_same(a: &Screen, b: &Screen) {
 #[test]
 fn snapshot_reproduces_the_grid() {
     let mut screen = Screen::new(80, 24, 1000);
+    for n in 0..40 {
+        screen.feed(format!("history {n}\r\n").as_bytes());
+    }
     screen.feed(FIXTURE.as_bytes());
     let mut fresh = Screen::new(80, 24, 1000);
-    fresh.feed(&snapshot(&screen));
+    fresh.feed(&snapshot(&mut screen));
     assert_same(&screen, &fresh);
     assert!(screen.modes().alt_screen && screen.modes().bracketed_paste);
+
+    // Leaving the alternate screen brings the main screen back, scrollback included.
+    screen.feed(b"\x1b[?1049l");
+    fresh.feed(b"\x1b[?1049l");
+    assert_same(&screen, &fresh);
+    let text = |s: &Screen| {
+        (0..24)
+            .map(|r| s.cells().row(r).iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(text(&fresh).contains("main two"));
+    fresh.scroll(1000);
+    assert!(text(&fresh).contains("history 0"));
 }
 
 #[test]
@@ -90,6 +108,9 @@ fn key_encoding_follows_modes() {
     assert_eq!(encode_key(Key::Up, Mods::default(), &plain), b"\x1b[A");
     assert_eq!(encode_key(Key::Up, Mods::default(), &app), b"\x1bOA");
     assert_eq!(encode_paste("a", &app), b"\x1b[200~a\x1b[201~");
+    let crafted = encode_paste("\x1b[2\x1b[201~01~", &app);
+    assert_eq!(crafted.windows(6).filter(|w| *w == b"\x1b[201~").count(), 1);
+    assert!(crafted.ends_with(b"\x1b[201~"));
 }
 
 #[test]
