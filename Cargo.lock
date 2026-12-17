@@ -992,6 +992,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "claude-code-agent"
 version = "0.17.2"
+source = "git+https://github.com/nguyenvanduocit/claude-code-agent?rev=f1d1d6466a58a96f650eebde85d194cec390833f#f1d1d6466a58a96f650eebde85d194cec390833f"
 dependencies = [
  "async-stream",
  "chrono",

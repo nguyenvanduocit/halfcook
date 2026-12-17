@@ -54,7 +54,7 @@ tailscale = { git = "https://github.com/nguyenvanduocit/tailscale-rs", rev = "06
 # kameo fork (v0.21.1 + fix): forwarding to a full or stopped actor returns the error instead of
 # panicking in its From impl, which took down tailscale-rs's Registry. Remove once upstream has it.
 [patch.crates-io]
-# claude-code-agent 0.17.2 (AgentEvent::Message, the assistant message uuid fork points need): local
-# until it is published to crates.io; then remove this line.
-claude-code-agent = { path = "../claude-code-agent" }
+# claude-code-agent 0.17.2 (AgentEvent::Message, the assistant message uuid fork points need), pinned
+# to its git rev until it is published to crates.io; then remove this line.
+claude-code-agent = { git = "https://github.com/nguyenvanduocit/claude-code-agent", rev = "f1d1d6466a58a96f650eebde85d194cec390833f" }
 kameo = { git = "https://github.com/nguyenvanduocit/kameo", rev = "73bd35bd0ea2ad0f3da7fc0a2e151f298e010564" }

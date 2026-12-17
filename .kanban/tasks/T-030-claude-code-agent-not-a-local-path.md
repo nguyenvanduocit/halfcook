@@ -3,17 +3,19 @@
 
 - **priority**: high
 - **effort**: S
+- **completed**: 2026-12-18
 
 ## Criteria
-- [ ] Scenario: Fresh clone builds
+- [x] Scenario: Fresh clone builds
   - Given a clean clone of cove with no `../claude-code-agent`
   - When `cargo build --locked --workspace` runs
   - Then it succeeds
-- [ ] Scenario: Pinned like shadcn-rs
+  - Proof: 2026-12-18, `git archive HEAD` export in /tmp with no claude-code-agent folder anywhere next to it: `cargo check --workspace --all-targets` finished in 3m 20s; the lock gained only the git source line for claude-code-agent
+- [x] Scenario: Pinned like shadcn-rs
   - Given the workspace Cargo.toml
   - When a host is updated from a `git archive` export
   - Then claude-code-agent comes from a git rev, and no sibling folder is copied next to the export
+  - Proof: `Cargo.toml` `[patch.crates-io]` pins `claude-code-agent` to rev f1d1d646 (pushed to github.com/nguyenvanduocit/claude-code-agent main); the export above built without the folder
 
 ## Notes
-- `Cargo.toml:59` `claude-code-agent = { path = "../claude-code-agent" }`.
-- Older than T-020. Fix before cove `main` is pushed (owner plan, 2026-12-17).
+- `Cargo.toml` `[patch.crates-io]` pins `claude-code-agent` to a git rev; bump the rev when cove needs a newer claude-code-agent commit, and push that commit first.

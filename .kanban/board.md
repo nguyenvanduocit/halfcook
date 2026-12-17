@@ -5,7 +5,6 @@
 - [T-004](tasks/T-004-new-session-is-a-draft-screen.md) New session is a draft screen, not a real session — high/M
 
 ## Todo
-- [T-030](tasks/T-030-claude-code-agent-not-a-local-path.md) The workspace builds without a sibling claude-code-agent folder — high/S
 - [T-028](tasks/T-028-download-follows-shell-folder.md) Download of a relative path follows the shell's current folder — medium/S
 - [T-029](tasks/T-029-terminal-memory-counters.md) The host reports terminal memory, so idle suspend can be shown — medium/S
 - [T-027](tasks/T-027-terminal-restart-on-linux.md) A terminal survives a host restart on Linux — medium/S
@@ -27,6 +26,7 @@
 - [T-010](tasks/T-010-model-picker-from-claude.md) Model picker lists what each host's Claude Code offers — high/M
 
 ## Done
+- [T-030](tasks/T-030-claude-code-agent-not-a-local-path.md) The workspace builds without a sibling claude-code-agent folder — high/S
 - [T-015](tasks/T-015-self-improve-command.md) /self-improve command — medium/M
 - [T-014](tasks/T-014-self-improve-tool.md) self_improve tool — high/M
 - [T-016](tasks/T-016-side-panel-tabs.md) Side panel: Details, Context, Background tasks, Processes, agents — high/L
