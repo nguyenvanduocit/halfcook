@@ -73,7 +73,8 @@ pub trait Handler: Send + Sync + 'static {
     ) -> Result<Duplex, ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
-    /// The bytes of `path` under the terminal's folder. Opened when a ticket is redeemed.
+    /// The bytes of the regular file `path` names, a relative path taken from the terminal's folder: any file the
+    /// host's user can read, as a shell in the terminal could. Opened when a ticket is redeemed.
     /// Default: `Unsupported`.
     async fn open_download(
         &self,

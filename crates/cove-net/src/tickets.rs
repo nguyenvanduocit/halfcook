@@ -37,7 +37,7 @@ pub enum Target {
     },
     /// A connection to `port` of the host, through the terminal's machine.
     Forward { terminal: TerminalId, port: u16 },
-    /// A file or folder under the terminal's folder.
+    /// A regular file the host's user can read; a relative path is taken from the terminal's folder.
     Download { terminal: TerminalId, path: String },
 }
 

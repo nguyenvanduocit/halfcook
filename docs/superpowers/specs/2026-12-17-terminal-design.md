@@ -121,12 +121,13 @@ through a maintained crate.
 
 1. `OpenTerminal { project, cols, rows }` starts the shell at the app's measured size (paseo: attaching at the old size
    put the redraw on the wrong rows) and answers with the terminal's info.
-2. `AttachTerminal { terminal, cols, rows }` answers with a stream id. The host then sends, as binary frames on that
-   stream: `SnapshotBegin { rows, cols, seq }`, snapshot chunks (screen and scrollback as ANSI, plus the mode
-   preamble: alternate screen, cursor keys mode, bracketed paste, mouse modes, title), `SnapshotEnd`, then `Output`
-   frames whose `seq` is above the snapshot's. Output already inside the snapshot is never sent twice.
-3. Input goes up as `Input` frames (bytes already encoded by `cove-term` from the app's emulator modes). Resize goes up
-   as a JSON request.
+2. `AttachTerminal { terminal, cols, rows }` answers with a ticket that opens the terminal's link, a binary stream.
+   The host then sends on it: `SnapshotBegin { rows, cols, seq }`, snapshot chunks (screen and scrollback as ANSI, plus
+   the mode preamble: alternate screen, cursor keys mode, bracketed paste, mouse modes, scroll region, origin mode,
+   title), `SnapshotEnd`, then `Output` frames whose `seq` is above the snapshot's. Output already inside the snapshot
+   is never sent twice.
+3. Input goes up as `Input` frames (bytes already encoded by `cove-term` from the app's emulator modes), and the app's
+   size as `Resize` frames on the same link.
 4. `DetachTerminal` stops the stream; closing the page or the connection detaches too.
 
 ### Who answers terminal queries
@@ -136,6 +137,8 @@ no app is attached. The app's emulator never writes replies.
 
 ### Size
 
+A terminal is at most 1000 columns by 500 rows (`cove_term::bound_size`): every size from the wire (`OpenTerminal`,
+`AttachTerminal`, a `Resize` frame) is cut to it, so a bad size cannot make the host allocate without limit.
 One app owns the size: the one that most recently sent input or attached. Other apps' sizes are kept and applied when
 they become the owner. An app tells the host its size with a `Resize` frame on its own terminal link, so two apps of
 one Mac are two clients. The host sends every app a `Resize` frame when the size changes, after the output laid out at
@@ -164,14 +167,16 @@ Claude Code pipes (`crates/cove-host/src/handover.rs`). After `exec` the new hos
 the snapshots and keeps reading, so output written during the restart reaches the screen; shells see no change. `scripts/install-host.sh` and `cove-host reload` must use this `exec` restart rather than
 `launchctl kickstart -k` (`crates/cove-host/src/launchd.rs:97-99`), which kills the process. A crash or an external kill
 still ends the shells. This happens when the host setting "Keep terminals running when the host restarts" is on (the
-default); off, a restart ends the shells.
+default); off, a restart ends the shells. Every terminal a restart does not keep (a shell that already ended, one the restart ends, and every
+terminal on Windows) has its last screen written to `<id>.snap` before the `exec`, so it comes back ended with that
+screen. An ended terminal's `.snap` stays on disk after it is loaded: its screen never changes again.
 
 ### Side panel
 
 The terminal page reuses the session page's icon bar and side panel (`crates/cove/src/side_tabs.rs`) with its own tabs:
 
 - **Details**: host, folder (live), shell, started, status and size.
-- **Processes**: the process tree under the shell (reusing `procscan`), with kill on a right click.
+- **Processes**: the process tree under the shell (reusing `procscan`), with kill on a right click (`KillTerminalProcess`: only a process under the shell; the shell itself ends by closing the terminal).
 - **Ports**: TCP ports that those processes listen on, with the process and address. A click forwards the port through
   cove (owner's decision): the app opens a listener on `127.0.0.1` on the Mac (the same port number when free, else
   another), tunnels each connection over cove's connection to the host's port, and opens `http://localhost:<port>` in
