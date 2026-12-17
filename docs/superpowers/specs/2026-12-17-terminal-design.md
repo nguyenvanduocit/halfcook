@@ -186,7 +186,8 @@ The terminal page reuses the session page's icon bar and side panel (`crates/cov
 - An upload is a chat attachment: the same `FileInput`, the same `MAX_FILES` and `FILE_BUDGET` checked in the app as
   the composer checks them, with the composer's words. The host stores the files as it stores a session's
   (`FileStore`): `<state>/terminals/<id>/files/<hash>/<name>`, under the one name sanitiser (`files::safe_name`, safe on
-  Windows). It then pastes their shell-quoted paths at the prompt. The folder goes with the terminal.
+  Windows). It then pastes their shell-quoted paths at the prompt, each followed by a space
+  (as Terminal.app does), so the next word starts clear of the last path. The folder goes with the terminal.
 - Download is a right-click on a path in the grid: the menu takes the selection, else the word under the pointer (split
   on whitespace, without quotes around it or a trailing `:` or `,`), and shows "Download <name>" only when there is one.
   The host resolves a relative path against the terminal's folder. The file saves to `~/Downloads/<name>`, as
