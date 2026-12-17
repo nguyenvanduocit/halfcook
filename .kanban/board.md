@@ -5,6 +5,7 @@
 - [T-004](tasks/T-004-new-session-is-a-draft-screen.md) New session is a draft screen, not a real session — high/M
 
 ## Todo
+- [T-024](tasks/T-024-watcher-always-hears-the-end.md) A watcher always hears how its watch ended — high/M
 - [T-020](tasks/T-020-terminal-on-the-host.md) Terminal on the host — high/L
 - [T-019](tasks/T-019-child-sessions.md) Forks and side chats — high/L
 - [T-017](tasks/T-017-ai-session-titles.md) AI session titles — high/S
@@ -14,6 +15,7 @@
 - [T-002](tasks/T-002-thinking-not-italic.md) Thinking block renders upright, not italic — low/XS
 
 ## Doing
+- [T-023](tasks/T-023-watch-notice-only-unheard.md) A watch notice carries only what the watcher has not heard yet — medium/M
 - [T-011](tasks/T-011-turn-state-from-cli-facts.md) Turn state from the CLI's own facts (prompt uuids, origin) — high/M
 - [T-005](tasks/T-005-select-chat-text.md) Select chat text — high/M
 

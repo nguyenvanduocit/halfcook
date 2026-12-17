@@ -682,9 +682,11 @@ impl Agents {
         if self.daemon()?.watches().open(&key) {
             return self.deliver_as(from, to, text, files, priority).await;
         }
-        // Subscribed before the message goes out, so a turn that fails at once is still heard.
+        // Subscribed before the message goes out, so a turn that fails at once is still heard. `seen` is read before
+        // too, so the first notice's span holds the message and everything the session does about it.
         let sub = self.subscribe(&to.host).await?;
         let before = self.status(to).await?;
+        let mut seen = self.last_seq(to).await?;
         self.deliver_as(from, to, text, files, priority).await?;
         // The message starts an idle session; a busy one takes it after what it is doing.
         let prev = match before.status {
@@ -692,9 +694,10 @@ impl Agents {
             s => s,
         };
         if prev == SessionStatus::WaitingForUser {
-            self.notify(&key.0, &key.1, Notice::NeedsAnswer).await?;
+            self.notify(&key.0, &key.1, Notice::NeedsAnswer, &mut seen)
+                .await?;
         }
-        self.follow(key, sub, before.project_id, prev, Span::Turn)
+        self.follow(key, sub, before.project_id, prev, seen, Span::Turn)
             .await
     }
 
@@ -751,7 +754,8 @@ impl Agents {
         let sub = self.subscribe(&target.host).await?;
         let info = self.status(target).await?;
         let status = info.status;
-        self.follow(key, sub, info.project_id, status, Span::Open)
+        let seen = self.last_seq(target).await?;
+        self.follow(key, sub, info.project_id, status, seen, Span::Open)
             .await?;
         Ok(Watching { status })
     }
@@ -767,6 +771,7 @@ impl Agents {
         sub: Subscription,
         project: ProjectId,
         prev: SessionStatus,
+        seen: u64,
         span: Span,
     ) -> Result<(), AgentError> {
         let d = self.daemon()?;
@@ -774,7 +779,7 @@ impl Agents {
         let k = key.clone();
         d.watches().start(key, span, move |id| {
             tokio::spawn(async move {
-                this.run_watch(&k, sub, &project, prev, span).await;
+                this.run_watch(&k, sub, &project, prev, seen, span).await;
                 if let Ok(d) = this.daemon() {
                     d.watches().ended(&k, id);
                 }
@@ -783,13 +788,15 @@ impl Agents {
         Ok(())
     }
 
-    /// Turns `target`'s status pushes and its host's connection into notices for `me`.
+    /// Turns `target`'s status pushes and its host's connection into notices for `me`. `seen`: the last seq of
+    /// `target` that `me` has heard about.
     async fn run_watch(
         &self,
         (me, target): &WatchKey,
         sub: Subscription,
         project: &ProjectId,
         mut prev: SessionStatus,
+        mut seen: u64,
         span: Span,
     ) {
         let Ok(id) = session_of(target) else { return };
@@ -851,7 +858,7 @@ impl Agents {
                 },
             };
             let Some(n) = notice else { continue };
-            if self.notify(me, target, n).await.is_err() {
+            if self.notify(me, target, n, &mut seen).await.is_err() {
                 // The watcher is gone, or its own host is stopping.
                 return;
             }
@@ -861,26 +868,36 @@ impl Agents {
         }
     }
 
-    /// Delivers `notice` about `target` to `me`, signed by this host.
+    /// Delivers `notice` about `target` to `me`, signed by this host. A notice that carries an outcome sums up
+    /// `target`'s events after `seen` and moves `seen` past them; the others leave it, so a reply that arrives
+    /// around a lost connection still counts.
     async fn notify(
         &self,
         me: &AgentAddr,
         target: &AgentAddr,
         n: Notice,
+        seen: &mut u64,
     ) -> Result<(), AgentError> {
-        let outcome = if n.carries_outcome() {
-            self.events(target, u64::MAX, 1)
-                .await
-                .ok()
-                .map(|e| render::turn_outcome(&e))
-        } else {
-            None
+        let outcome = match (n.carries_outcome(), &me.session) {
+            (true, Some(watcher)) => match self.since(target, *seen).await {
+                Ok(window) => {
+                    if let Some(last) = window.last() {
+                        *seen = last.seq;
+                    }
+                    Some(render::notice_outcome(&window, watcher))
+                }
+                Err(e) => {
+                    tracing::warn!(%target, %e, "could not read the events a notice sums up");
+                    None
+                }
+            },
+            _ => None,
         };
         let host = AgentAddr {
             host: self.self_name().await?,
             session: None,
         };
-        self.deliver(&host, me, &n.text(target, outcome.as_deref()), &[])
+        self.deliver(&host, me, &n.text(target, outcome.as_ref()), &[])
             .await
     }
 
@@ -1011,6 +1028,44 @@ impl Agents {
             Response::Events { events } => Ok(events),
             r => Err(unexpected(&r)),
         }
+    }
+
+    /// The seq of `target`'s last event; 0 when it has none.
+    async fn last_seq(&self, target: &AgentAddr) -> Result<u64, AgentError> {
+        Ok(self
+            .events(target, u64::MAX, 1)
+            .await?
+            .last()
+            .map_or(0, |e| e.seq))
+    }
+
+    /// `target`'s events after seq `seen`, read back from its end a few turns at a time.
+    async fn since(
+        &self,
+        target: &AgentAddr,
+        seen: u64,
+    ) -> Result<Vec<cove_proto::SessionEvent>, AgentError> {
+        const TURNS_PER_READ: u32 = 4;
+        let mut window = Vec::new();
+        let mut before = u64::MAX;
+        loop {
+            let page = self.events(target, before, TURNS_PER_READ).await?;
+            let Some(first) = page.first().map(|e| e.seq) else {
+                break;
+            };
+            // A page reaches back to `seen`, to the log's start, or (a host that ignores `before_seq`) no further
+            // than the last one.
+            let reached = first <= seen.saturating_add(1) || first <= 1 || first >= before;
+            window.splice(
+                0..0,
+                page.into_iter().filter(|e| e.seq > seen && e.seq < before),
+            );
+            if reached {
+                break;
+            }
+            before = first;
+        }
+        Ok(window)
     }
 
     /// The assistant text of `target`'s last turn.

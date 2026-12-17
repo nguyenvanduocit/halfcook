@@ -306,7 +306,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "send",
-                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`, at once if the session is idle. Into a running turn it goes as `priority` says: `later` (default) waits until the turn ends, `next` goes into the turn and Claude reads it at its next step, `now` aborts the turn and starts on the message (prompts already queued stay queued). Returns only that it was accepted. With `watch`, you get notices as prompts (from your own host) until the session next has nothing running: when it finishes (with its last turn's text), ends with an error, waits for an answer, stops, or its host's connection drops and comes back.",
+                "Sends a message to a session on any host. It arrives as a new prompt starting with `From: <your address>`, at once if the session is idle. Into a running turn it goes as `priority` says: `later` (default) waits until the turn ends, `next` goes into the turn and Claude reads it at its next step, `now` aborts the turn and starts on the message (prompts already queued stay queued). Returns only that it was accepted. With `watch`, you get notices as prompts (from your own host) until the session next has nothing running: when it finishes (with how its last turn closed, or one line when it already messaged you since your last notice), ends with an error, waits for an answer, stops, or its host's connection drops and comes back.",
                 json!({
                     "to": target, "text": { "type": "string" }, "watch": { "type": "boolean" },
                     "priority": { "type": "string", "enum": ["later", "next", "now"], "description": "How the message enters a running turn; `later` when omitted" },
@@ -367,7 +367,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "watch",
-                "Watches a session on any host until `unwatch`: you get a notice as a prompt (from your own host) each time it finishes (with its last turn's text), ends with an error, waits for an answer or stops, and when its host's connection drops and comes back. Watching again replaces the earlier watch. Returns the session's status now.",
+                "Watches a session on any host until `unwatch`: you get a notice as a prompt (from your own host) each time it finishes (with how its last turn closed, or one line when it already messaged you since your last notice), ends with an error, waits for an answer or stops, and when its host's connection drops and comes back. Watching again replaces the earlier watch. Returns the session's status now.",
                 json!({ "target": target }),
                 &["target"],
             ),

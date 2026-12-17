@@ -25,6 +25,7 @@ use cove_proto::{
     AgentAddr, AttachFrom, EventKind, PermissionMode, Priority, Request, Response, SessionEvent,
     SessionStatus,
 };
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -611,6 +612,44 @@ async fn send_with_watch_notifies_when_the_turn_ends() {
     assert_eq!(
         prompt_text(&mut rx).await,
         format!("From: A\n\n{s2} finished.\n\ndone")
+    );
+}
+
+/// The watched session answers with `send` to the watcher, then sums up for its own user: the watcher has the answer
+/// already, so the notice is one line.
+#[tokio::test]
+async fn send_with_watch_after_a_reply_by_send_is_one_line() {
+    // B sends its answer to the address A's message names (`$prompt`: A's message is its own address).
+    let b_script = Script::new().turn(
+        Turn::new()
+            .emit(json!({
+                "type": "assistant", "session_id": "$session_id", "parent_tool_use_id": null,
+                "message": { "role": "assistant", "content": [{
+                    "type": "tool_use", "id": "tu-send", "name": "mcp__cove__send",
+                    "input": { "to": "$prompt", "text": "the answer" }
+                }] }
+            }))
+            .emit(json!({
+                "type": "user", "session_id": "$session_id", "parent_tool_use_id": null,
+                "message": { "role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "tu-send", "content": "accepted", "is_error": false
+                }] }
+            }))
+            .text("I sent the answer; summary for my user."),
+    );
+    let (a, b) = pair(Script::new().turn(Turn::reply("noted")), b_script).await;
+    let s1 = a.new_session().await;
+    let s2 = b.new_session().await;
+    let mut rx = a.attach(&s1);
+    a.agents()
+        .send(&s1, &s2, &s1.to_string(), &[], Priority::Later, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        prompt_text(&mut rx).await,
+        format!(
+            "From: A\n\n{s2} finished. It already messaged you; `result` on {s2} gives its last turn's text."
+        )
     );
 }
 

@@ -1,5 +1,11 @@
-//! Pure helpers behind the read tools: a session's events as text, and the wait predicate.
-use cove_proto::{EventKind, SessionEvent, SessionStatus};
+//! Pure helpers behind the read tools: a session's events as text, what a watch notice says, and the wait predicate.
+use cove_proto::{EventKind, SessionEvent, SessionId, SessionStatus};
+use serde_json::Value;
+
+use super::notice::Outcome;
+
+/// The `send` tool as Claude names it: `mcp__<server>__<tool>` with `crate::mcp::SERVER`.
+const SEND_TOOL: &str = "mcp__cove__send";
 
 /// The assistant text of the last turn: every `Text` after the last `UserPrompt`, one per line.
 #[must_use]
@@ -19,23 +25,52 @@ pub fn last_result(events: &[SessionEvent]) -> String {
         .join("\n")
 }
 
-/// How the last turn ended: its assistant text and its errors (as `error: …`), in order.
+/// What a notice tells `watcher` about `window`, the watched session's events since the watcher's last notice:
+/// `Sent` when they hold a `send` to `watcher` that went through, else how its last turn closed: the assistant text
+/// after that turn's last tool call, then the turn's errors. Turns before it in the window (another prompt queued
+/// ahead) are not the watcher's to read.
 #[must_use]
-pub fn turn_outcome(events: &[SessionEvent]) -> String {
-    let start = events
+pub fn notice_outcome(window: &[SessionEvent], watcher: &SessionId) -> Outcome {
+    let sent = window.iter().any(|e| match &e.kind {
+        EventKind::ToolUse { id, name, input, .. } if name == SEND_TOOL && names(input, watcher) => {
+            window.iter().any(|r| {
+                matches!(&r.kind, EventKind::ToolResult { tool_use_id, is_error: false, .. } if tool_use_id == id)
+            })
+        }
+        _ => false,
+    });
+    if sent {
+        return Outcome::Sent;
+    }
+    let after = |is: fn(&EventKind) -> bool| {
+        window
+            .iter()
+            .rposition(|e| is(&e.kind))
+            .map_or(0, |i| i + 1)
+    };
+    let turn = after(|k| matches!(k, EventKind::UserPrompt { .. }));
+    let closing_at = turn.max(after(|k| matches!(k, EventKind::ToolUse { .. })));
+    let closing = window
         .iter()
-        .rposition(|e| matches!(e.kind, EventKind::UserPrompt { .. }))
-        .map_or(0, |i| i + 1);
-    events
-        .iter()
-        .skip(start)
+        .skip(closing_at)
         .filter_map(|e| match &e.kind {
             EventKind::Text { text } => Some(text.clone()),
-            EventKind::Error { message, .. } => Some(format!("error: {message}")),
             _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        });
+    let errors = window.iter().skip(turn).filter_map(|e| match &e.kind {
+        EventKind::Error { message, .. } => Some(format!("error: {message}")),
+        _ => None,
+    });
+    Outcome::Closing(closing.chain(errors).collect::<Vec<_>>().join("\n"))
+}
+
+/// Whether a `send` call's input is addressed to session `to`. Session ids are unique across hosts, so its id ending
+/// the address or link is enough. An input cut to the start of its JSON text (`cove_proto::cap_fields`) is searched.
+fn names(input: &Value, to: &SessionId) -> bool {
+    match input.get("to") {
+        Some(Value::String(addr)) => addr.trim_end_matches('/').ends_with(to.0.as_str()),
+        _ => matches!(input, Value::String(cut) if cut.contains(to.0.as_str())),
+    }
 }
 
 /// The conversation as `role: text` lines: prompts, assistant text, tool calls and errors.
@@ -121,6 +156,40 @@ mod tests {
             ev(7, EventKind::Done { cost_usd: None }),
         ];
         assert_eq!(last_result(&events), "a\nb");
+    }
+
+    #[test]
+    fn notice_outcome_counts_only_a_send_that_reached_the_watcher() {
+        let watcher = SessionId("01AAAAAAAAAAAAAAAAAAAAAAAA".into());
+        let send = |id: &str| EventKind::ToolUse {
+            id: id.into(),
+            name: SEND_TOOL.into(),
+            input: json!({ "to": "cove://hosts/h-01/sessions/01AAAAAAAAAAAAAAAAAAAAAAAA", "text": "reply" }),
+            server: false,
+        };
+        let result = |id: &str, is_error: bool| EventKind::ToolResult {
+            tool_use_id: id.into(),
+            content: json!("ok"),
+            is_error,
+            structured: None,
+        };
+        let failed = [
+            ev(1, prompt("From: A\n\nquestion")),
+            ev(2, text("Writing it:")),
+            ev(3, send("s1")),
+            ev(4, result("s1", true)),
+            ev(5, text("answer")),
+        ];
+        assert_eq!(
+            notice_outcome(&failed, &watcher),
+            Outcome::Closing("answer".into())
+        );
+        let sent = [
+            ev(1, send("s2")),
+            ev(2, result("s2", false)),
+            ev(3, text("summary for my user")),
+        ];
+        assert_eq!(notice_outcome(&sent, &watcher), Outcome::Sent);
     }
 
     #[test]

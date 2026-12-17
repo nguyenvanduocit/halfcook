@@ -17,6 +17,15 @@ pub enum Notice {
     Back(SessionStatus),
 }
 
+/// What a notice that carries an outcome says about the watched session's events since the watcher's last notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// It messaged the watcher with `send` in that span: the watcher already has its answer.
+    Sent,
+    /// Its closing text in that span, and its errors.
+    Closing(String),
+}
+
 impl Notice {
     /// The session has nothing running after this notice, so a watch for one turn ends here.
     #[must_use]
@@ -28,7 +37,7 @@ impl Notice {
         }
     }
 
-    /// The session's last turn is worth attaching: it just ended.
+    /// The session's events since the last notice are worth summing up: it just stopped working.
     #[must_use]
     pub fn carries_outcome(self) -> bool {
         matches!(
@@ -37,9 +46,9 @@ impl Notice {
         )
     }
 
-    /// The prompt text: one line naming `target`, then `outcome` (the last turn) when given.
+    /// The prompt text: one line naming `target`, then what `outcome` says when given.
     #[must_use]
-    pub fn text(self, target: &AgentAddr, outcome: Option<&str>) -> String {
+    pub fn text(self, target: &AgentAddr, outcome: Option<&Outcome>) -> String {
         let line = match self {
             Notice::Finished => format!("{target} finished."),
             Notice::Failed(kind) => {
@@ -58,9 +67,12 @@ impl Notice {
                 status_name(status)
             ),
         };
-        match outcome.map(str::trim).filter(|o| !o.is_empty()) {
-            Some(o) => format!("{line}\n\n{o}"),
-            None => line,
+        match outcome {
+            Some(Outcome::Sent) => format!(
+                "{line} It already messaged you; `result` on {target} gives its last turn's text."
+            ),
+            Some(Outcome::Closing(o)) if !o.trim().is_empty() => format!("{line}\n\n{}", o.trim()),
+            _ => line,
         }
     }
 }
@@ -127,13 +139,18 @@ mod tests {
     #[test]
     fn text_names_the_session_and_attaches_the_outcome() {
         let target: AgentAddr = "kiot/01S".parse().unwrap();
+        let closing = |s: &str| Outcome::Closing(s.into());
         assert_eq!(
-            Notice::Failed(ErrorKind::AuthExpired).text(&target, Some("token revoked\n")),
+            Notice::Failed(ErrorKind::AuthExpired).text(&target, Some(&closing("token revoked\n"))),
             "kiot/01S ended with an error: auth expired.\n\ntoken revoked"
         );
         assert_eq!(
-            Notice::Finished.text(&target, Some("  ")),
+            Notice::Finished.text(&target, Some(&closing("  "))),
             "kiot/01S finished."
+        );
+        assert_eq!(
+            Notice::Finished.text(&target, Some(&Outcome::Sent)),
+            "kiot/01S finished. It already messaged you; `result` on kiot/01S gives its last turn's text."
         );
     }
 }
