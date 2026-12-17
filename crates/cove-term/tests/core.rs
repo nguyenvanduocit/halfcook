@@ -100,6 +100,33 @@ fn snapshot_reproduces_the_grid() {
     }
 }
 
+/// A program that scrolls part of the screen (tmux above its status line, vim, less) keeps doing so after a
+/// reattach: the snapshot carries the scroll region and origin mode, and the cursor stays where it was.
+#[test]
+fn snapshot_keeps_the_scroll_region_and_origin_mode() {
+    let lines = |s: &Screen| -> Vec<String> {
+        (0..s.cells().rows())
+            .map(|r| s.cells().row(r).iter().map(|c| c.ch).collect::<String>().trim_end().to_owned())
+            .collect()
+    };
+    for (setup, then) in [
+        // A status line below a region of five rows.
+        ("\x1b[6;1HSTATUS\x1b[1;5ra\r\nb\r\nc\r\nd\r\ne", "\r\nf"),
+        // Origin mode: the cursor's row counts from the region's top.
+        ("\x1b[1;1HTOP\x1b[2;5r\x1b[?6h\x1b[2;3Hx", "\x1b[1;1Hy\r\n\n\n\nz"),
+    ] {
+        let mut live = Screen::new(20, 6, 100);
+        live.feed(setup.as_bytes());
+        let mut fresh = Screen::new(20, 6, 100);
+        fresh.feed(&snapshot(&live));
+        assert_same(&live, &fresh);
+        live.feed(then.as_bytes());
+        fresh.feed(then.as_bytes());
+        assert_eq!(lines(&live), lines(&fresh), "{setup:?}");
+        assert_same(&live, &fresh);
+    }
+}
+
 #[test]
 fn query_answered_once() {
     let mut screen = Screen::new(80, 24, 100);

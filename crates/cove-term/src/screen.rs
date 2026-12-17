@@ -7,7 +7,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint};
 use alacritty_terminal::term::cell::Cell as RawCell;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb as RawRgb};
+use alacritty_terminal::vte::ansi::{Color, Handler, NamedColor, Processor, Rgb as RawRgb};
 
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
 
@@ -138,6 +138,10 @@ pub struct Screen {
     /// The main screen as ANSI, taken as the program switched to the alternate screen. The
     /// grids cannot be read back without swapping them, which would disturb the live screen.
     main_on_alt: Option<String>,
+    /// The scroll region, which alacritty keeps to itself: a second parser reads the same bytes
+    /// and follows only what sets or resets it.
+    region: Region,
+    region_parser: Processor,
 }
 
 impl Screen {
@@ -148,7 +152,9 @@ impl Screen {
             scrolling_history: scrollback,
             ..Config::default()
         };
-        let term = Term::new(config, &size(cols, rows), listener);
+        let size = size(cols, rows);
+        let region = Region::full(size.rows);
+        let term = Term::new(config, &size, listener);
         Screen {
             term,
             parser: Processor::new(),
@@ -158,6 +164,8 @@ impl Screen {
             vs16_held: Vec::new(),
             alt_held: Vec::new(),
             main_on_alt: None,
+            region,
+            region_parser: Processor::new(),
         }
     }
 
@@ -165,6 +173,7 @@ impl Screen {
         if let Some(cwd) = self.osc7.scan(bytes) {
             self.cwd = Some(cwd);
         }
+        self.region_parser.advance(&mut self.region, bytes);
         // Upstream gives a character followed by VS16 (U+FE0F) one cell; terminals draw it two
         // cells wide. After each VS16, step the cursor over the second cell.
         let mut data = std::mem::take(&mut self.vs16_held);
@@ -260,7 +269,10 @@ impl Screen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(size(cols, rows));
+        let size = size(cols, rows);
+        // As alacritty does on a resize.
+        self.region = Region::full(size.rows);
+        self.term.resize(size);
     }
 
     pub fn modes(&self) -> Modes {
@@ -311,6 +323,52 @@ impl Screen {
 
     pub(crate) fn cursor_visible(&self) -> bool {
         self.term.mode().contains(TermMode::SHOW_CURSOR)
+    }
+
+    /// The scroll region's rows, `top..bottom` (0-based, `bottom` excluded), when it is not the
+    /// whole screen.
+    pub(crate) fn scroll_region(&self) -> Option<(usize, usize)> {
+        let Region { rows, top, bottom } = self.region;
+        (top, bottom).ne(&(0, rows)).then_some((top, bottom))
+    }
+
+    /// Origin mode (DECOM): cursor positions count from the scroll region's top.
+    pub(crate) fn origin_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::ORIGIN)
+    }
+}
+
+/// The scroll region (DECSTBM) as rows `top..bottom` of a screen `rows` high, kept by alacritty's
+/// own rules: an empty region is ignored, and a reset or a resize makes it the whole screen.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    rows: usize,
+    top: usize,
+    bottom: usize,
+}
+
+impl Region {
+    fn full(rows: usize) -> Region {
+        Region {
+            rows,
+            top: 0,
+            bottom: rows,
+        }
+    }
+}
+
+impl Handler for Region {
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let bottom = bottom.unwrap_or(self.rows);
+        if top >= bottom {
+            return;
+        }
+        self.top = top.saturating_sub(1).min(self.rows);
+        self.bottom = bottom.min(self.rows);
+    }
+
+    fn reset_state(&mut self) {
+        *self = Region::full(self.rows);
     }
 }
 

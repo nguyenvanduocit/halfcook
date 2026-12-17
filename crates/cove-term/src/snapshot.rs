@@ -112,7 +112,30 @@ pub fn snapshot(screen: &Screen) -> Vec<u8> {
     if let Some(cwd) = screen.cwd() {
         let _ = write!(out, "\x1b]7;file://{}\x07", percent_encode(&cwd));
     }
+    scroll_region(screen, &mut out);
     out.into_bytes()
+}
+
+/// The scroll region and origin mode, last: each homes the cursor, so it goes back where it was,
+/// counted from the region's top under origin mode.
+fn scroll_region(screen: &Screen, out: &mut String) {
+    let region = screen.scroll_region();
+    let origin = screen.origin_mode();
+    if region.is_none() && !origin {
+        return;
+    }
+    let mut top = 0;
+    if let Some((t, bottom)) = region {
+        let _ = write!(out, "\x1b[{};{bottom}r", t + 1);
+        top = t;
+    }
+    let cursor = screen.term().grid().cursor.point;
+    let mut line = usize::try_from(cursor.line.0).unwrap_or(0);
+    if origin {
+        out.push_str("\x1b[?6h");
+        line = line.saturating_sub(top);
+    }
+    let _ = write!(out, "\x1b[{};{}H", line + 1, cursor.column.0 + 1);
 }
 
 /// Columns up to the last one that is not a plain blank.
