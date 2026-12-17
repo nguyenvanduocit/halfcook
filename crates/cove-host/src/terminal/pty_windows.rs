@@ -33,7 +33,11 @@ impl Pty {
             .map_err(io::Error::other)?;
         let mut cmd = CommandBuilder::new_default_prog();
         cmd.env_clear();
-        for (k, v) in env.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(TERM_ENV) {
+        for (k, v) in env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain(TERM_ENV)
+        {
             cmd.env(k, v);
         }
         cmd.cwd(folder);

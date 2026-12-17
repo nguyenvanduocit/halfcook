@@ -48,13 +48,14 @@ impl Pty {
             .ok_or_else(|| io::Error::other("cannot tell which program runs"))?;
         let shell = crate::envcap::login_shell().unwrap_or_else(|| "/bin/sh".to_owned());
         let master = open_master()?;
-        set_size(master.as_fd(), cols, rows)?;
         let name = rustix::pty::ptsname(&master, Vec::new())?;
         let terminal = rustix::fs::open(
             name.as_c_str(),
             OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
+        // macOS refuses the size (ENOTTY) until the terminal side has been opened.
+        set_size(master.as_fd(), cols, rows)?;
         // The command, and with it the terminal side's three fds, is dropped at the end of this statement: the
         // shell then holds the only ones, so the master reads end of file once it and its children exit.
         let child = Command::new(program)
@@ -126,7 +127,8 @@ impl Pty {
     pub fn wait(&self) -> io::Result<Option<i32>> {
         let mut exit = self.exit.lock().unwrap_or_else(PoisonError::into_inner);
         if exit.is_none() {
-            let Some((_, status)) = rustix::process::waitpid(Some(pid(self.pid)?), WaitOptions::NOHANG)?
+            let Some((_, status)) =
+                rustix::process::waitpid(Some(pid(self.pid)?), WaitOptions::NOHANG)?
             else {
                 return Ok(None);
             };
