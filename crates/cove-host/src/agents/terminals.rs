@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use cove_proto::{
-    ProjectId, Request, Response, TerminalId, TerminalInfo, TerminalKey, TerminalScreen,
+    AgentAddr, ProjectId, Request, Response, TerminalId, TerminalInfo, TerminalKey, TerminalScreen,
     TerminalStatus,
 };
 use futures_util::future::join_all;
@@ -290,7 +290,9 @@ impl Agents {
         }
     }
 
-    pub async fn close_terminal(&self, target: &TerminalAddr) -> Result<(), AgentError> {
+    /// Closes the terminal for the agent `by`; the host it is on logs the close as a request from this host.
+    pub async fn close_terminal(&self, by: &AgentAddr, target: &TerminalAddr) -> Result<(), AgentError> {
+        tracing::info!(terminal = %target, agent = %by, "an agent closes a terminal with close_terminal");
         let req = Request::CloseTerminal {
             terminal: target.terminal.clone(),
         };

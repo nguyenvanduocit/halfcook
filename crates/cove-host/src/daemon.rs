@@ -965,7 +965,7 @@ impl Daemon {
         Ok(Response::Session { session: info })
     }
 
-    async fn delete_project(&self, project: &cove_proto::ProjectId) -> Response {
+    async fn delete_project(&self, project: &cove_proto::ProjectId, by: &str) -> Response {
         let records = self.ctx.store().sessions(project, true);
         if records.iter().any(|r| {
             matches!(
@@ -989,7 +989,7 @@ impl Daemon {
         // meanwhile is closed by `OpenTerminal` itself.
         match self.ctx.store().delete_project(project) {
             Ok(()) => {
-                self.terminals.close_project(project);
+                self.terminals.close_project(project, by);
                 Response::Ok
             }
             Err(e) => store_error(&e).into(),
@@ -1077,7 +1077,7 @@ impl Daemon {
                     .map_err(|e| store_error(&e))?;
                 Response::Project { project }
             }
-            Request::DeleteProject { project } => self.delete_project(&project).await,
+            Request::DeleteProject { project } => self.delete_project(&project, &by).await,
             Request::ListSessions {
                 project,
                 include_archived,
@@ -1547,7 +1547,7 @@ impl Daemon {
                 .map_err(|e| error(ErrorCode::Internal, format!("cannot start a terminal: {e}")))?;
                 // The project was deleted while the shell started: its terminals are already closed, so this one is.
                 if self.ctx.store().project(&project).is_none() {
-                    let _ = self.terminals.close(&terminal.id);
+                    let _ = self.terminals.close(&terminal.id, &by, "its project was deleted while it opened");
                     return Err(error(
                         ErrorCode::NotFound,
                         format!("project {project} not found"),
@@ -1566,7 +1566,7 @@ impl Daemon {
             }
             Request::CloseTerminal { terminal } => {
                 self.terminals
-                    .close(&terminal)
+                    .close(&terminal, &by, "a close request")
                     .map_err(|code| error(code, format!("terminal {terminal} not found")))?;
                 Response::Ok
             }

@@ -352,19 +352,21 @@ impl Terminals {
     }
 
     /// Hangs up the shell (SIGHUP, SIGKILL 3 s later) and forgets the terminal, its record, its screen and its uploads.
-    pub fn close(&self, terminal: &TerminalId) -> Result<(), ErrorCode> {
+    /// `by` (the caller's name) and `why` go in the host's log.
+    pub fn close(&self, terminal: &TerminalId, by: &str, why: &str) -> Result<(), ErrorCode> {
         let removed = self.terminals().remove(terminal);
         let terminal = removed.ok_or(ErrorCode::NotFound)?;
         let project = terminal.close();
+        tracing::info!(terminal = %terminal.id, project = %project, by, why, "terminal closed");
         self.shared.remove(&terminal.id);
         self.shared.changed(&terminal.id, &project);
         Ok(())
     }
 
-    /// Closes every terminal of the project (before the project is deleted).
-    pub fn close_project(&self, project: &ProjectId) {
+    /// Closes every terminal of the project (once the project is deleted by `by`).
+    pub fn close_project(&self, project: &ProjectId, by: &str) {
         for info in self.list(project) {
-            let _ = self.close(&info.id);
+            let _ = self.close(&info.id, by, "its project was deleted");
         }
     }
 
@@ -427,6 +429,9 @@ impl Terminals {
             (Vec::new(), self.all())
         };
         let mut ending: Vec<_> = others.into_iter().filter(|t| t.hang_up()).collect();
+        for terminal in &ending {
+            tracing::info!(terminal = %terminal.id, "terminal closed: the restart does not keep terminals; shell hung up");
+        }
         wait_for_readers(stopping.iter().chain(&ending), deadline);
         let mut handover = Handover::default();
         for terminal in stopping {

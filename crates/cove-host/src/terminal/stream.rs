@@ -373,6 +373,7 @@ impl Terminal {
         }
         let save = (!state.closed).then(|| state.record.clone());
         drop(state);
+        tracing::info!(terminal = %self.id, code = ?ended.code, "the terminal's shell exited");
         if let Some(record) = save {
             self.shared.save(&record);
             self.shared.changed(&record.info.id, &record.info.project);

@@ -553,8 +553,8 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             agents,
             me,
             def("close_terminal", "Closes a terminal: its shell is hung up and it leaves the sidebar.", json!({ "terminal": term }), &["terminal"]),
-            |a, _, args| async move {
-                a.close_terminal(&terminal(&args, "terminal")?).await.map(|()| json!({ "closed": true }))
+            |a, me, args| async move {
+                a.close_terminal(&me, &terminal(&args, "terminal")?).await.map(|()| json!({ "closed": true }))
             },
         ))
         .tool(tool(
