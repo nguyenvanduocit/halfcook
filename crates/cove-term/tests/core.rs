@@ -125,6 +125,7 @@ fn frames_round_trip() {
         Frame::Exit { code: Some(-1) },
         Frame::Exit { code: None },
         Frame::Input(b"in".to_vec()),
+        Frame::Resize { cols: 132, rows: 43 },
     ];
     for f in frames {
         let bytes = encode(&f);

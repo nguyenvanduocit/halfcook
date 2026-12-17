@@ -446,6 +446,130 @@ fn scrolled(view: Element) -> Element {
         .into_element()
 }
 
+// ── the bar and panel for any page ──────────────────────────────────────────
+// A page with views of its own beside its main area (a terminal's Details, Processes, Ports) builds them from these,
+// so its bar, panel and view menu are the session page's.
+
+/// The bar on the window's right edge, empty: a page adds its icons ([`rail_button`]).
+pub(crate) fn rail_frame() -> gui::Div {
+    let t = theme();
+    column(6.0)
+        .named("side-rail")
+        .width(44.0)
+        .height(pct(100.0))
+        .flex_shrink(0.0)
+        .align_items(Align::Center)
+        // The first icon centres on the title row's line.
+        .padding_top(move || (title_row_height() - 32.0) / 2.0)
+        .background(t.sidebar)
+        .border_left(1.0)
+        .border_color(t.sidebar_border)
+}
+
+/// One icon of a bar, highlighted while `on` (tracked) holds; a click runs `on_click`.
+pub(crate) fn rail_button(
+    name: &'static str,
+    ic: Icon,
+    tip: &'static str,
+    on: impl Fn() -> bool + Copy + 'static,
+    on_click: impl Fn() + 'static,
+) -> Element {
+    let t = theme();
+    let (muted, fg, dim) = (t.muted, t.foreground, t.muted_foreground);
+    tooltip(
+        div()
+            .named(name)
+            .position(Position::Relative)
+            .width(32.0)
+            .height(32.0)
+            .radius(8.0)
+            .display(Display::Flex)
+            .align_items(Align::Center)
+            .justify_content(Justify::Center)
+            .cursor(Cursor::Pointer)
+            .background(move || if on() { muted } else { Color::TRANSPARENT })
+            .on_click(move |_| on_click())
+            .child(dynamic_view(on, move |on: &bool| {
+                icon(ic).size(16.0).text_color(if *on { fg } else { dim }).into_element()
+            })),
+        text(tip),
+    )
+    .side(gui::Side::Left)
+    .into_element()
+}
+
+/// A panel: its top row with the view's name (`heading`, tracked), which continues the page's title row, over
+/// `body`, scrolling. A narrow page has no top row here: its own title row names the view.
+pub(crate) fn panel_frame(heading: impl Fn() -> String + 'static, body: Element) -> Element {
+    let t = theme();
+    let (border, sidebar) = (t.border, t.sidebar);
+    let heading = std::rc::Rc::new(heading);
+    column(0.0)
+        .named("side-panel")
+        .width(pct(100.0))
+        .height(pct(100.0))
+        .background(sidebar)
+        .child(gui::component::show(
+            move || !crate::app::narrow(),
+            move || {
+                let heading = heading.clone();
+                row(8.0)
+                    .named("side-heading")
+                    .window_drag(true)
+                    .height(title_row_height)
+                    .flex_shrink(0.0)
+                    .border_bottom(1.0)
+                    .border_color(border)
+                    .padding_left(16.0)
+                    .padding_right(8.0)
+                    .child(
+                        text_bound(move || heading())
+                            .text_size(13.0)
+                            .font_weight(600)
+                            .truncate(true)
+                            .min_width(0.0)
+                            .flex_grow(1.0),
+                    )
+            },
+        ))
+        .child(column(0.0).flex_grow(1.0).min_height(0.0).child(scrolled(body)))
+        .into_element()
+}
+
+/// On a narrow page, in place of the bar: a menu on the title row naming the view shown, `current` of `views`
+/// (label, key), that picks another by its key.
+pub(crate) fn view_picker(views: &[(String, String)], current: &str, on_pick: impl Fn(String) + 'static) -> Element {
+    let name = views
+        .iter()
+        .find(|(_, key)| key == current)
+        .map_or_else(String::new, |(label, _)| label.clone());
+    shadcn::dropdown_menu()
+        .child(shadcn::dropdown_menu_trigger(
+            button(ButtonVariant::Ghost, ButtonSize::Sm)
+                .named("view-menu")
+                .max_width(pct(100.0))
+                .child(
+                    row(4.0)
+                        .min_width(0.0)
+                        .child(text(name).text_size(13.0).font_weight(600).truncate(true).min_width(0.0))
+                        .child(icon(Icon::ChevronDown).size(14.0).flex_shrink(0.0)),
+                ),
+        ))
+        .child(
+            shadcn::dropdown_menu_content().child(
+                shadcn::dropdown_menu_radio_group()
+                    .default_value(current)
+                    .on_change(on_pick)
+                    .children(
+                        views
+                            .iter()
+                            .map(|(label, key)| shadcn::dropdown_menu_radio_item(label, key, false)),
+                    ),
+            ),
+        )
+        .into_element()
+}
+
 #[cfg(test)]
 mod tests {
     use cove_proto::SessionId;

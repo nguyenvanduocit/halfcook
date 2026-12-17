@@ -19,8 +19,8 @@ use gui::grid::{
 use gui::prelude::*;
 use gui::{Color, Div, Element, FocusHandle, FontFamily, Icon, Key, KeyEvent, NamedKey, PointerButton, PointerKind, Signal, div, icon, text, text_bound};
 use shadcn::{
-    ButtonSize, ButtonVariant, MenuItem, button, context_menu, context_menu_content, context_menu_item,
-    context_menu_trigger, theme, tooltip,
+    ButtonSize, ButtonVariant, MenuItem, PanelConstraints, ResizableOptions, button, context_menu,
+    context_menu_content, context_menu_item, context_menu_trigger, resizable_panel_group, theme, tooltip,
 };
 
 use crate::app::{App, HostView, PAGE_GREY, State, column, fail, host_label, request, row, send, title_row_height};
@@ -37,6 +37,8 @@ const FIRST_SIZE: (u16, u16) = (80, 24);
 /// The grid's font size on a wide window and on a phone.
 const FONT_SIZE: f32 = 13.0;
 const PHONE_FONT_SIZE: f32 = 12.0;
+/// The smallest a terminal larger than the box is scaled to.
+const MIN_FONT_SIZE: f32 = 5.0;
 /// The light green of a running terminal's glyph.
 const RUNNING: u32 = 0x4ade80;
 /// How often the Processes and Ports tabs ask the host again while they show.
@@ -88,8 +90,12 @@ pub(crate) struct Terminal {
     /// The title and folder the shell last reported, live.
     title: Signal<Option<String>>,
     folder: Signal<Option<String>>,
-    /// The grid's size in cells.
+    /// The cells the page's box fits at the grid's own font size: the size this app asks the host for.
     size: Signal<(u16, u16)>,
+    /// The terminal's size, as its host sets it (its size owner's): the emulator's and the grid's.
+    term_size: Signal<(u16, u16)>,
+    /// The page's box for the grid, in logical pixels.
+    area: Signal<(f32, f32)>,
     focus: FocusHandle,
     core: Rc<RefCell<Core>>,
 }
@@ -111,6 +117,9 @@ struct Core {
     last_size: Option<(u16, u16)>,
     /// The grid each terminal showed when it was left, by host and id.
     seen: HashMap<(String, String), GridModel>,
+    /// The theme's text colour, for the terminal's default foreground (read where the theme is, as the grid is
+    /// made; a redraw runs outside it).
+    foreground: Color,
 }
 
 impl Terminal {
@@ -128,6 +137,8 @@ impl Terminal {
             title: Signal::new(None),
             folder: Signal::new(None),
             size: Signal::new((0, 0)),
+            term_size: Signal::new((0, 0)),
+            area: Signal::new((0.0, 0.0)),
             focus: FocusHandle::new(),
             core: Rc::default(),
         }
@@ -164,6 +175,7 @@ pub(crate) fn open_terminal(app: &App, host: String, terminal: TerminalId) {
         t.ctrl.set(false);
         t.title.set(None);
         t.folder.set(None);
+        t.term_size.set((0, 0));
         t.open.set(Some(key));
     });
     // A grid already measured gives the size to attach at; otherwise its first measure attaches.
@@ -201,19 +213,18 @@ fn attach(app: &App, (cols, rows): (u16, u16)) {
     send(app, Cmd::AttachTerminal { host, terminal, cols, rows });
 }
 
-/// The grid fits `cols` × `rows`: attach at that size, or resize the terminal on the host and here.
+/// The page's box fits `cols` × `rows` at the grid's font size: attach at that size, or ask the host for it. The
+/// host's size owner decides the terminal's size, which comes back as a `Resize` frame; the emulator follows that,
+/// never this.
 fn sized(app: &App, cols: u16, rows: u16) {
     let t = &app.term;
-    if cols == 0 || rows == 0 {
+    if cols == 0 || rows == 0 || t.size.get_untracked() == (cols, rows) {
         return;
     }
     t.size.set((cols, rows));
     let attached = {
         let mut core = t.core.borrow_mut();
         core.last_size = Some((cols, rows));
-        if let Some(screen) = core.screen.as_mut() {
-            screen.resize(cols, rows);
-        }
         core.attached
     };
     if !attached {
@@ -223,7 +234,43 @@ fn sized(app: &App, cols: u16, rows: u16) {
     if let Some((host, terminal)) = t.open.get_untracked() {
         send(app, Cmd::ResizeTerminal { host, terminal, cols, rows });
     }
-    redraw(t);
+}
+
+/// The grid's box is `width` × `height`: what it fits at `font` is the size this app asks for.
+fn measured(app: &App, width: f32, height: f32, font: f32) {
+    app.term.area.set((width, height));
+    let (cw, ch) = gui::grid::cell_size(FontFamily::GEIST_MONO, font);
+    sized(app, fit(width, cw), fit(height, ch));
+}
+
+/// Whole cells of `cell` in `len`, as the grid counts them (at least one).
+fn fit(len: f32, cell: f32) -> u16 {
+    if cell <= 0.0 || !len.is_finite() {
+        return 1;
+    }
+    let n = (len / cell).floor().clamp(1.0, f32::from(u16::MAX));
+    // In range by the clamp just above.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = n as u16;
+    n
+}
+
+/// The font size that shows a `cols` × `rows` terminal whole in `area`, at most `font`: a terminal its owner made
+/// larger than this app's box shows scaled down, a smaller one at `font` with the page around it.
+fn fitting_font((cols, rows): (u16, u16), (width, height): (f32, f32), font: f32) -> f32 {
+    if cols == 0 || rows == 0 || width <= 0.0 || height <= 0.0 {
+        return font;
+    }
+    let fits = |size: f32| {
+        let (cw, ch) = gui::grid::cell_size(FontFamily::GEIST_MONO, size);
+        f32::from(cols) * cw <= width && f32::from(rows) * ch <= height
+    };
+    // Quarter points, so a box a pixel wider makes no new grid.
+    let mut size = font;
+    while size > MIN_FONT_SIZE && !fits(size) {
+        size -= 0.25;
+    }
+    size.max(MIN_FONT_SIZE)
 }
 
 /// A frame of terminal `terminal` of `host` arrived.
@@ -234,7 +281,10 @@ pub(crate) fn on_frame(app: &App, host: &str, terminal: &TerminalId, frame: Fram
     }
     let mut core = t.core.borrow_mut();
     match frame {
-        Frame::SnapshotBegin { cols, rows, .. } => core.pending = Some(Screen::new(cols, rows, SCROLLBACK)),
+        Frame::SnapshotBegin { cols, rows, .. } => {
+            core.pending = Some(Screen::new(cols, rows, SCROLLBACK));
+            t.term_size.set((cols, rows));
+        }
         Frame::SnapshotChunk(bytes) => {
             if let Some(s) = core.pending.as_mut() {
                 s.feed(&bytes);
@@ -242,11 +292,7 @@ pub(crate) fn on_frame(app: &App, host: &str, terminal: &TerminalId, frame: Fram
             }
         }
         Frame::SnapshotEnd => {
-            if let Some(mut s) = core.pending.take() {
-                // The grid may have been measured at another size since the attach asked.
-                if let Some((cols, rows)) = core.last_size.filter(|_| t.size.get_untracked().0 > 0) {
-                    s.resize(cols, rows);
-                }
+            if let Some(s) = core.pending.take() {
                 core.screen = Some(s);
                 core.selection = None;
             }
@@ -256,6 +302,13 @@ pub(crate) fn on_frame(app: &App, host: &str, terminal: &TerminalId, frame: Fram
                 s.feed(&bytes);
                 let _ = s.take_replies();
             }
+        }
+        Frame::Resize { cols, rows } => {
+            let Core { screen, pending, .. } = &mut *core;
+            for s in [screen.as_mut(), pending.as_mut()].into_iter().flatten() {
+                s.resize(cols, rows);
+            }
+            t.term_size.set((cols, rows));
         }
         Frame::Exit { .. } => t.exited.set(true),
         Frame::Input(_) => return,
@@ -268,21 +321,36 @@ pub(crate) fn on_frame(app: &App, host: &str, terminal: &TerminalId, frame: Fram
     }
 }
 
-/// The host no longer has the terminal: the page leaves it.
+/// The host no longer has the terminal: the page leaves it, and its ports are no longer forwarded.
 pub(crate) fn gone(app: &App, host: &str, terminal: &TerminalId) {
     if app.term.open.with_untracked(|o| o.as_ref().is_some_and(|(h, id)| h == host && id == terminal)) {
         leave(app);
     }
+    stop_forwards(app, host, terminal);
 }
 
 /// Closes terminal `key` on its host; the page leaves it now, its row goes once the host lists it gone.
 pub(crate) fn close_terminal(app: &App, key: TermKey) {
-    if app.term.open.with_untracked(|o| o.as_ref() == Some(&key)) {
-        leave(app);
-    }
     let (host, terminal) = key;
-    app.term.forwards.update(|f| f.retain(|x| !(x.host == host && x.terminal == terminal)));
+    gone(app, &host, &terminal);
     request(app, host, Request::CloseTerminal { terminal });
+}
+
+/// Stops forwarding every port of `terminal`: its listeners here close, and the connections they carry end.
+fn stop_forwards(app: &App, host: &str, terminal: &TerminalId) {
+    let mut stopped = Vec::new();
+    app.term.forwards.update(|f| {
+        f.retain(|x| {
+            let ours = x.host == host && x.terminal == *terminal;
+            if ours {
+                stopped.push(x.port);
+            }
+            !ours
+        });
+    });
+    for port in stopped {
+        send(app, Cmd::StopForward { host: host.to_owned(), terminal: terminal.clone(), port });
+    }
 }
 
 /// The host listens for `port` here now, on `local`: open it in the browser.
@@ -313,7 +381,9 @@ fn redraw(t: &Terminal) {
     let history = u32::try_from(view.history()).unwrap_or(u32::MAX);
     let cursor = view.cursor();
     let cursor_row = cursor.point.line.saturating_add(offset);
-    let cells: Vec<Vec<GridCell>> = (0..rows).map(|y| view.row(y).iter().map(grid_cell).collect()).collect();
+    let defaults = (core.foreground, Color::hex(PAGE_GREY));
+    let cells: Vec<Vec<GridCell>> =
+        (0..rows).map(|y| view.row(y).iter().map(|c| grid_cell(c, defaults)).collect()).collect();
     let shown_selection = selection.and_then(|(a, b)| shown(a, b, offset, rows));
     let (title, folder) = (screen.title().filter(|x| !x.is_empty()), screen.cwd());
     drop(core);
@@ -356,17 +426,14 @@ fn shown(a: Point, b: Point, offset: i32, rows: u16) -> Option<(GridPoint, GridP
     Some((start, end))
 }
 
-/// The page's grey stands for the terminal's default black, so the grid sits on the page as the chat does.
-fn color(c: cove_term::Rgb) -> Color {
-    if (c.r, c.g, c.b) == (0, 0, 0) {
-        Color::hex(PAGE_GREY)
-    } else {
-        Color::hex(u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b))
-    }
+/// A cell's colour: the page's own for the terminal's default (`None`), so the grid sits on the page as the chat
+/// does; any colour a program set, black included, as it is.
+fn color(c: Option<cove_term::Rgb>, default: Color) -> Color {
+    c.map_or(default, |c| Color::hex(u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)))
 }
 
-/// One emulator cell as the grid draws it.
-fn grid_cell(c: &cove_term::Cell) -> GridCell {
+/// One emulator cell as the grid draws it, the terminal's default colours as `defaults` (foreground, background).
+fn grid_cell(c: &cove_term::Cell, defaults: (Color, Color)) -> GridCell {
     let f = c.flags;
     let spacer = f.intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER);
     let text = if spacer || f.contains(CellFlags::HIDDEN) {
@@ -374,7 +441,7 @@ fn grid_cell(c: &cove_term::Cell) -> GridCell {
     } else {
         CellText::with_combining(c.ch, c.extra.as_deref().unwrap_or(""))
     };
-    let (mut fg, mut bg) = (color(c.fg), color(c.bg));
+    let (mut fg, mut bg) = (color(c.fg, defaults.0), color(c.bg, defaults.1));
     if f.contains(CellFlags::DIM) {
         fg = fg.opacity(0.6);
     }
@@ -683,55 +750,104 @@ pub(crate) fn row_detail(x: &TerminalInfo, now: i64) -> String {
     }
 }
 
-/// The terminal page: its title row over the grid (and on a phone the key bar), the side panel and the bar of
-/// tabs on the right.
+/// The terminal page: its title row over the grid (and on a phone the key bar), beside the side panel as the
+/// session page has it (resizable, 70/30), and the bar of tabs on the right. On a phone one shows at a time: the
+/// terminal, or the tab its view menu picks.
 pub(crate) fn page(app: App) -> Element {
-    let t = app.term.clone();
-    let side = t.side;
+    let side = app.term.side;
     let narrow = crate::app::narrow;
     let main = {
         let app = app.clone();
-        column(0.0)
-            .flex_grow(1.0)
-            .min_width(0.0)
-            .height(pct(100.0))
-            .child(title_row(&app))
-            .child(dynamic_view(
-                move || if narrow() { side.get() } else { None },
-                move |tab: &Option<TermTab>| match tab {
-                    Some(tab) => panel_body(&app, *tab),
-                    None => terminal_body(&app),
-                },
-            ))
+        move || {
+            let a = app.clone();
+            column(0.0)
+                .size(pct(100.0))
+                .child(title_row(&app))
+                .child(
+                    div().flex_grow(1.0).min_height(0.0).display(Display::Flex).flex_direction(FlexDirection::Column).child(
+                        dynamic_view(
+                            move || if narrow() { side.get() } else { None },
+                            move |tab: &Option<TermTab>| match tab {
+                                Some(tab) => side_panel(&a, *tab),
+                                None => terminal_body(&a),
+                            },
+                        ),
+                    ),
+                )
+                .into_element()
+        }
     };
     let a = app.clone();
     row(0.0)
         .named("terminal-page")
         .size(pct(100.0))
         .align_items(Align::Stretch)
-        .child(main)
-        .child(show(move || !narrow() && side.get().is_some(), move || side_panel(&a)))
+        .child(
+            div().flex_grow(1.0).min_width(0.0).height(pct(100.0)).child(dynamic_view(
+                move || if narrow() { None } else { side.get() },
+                move |tab: &Option<TermTab>| {
+                    let Some(tab) = *tab else {
+                        return main();
+                    };
+                    let (main, a) = (main.clone(), a.clone());
+                    resizable_panel_group(
+                        gui::Bind::default_value(vec![70.0, 30.0]),
+                        ResizableOptions::default(),
+                        move |cx| {
+                            cx.group(
+                                |d| d,
+                                [
+                                    cx.panel(0, PanelConstraints::default(), main()),
+                                    cx.handle(0, false, false),
+                                    cx.panel(
+                                        1,
+                                        PanelConstraints::default(),
+                                        div().named("terminal-side").height(pct(100.0)).child(side_panel(&a, tab)),
+                                    ),
+                                ],
+                            )
+                        },
+                    )
+                    .into_element()
+                },
+            )),
+        )
         .child(show(move || !narrow(), move || rail(&app)))
+        .into_element()
+}
+
+/// The grid at `font`: the terminal at its host's size, from the box's top left.
+fn grid_at(app: &App, font: f32) -> Element {
+    let t = app.term.clone();
+    let (ka, ta, ma, sa) = (app.clone(), app.clone(), app.clone(), app.clone());
+    // The grid just showed: typing goes to it.
+    let focus = t.focus;
+    gui::clock::after(Duration::ZERO, move || focus.focus());
+    grid(t.model)
+        .named("terminal-grid")
+        .font_family(FontFamily::GEIST_MONO)
+        .font_size(font)
+        .focus(t.focus)
+        .on_key(move |e| on_key(&ka, e))
+        .on_text(move |s| type_bytes(&ta, s.as_bytes().to_vec()))
+        .on_mouse(move |e| on_mouse(&ma, e))
+        .on_scroll(move |e| on_scroll(&sa, e))
         .into_element()
 }
 
 /// The grid, and on a phone the key bar under it.
 fn terminal_body(app: &App) -> Element {
     let t = app.term.clone();
-    let (ka, ta, ma, sa, za) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
-    let g = grid(t.model)
-        .named("terminal-grid")
-        .font_family(FontFamily::GEIST_MONO)
-        .font_size(if crate::app::narrow() { PHONE_FONT_SIZE } else { FONT_SIZE })
-        .focus(t.focus)
-        .on_size(move |cols, rows| sized(&za, cols, rows))
-        .on_key(move |e| on_key(&ka, e))
-        .on_text(move |s| type_bytes(&ta, s.as_bytes().to_vec()))
-        .on_mouse(move |e| on_mouse(&ma, e))
-        .on_scroll(move |e| on_scroll(&sa, e));
-    // The grid just showed: typing goes to it.
-    let focus = t.focus;
-    gui::clock::after(Duration::ZERO, move || focus.focus());
+    t.core.borrow_mut().foreground = theme().foreground;
+    let font = if crate::app::narrow() { PHONE_FONT_SIZE } else { FONT_SIZE };
+    let (za, ga, da) = (app.clone(), app.clone(), app.clone());
+    let accent = theme().primary;
+    let (term_size, area_px) = (t.term_size, t.area);
+    // The terminal at its owner's size: scaled down when that is larger than this box, the page around it when smaller.
+    let g = dynamic_view(
+        move || fitting_font(term_size.get(), area_px.get(), font).to_bits(),
+        move |bits: &u32| grid_at(&ga, f32::from_bits(*bits)),
+    );
     let area = div()
         .flex_grow(1.0)
         .min_height(0.0)
@@ -740,14 +856,19 @@ fn terminal_body(app: &App) -> Element {
         .background(Color::hex(PAGE_GREY))
         .display(Display::Flex)
         .flex_direction(FlexDirection::Column)
+        .position(Position::Relative)
+        // Files dragged in from the Finder upload to the terminal, whose host types their paths.
+        .on_drop_files(move |d| drop_files(&da, d.paths.clone()))
         .child(
             // The grid fills the box it is given and fits its rows to it: a box of a definite size.
             div()
                 .flex_grow(1.0)
                 .min_height(0.0)
                 .position(Position::Relative)
+                .on_measured(move |p| measured(&za, p.bounds.width, p.bounds.height, font))
                 .child(div().position(Position::Absolute).inset(0.0).child(g)),
-        );
+        )
+        .child(show(gui::environment::files_hovering, move || drop_hint(accent)));
     column(0.0)
         .flex_grow(1.0)
         .min_height(0.0)
@@ -757,6 +878,22 @@ fn terminal_body(app: &App) -> Element {
             move || key_bar(&app)
         }))
         .into_element()
+}
+
+/// Over the grid while files are dragged over the window: dropping them uploads them.
+fn drop_hint(accent: Color) -> Div {
+    div()
+        .named("terminal-drop")
+        .position(Position::Absolute)
+        .inset(6.0)
+        .radius(8.0)
+        .border(2.0)
+        .border_color(accent)
+        .background(accent.opacity(0.08))
+        .display(Display::Flex)
+        .align_items(Align::Center)
+        .justify_content(Justify::Center)
+        .child(text("Drop to upload to the terminal").text_size(13.0).font_weight(600).text_color(accent))
 }
 
 /// The grid with its right-click menu: copy and download the selection, paste.
@@ -944,148 +1081,68 @@ fn bar_key(app: &App, k: &str) {
 
 // ── the side panel ───────────────────────────────────────────────────────────
 
-/// The bar on the window's right edge: Details, Processes, Ports; a click opens the panel on one, or closes it.
+/// The bar on the window's right edge, the session page's (`side_tabs`): Details, Processes, Ports; a click opens
+/// the panel on one, or closes it.
 fn rail(app: &App) -> Element {
-    let th = theme();
     let side = app.term.side;
-    let muted = th.muted;
-    column(6.0)
-        .named("side-rail")
-        .width(44.0)
-        .height(pct(100.0))
-        .flex_shrink(0.0)
-        .align_items(Align::Center)
-        .padding_top(move || (title_row_height() - 32.0) / 2.0)
-        .background(th.sidebar)
-        .border_left(1.0)
-        .border_color(th.sidebar_border)
+    crate::side_tabs::rail_frame()
         .children(TABS.iter().map(|&(tab, ic, name, label)| {
-            let on = move || side.get() == Some(tab);
-            tooltip(
-                div()
-                    .named(name)
-                    .width(32.0)
-                    .height(32.0)
-                    .radius(8.0)
-                    .display(Display::Flex)
-                    .align_items(Align::Center)
-                    .justify_content(Justify::Center)
-                    .cursor(Cursor::Pointer)
-                    .background(move || if on() { muted } else { Color::TRANSPARENT })
-                    .on_click(move |_| side.update(|s| *s = if *s == Some(tab) { None } else { Some(tab) }))
-                    .child(dynamic_view(on, move |on: &bool| {
-                        let th = theme();
-                        icon(ic)
-                            .size(16.0)
-                            .text_color(if *on { th.foreground } else { th.muted_foreground })
-                            .into_element()
-                    })),
-                text(label),
+            crate::side_tabs::rail_button(
+                name,
+                ic,
+                label,
+                move || side.get() == Some(tab),
+                move || side.update(|s| *s = if *s == Some(tab) { None } else { Some(tab) }),
             )
-            .side(gui::Side::Left)
         }))
         .into_element()
 }
 
-/// On a phone, in place of the bar: a menu on the title row naming the view shown (the terminal or a tab) that
-/// switches to another, as a session's page does (`side_tabs::view_menu`).
-fn view_menu(t: &Terminal) -> Element {
-    let side = t.side;
-    let key = |tab: Option<TermTab>| match tab {
+/// A view's key in the view menu, and its name.
+fn view_key(tab: Option<TermTab>) -> &'static str {
+    match tab {
         None => "terminal",
         Some(TermTab::Details) => "details",
         Some(TermTab::Processes) => "processes",
         Some(TermTab::Ports) => "ports",
-    };
-    let label = |tab: Option<TermTab>| match tab {
+    }
+}
+
+fn view_label(tab: Option<TermTab>) -> &'static str {
+    match tab {
         None => "Terminal",
         Some(tab) => TABS.iter().find(|(x, ..)| *x == tab).map_or("", |(.., l)| l),
-    };
-    let views = [None, Some(TermTab::Details), Some(TermTab::Processes), Some(TermTab::Ports)];
+    }
+}
+
+/// On a phone, in place of the bar: the session page's view menu (`side_tabs::view_picker`) over the terminal and
+/// its tabs.
+fn view_menu(t: &Terminal) -> Element {
+    let side = t.side;
+    let all = [None, Some(TermTab::Details), Some(TermTab::Processes), Some(TermTab::Ports)];
+    let views: Vec<(String, String)> =
+        all.iter().map(|v| (view_label(*v).to_owned(), view_key(*v).to_owned())).collect();
     dynamic_view(
         move || side.get(),
         move |current: &Option<TermTab>| {
-            shadcn::dropdown_menu()
-                .child(shadcn::dropdown_menu_trigger(
-                    button(ButtonVariant::Ghost, ButtonSize::Sm).named("view-menu").child(
-                        row(4.0)
-                            .child(text(label(*current)).text_size(13.0).font_weight(600))
-                            .child(icon(Icon::ChevronDown).size(14.0).flex_shrink(0.0)),
-                    ),
-                ))
-                .child(
-                    shadcn::dropdown_menu_content().child(
-                        shadcn::dropdown_menu_radio_group()
-                            .default_value(key(*current))
-                            .on_change(move |k: String| {
-                                if let Some(v) = views.iter().find(|v| key(**v) == k) {
-                                    side.set(*v);
-                                }
-                            })
-                            .children(views.iter().map(|v| shadcn::dropdown_menu_radio_item(label(*v), key(*v), false))),
-                    ),
-                )
-                .into_element()
+            crate::side_tabs::view_picker(&views, view_key(*current), move |k: String| {
+                if let Some(v) = all.iter().find(|v| view_key(**v) == k) {
+                    side.set(*v);
+                }
+            })
         },
     )
     .into_element()
 }
 
-/// The panel beside the grid: the tab's name over its view.
-fn side_panel(app: &App) -> Element {
-    let th = theme();
-    let side = app.term.side;
-    let a = app.clone();
-    column(0.0)
-        .named("side-panel")
-        .width(320.0)
-        .flex_shrink(0.0)
-        .height(pct(100.0))
-        .background(th.sidebar)
-        .border_left(1.0)
-        .border_color(th.sidebar_border)
-        .child(
-            row(8.0)
-                .named("side-heading")
-                .window_drag(true)
-                .height(title_row_height)
-                .flex_shrink(0.0)
-                .border_bottom(1.0)
-                .border_color(th.border)
-                .padding_left(16.0)
-                .child(
-                    text_bound(move || {
-                        side.get()
-                            .and_then(|tab| TABS.iter().find(|(x, ..)| *x == tab))
-                            .map_or("", |(.., l)| l)
-                            .to_owned()
-                    })
-                    .text_size(13.0)
-                    .font_weight(600),
-                ),
-        )
-        .child(dynamic_view(move || side.get(), move |tab: &Option<TermTab>| match tab {
-            Some(tab) => panel_body(&a, *tab),
-            None => Element::Empty,
-        }))
-        .into_element()
-}
-
-/// A tab's view, scrolling.
-fn panel_body(app: &App, tab: TermTab) -> Element {
+/// The panel on `tab`, the session page's (`side_tabs::panel_frame`): the tab's name over its view.
+fn side_panel(app: &App, tab: TermTab) -> Element {
     let view = match tab {
         TermTab::Details => details(app),
         TermTab::Processes => processes(app),
         TermTab::Ports => ports(app),
     };
-    div()
-        .width(pct(100.0))
-        .flex_grow(1.0)
-        .min_height(0.0)
-        .overflow_y(Overflow::Scroll)
-        .padding(16.0)
-        .child(view)
-        .into_element()
+    crate::side_tabs::panel_frame(move || view_label(Some(tab)).to_owned(), view)
 }
 
 /// Asks with `cmd` for the open terminal now and every `POLL` while the calling view lives.
@@ -1142,7 +1199,7 @@ fn details(app: &App) -> Element {
         .child(field(
             "Size",
             text_bound(move || {
-                let (c, r) = t.size.get();
+                let (c, r) = t.term_size.get();
                 format!("{c}×{r}")
             }),
         ))
@@ -1202,6 +1259,71 @@ fn download(app: &App, path: String) {
     }
 }
 
+/// The largest file a terminal takes: it travels whole in one control request, whose message has a 16 MiB limit
+/// that base64 makes about 12 MiB of file.
+const MAX_UPLOAD: u64 = 8 * 1024 * 1024;
+
+/// "<name> is over 8 MB…": the file is not sent.
+fn too_large(name: &str) -> String {
+    format!("{name} is over 8 MB; terminals take files up to 8 MB for now")
+}
+
+/// Uploads `files` to terminal `terminal` of `host`, whose host types their paths: each in a request of its own, so
+/// no request grows past what one file may be.
+fn upload_files(app: &App, host: &str, terminal: &TerminalId, files: Vec<crate::app::Picked>) {
+    for (name, bytes) in files {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UPLOAD {
+            fail(too_large(&name));
+            continue;
+        }
+        let file = cove_proto::FileInput {
+            name,
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        };
+        send(app, Cmd::Upload { host: host.to_owned(), terminal: terminal.clone(), files: vec![file] });
+    }
+}
+
+/// Files dropped on the grid from another app: read off the UI thread (a file over the limit is refused unread),
+/// then uploaded to the open terminal.
+fn drop_files(app: &App, paths: Vec<std::path::PathBuf>) {
+    let Some((host, terminal)) = app.term.open.get_untracked() else {
+        return;
+    };
+    if ended(app) {
+        return;
+    }
+    let app = app.clone();
+    let read = gui::mailbox(move |files: Vec<Result<crate::app::Picked, String>>| {
+        let mut ok = Vec::new();
+        for f in files {
+            match f {
+                Ok(f) => ok.push(f),
+                Err(e) => fail(e),
+            }
+        }
+        upload_files(&app, &host, &terminal, ok);
+    });
+    let spawned = std::thread::Builder::new().name("file-drop".to_owned()).spawn(move || {
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let len = std::fs::metadata(&path).map_err(|e| format!("Could not read {name}: {e}"))?.len();
+                if len > MAX_UPLOAD {
+                    return Err(too_large(&name));
+                }
+                std::fs::read(&path).map(|bytes| (name.clone(), bytes)).map_err(|e| format!("Could not read {name}: {e}"))
+            })
+            .collect();
+        // The window closed: nothing to upload for.
+        let _ = read.send(files);
+    });
+    if let Err(e) = spawned {
+        fail(format!("Could not read the dropped files: {e}"));
+    }
+}
+
 /// Picks files (off the UI thread) and uploads them to the open terminal, whose host types their paths.
 fn upload(app: &App) {
     let Some((host, terminal)) = app.term.open.get_untracked() else {
@@ -1209,17 +1331,7 @@ fn upload(app: &App) {
     };
     let app = app.clone();
     let picked = gui::mailbox(move |files: Result<Vec<crate::app::Picked>, String>| match files {
-        Ok(files) if files.is_empty() => {}
-        Ok(files) => {
-            let files = files
-                .into_iter()
-                .map(|(name, bytes)| cove_proto::FileInput {
-                    name,
-                    data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
-                })
-                .collect();
-            send(&app, Cmd::Upload { host: host.clone(), terminal: terminal.clone(), files });
-        }
+        Ok(files) => upload_files(&app, &host, &terminal, files),
         Err(e) => fail(e),
     });
     let spawned = std::thread::Builder::new().name("file-picker".to_owned()).spawn(move || {
@@ -1275,20 +1387,17 @@ fn port_list(app: &App, ports: Option<&Result<Vec<PortInfo>, String>>) -> Elemen
         Some(Ok(p)) if p.is_empty() => return note("No process in this terminal listens on a TCP port."),
         Some(Ok(p)) => p,
     };
+    // On the iPhone a forward would open Safari, which sends cove to the background where its listener stops: the
+    // ports are listed, and opened from a Mac.
+    let forwards = !cfg!(target_os = "ios");
     column(2.0)
         .children(ports.iter().map(|p| {
             let (app, port) = (app.clone(), p.port);
-            row(8.0)
+            let r = row(8.0)
                 .named("port-row")
                 .height(30.0)
                 .padding_x(6.0)
                 .radius(6.0)
-                .cursor(Cursor::Pointer)
-                .on_click(move |_| {
-                    if let Some((host, terminal)) = app.term.open.get_untracked() {
-                        send(&app, Cmd::Forward { host, terminal, port });
-                    }
-                })
                 .child(text(p.port.to_string()).text_size(13.0).font_weight(600).font_family(FontFamily::GEIST_MONO))
                 .child(
                     text(format!("{} · {} ({})", p.address, p.command, p.pid))
@@ -1297,8 +1406,22 @@ fn port_list(app: &App, ports: Option<&Result<Vec<PortInfo>, String>>) -> Elemen
                         .truncate(true)
                         .min_width(0.0)
                         .flex_grow(1.0),
-                )
+                );
+            if !forwards {
+                return r;
+            }
+            r.cursor(Cursor::Pointer)
+                .on_click(move |_| {
+                    if let Some((host, terminal)) = app.term.open.get_untracked() {
+                        send(&app, Cmd::Forward { host, terminal, port });
+                    }
+                })
                 .child(icon(Icon::ExternalLink).size(14.0).text_color(th.muted_foreground))
+        }))
+        .children((!forwards).then(|| {
+            div()
+                .margin_top(8.0)
+                .child(note("Open ports from cove on a Mac; iPhone needs an in-app browser first"))
         }))
         .into_element()
 }

@@ -20,17 +20,23 @@ pub(crate) async fn listen(port: u16) -> std::io::Result<TcpListener> {
 }
 
 /// Accepts connections on `listener` and carries each to `port` of `terminal`'s host, until the task is aborted.
+/// The connections are this task's own: aborting it (Stop, the terminal closing) ends those still open too.
 pub(crate) async fn serve(listener: TcpListener, r: Resilient, terminal: TerminalId, port: u16) {
+    let mut open = tokio::task::JoinSet::new();
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(e) => {
-                tracing::warn!(error = %e, port, "forward: accept failed");
-                return;
-            }
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    tracing::warn!(error = %e, port, "forward: accept failed");
+                    return;
+                }
+            },
+            // Ended connections are reaped as they end, so the set holds only open ones.
+            Some(_) = open.join_next(), if !open.is_empty() => continue,
         };
         let (r, terminal) = (r.clone(), terminal.clone());
-        tokio::spawn(async move {
+        open.spawn(async move {
             if let Err(e) = carry(stream, &r, &terminal, port).await {
                 tracing::info!(error = %e, port, "forward: connection ended");
             }

@@ -798,11 +798,24 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
             host,
             project,
             terminals,
-        } => with_host(s, &host, |h| {
-            if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
-                p.terminals = terminals;
+        } => {
+            let mut vanished = Vec::new();
+            with_host(s, &host, |h| {
+                if let Some(p) = h.projects.iter_mut().find(|p| p.project.id == project) {
+                    vanished = p
+                        .terminals
+                        .iter()
+                        .filter(|x| !terminals.iter().any(|t| t.id == x.id))
+                        .map(|x| x.id.clone())
+                        .collect();
+                    p.terminals = terminals;
+                }
+            });
+            // Closed elsewhere (another app, the host): the page leaves it and its forwards stop.
+            for id in &vanished {
+                crate::terminal_page::gone(app, &host, id);
             }
-        }),
+        }
         Note::TerminalOpened { host, terminal } => {
             let id = terminal.id.clone();
             with_host(s, &host, |h| {

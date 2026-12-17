@@ -488,6 +488,11 @@ impl Terminal {
         state.screen(&self.shared).resize(cols, rows);
         state.record.cols = cols;
         state.record.rows = rows;
+        // Every app shows the terminal at its owner's size, after the output laid out at the old one.
+        let frame = cove_term::encode(&Frame::Resize { cols, rows });
+        for client in &state.clients {
+            client.outbox.control(frame.clone());
+        }
     }
 
     /// Hangs the shell up and ends every app's stream. Returns the project it was in.

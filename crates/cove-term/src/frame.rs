@@ -14,6 +14,8 @@ pub enum Frame {
     Output { seq: u64, bytes: Vec<u8> },
     Exit { code: Option<i32> },
     Input(Vec<u8>),
+    /// The terminal's size changed (its size owner resized it): every app shows it at this size.
+    Resize { cols: u16, rows: u16 },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -36,6 +38,7 @@ const SNAPSHOT_END: u8 = 3;
 const OUTPUT: u8 = 4;
 const EXIT: u8 = 5;
 const INPUT: u8 = 6;
+const RESIZE: u8 = 7;
 
 pub fn encode(f: &Frame) -> Vec<u8> {
     let mut out = Vec::new();
@@ -64,6 +67,11 @@ pub fn encode(f: &Frame) -> Vec<u8> {
         Frame::Input(bytes) => {
             out.push(INPUT);
             out.extend_from_slice(bytes);
+        }
+        Frame::Resize { cols, rows } => {
+            out.push(RESIZE);
+            out.extend_from_slice(&cols.to_be_bytes());
+            out.extend_from_slice(&rows.to_be_bytes());
         }
     }
     out
@@ -98,6 +106,10 @@ pub fn decode(b: &[u8]) -> Result<Frame, FrameError> {
             }
         }
         INPUT => Frame::Input(r.rest()),
+        RESIZE => Frame::Resize {
+            cols: u16::from_be_bytes(r.take()?),
+            rows: u16::from_be_bytes(r.take()?),
+        },
         other => return Err(FrameError::UnknownKind(other)),
     };
     match r.0.len() {

@@ -34,8 +34,10 @@ pub struct Cell {
     pub ch: char,
     /// Combining characters that follow `ch`.
     pub extra: Option<String>,
-    pub fg: Rgb,
-    pub bg: Rgb,
+    /// `None`: the terminal's default foreground, which the app draws in its own colours.
+    pub fg: Option<Rgb>,
+    /// `None`: the terminal's default background; an explicit black is `Some` black.
+    pub bg: Option<Rgb>,
     pub flags: CellFlags,
 }
 
@@ -402,8 +404,8 @@ fn view_cell(raw: &RawCell) -> Cell {
             .zerowidth()
             .filter(|z| !z.is_empty())
             .map(|z| z.iter().collect()),
-        fg: palette(raw.fg),
-        bg: palette(raw.bg),
+        fg: cell_color(raw.fg),
+        bg: cell_color(raw.bg),
         flags: raw.flags,
     }
 }
@@ -473,6 +475,14 @@ fn palette(color: Color) -> Rgb {
             NamedColor::Background => DEFAULT_BG,
             other => u8::try_from(other as usize).map_or(DEFAULT_FG, indexed),
         },
+    }
+}
+
+/// A cell's colour; `None` for the terminal's default foreground or background.
+fn cell_color(color: Color) -> Option<Rgb> {
+    match color {
+        Color::Named(NamedColor::Foreground | NamedColor::Background) => None,
+        other => Some(palette(other)),
     }
 }
 
