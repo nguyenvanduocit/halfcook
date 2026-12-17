@@ -1,0 +1,29 @@
+Thu Dec 17 23:12:04 +07 2026
+ 2183  2182 Ss   Thu Dec 17 23:12:05 2026     zsh -c ps -axo pid,ppid,stat,lstart,command | grep -E "[c]ove-host|[t]op -o cpu|[v]im \+5|[c]l
+24933 24912 S    Sun Dec 13 04:00:13 2026     claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-to
+33689 33687 S    Sun Dec 13 01:10:16 2026     claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-to
+46812 46790 S    Tue Dec 15 10:00:34 2026     claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-to
+88675     1 S    Thu Dec 17 17:46:52 2026     /Users/firegroup/cove-bin/cove-host --state-dir /Users/firegroup/Library/Application Support/c
+99480 88675 S    Thu Dec 17 23:10:44 2026     /Users/firegroup/.local/bin/claude --output-format stream-json --verbose --input-format stream
+99354 98077 S+   Thu Dec 17 23:10:39 2026     top -o cpu
+ 1458  1175 S+   Thu Dec 17 23:11:38 2026     vim +5 lines.txt
+zombies under cove-host:
+{"failed_hosts":[],"terminals":[{"address":"cove-host-compass-macmini-kiot/01MA2C94H3KBMAFGFV17YDKC9E","created_at":"2026-12-17T16:10:04.707474Z","folder":"/tmp/t10-scratch","host":"cove-host-compass-macmini-kiot","id":"01MA2C94H3KBMAFGFV17YDKC9E","project":"01MA2BFHTVJNCF2RNWHHJXS9X1","project_name":"t10-scratch","status":{"t":"running"},"title":"zsh"},{"address":"cove-host-compass-macmini-kiot/01MA2CBX4N85ENT1A7S84Q1HEF","created_at":"2026-12-17T16:11:35.445025Z","folder":"/tmp/t10-scratch","host":"cove-host-compass-macmini-kiot","id":"01MA2CBX4N85ENT1A7S84Q1HEF","project":"01MA2BFHTVJNCF2RNWHHJXS9X1","project_name":"t10-scratch","status":{"t":"running"},"title":"zsh"}]}
+vim cursor {'col': 0, 'line': 4, 'visible': True} ['1', '2', '3', '4', '5', '6'] {'t': 'running'}
+after jj: vim cursor {'col': 0, 'line': 6, 'visible': True}
+2026-12-17T16:11:56.028971Z  INFO cove_host::daemon: restarting notify=None fresh=false
+2026-12-17T16:11:56.669205Z  INFO cove_host::daemon: claude and the shells keep running across the restart sessions=1 terminals=2
+2026-12-17T16:11:56.700323Z  INFO claude_code_agent::multi_account: account event event=Added("seat-0004667bde7d")
+2026-12-17T16:11:56.700834Z  INFO claude_code_agent::multi_account: account event event=Added("seat-24e8d5b9d955")
+2026-12-17T16:11:56.700843Z  INFO claude_code_agent::multi_account: account event event=Added("seat-29e33523235e")
+2026-12-17T16:11:56.700848Z  INFO claude_code_agent::multi_account: account event event=Added("seat-2f125a871297")
+2026-12-17T16:11:56.700855Z  INFO claude_code_agent::multi_account: account event event=Added("seat-2ff1cf6076ae")
+2026-12-17T16:11:56.700859Z  INFO claude_code_agent::multi_account: account event event=Added("seat-3b97fe423748")
+2026-12-17T16:11:56.700863Z  INFO claude_code_agent::multi_account: account event event=Added("seat-4d7fd094d433")
+2026-12-17T16:11:56.700868Z  INFO claude_code_agent::multi_account: account event event=Added("seat-6bace23f9897")
+2026-12-17T16:11:56.700873Z  INFO claude_code_agent::multi_account: account event event=Added("seat-6f5a7df2ac2a")
+2026-12-17T16:11:56.700876Z  INFO claude_code_agent::multi_account: account event event=Added("seat-a05257e3ae8a")
+2026-12-17T16:11:56.701341Z  WARN tailscale: tailscale-rs is early software in active development, expect more bugs and missing features than usual.
+2026-12-17T16:11:56.718211Z  INFO cove_host::session: claude kept running across the restart session=01MA2C7QM8X8N8MBX2Q9Q7Q35V
+2026-12-17T16:11:57.956362Z  INFO cove_host::mcp: agents' MCP endpoint listening bound=127.0.0.1:7444
+2026-12-17T16:11:58.907243Z  INFO cove_net::server: listening on the tailnet ip=100.64.232.96 port=7443

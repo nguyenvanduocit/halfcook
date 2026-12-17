@@ -1,0 +1,5 @@
+2026-12-17T16:29:34.588419Z  INFO cove_host::agents::terminals: an agent closes a terminal with close_terminal terminal=cove-host-duocnvs-macbook-air/01MA2DCSDFCTHPFN9KVWBWZN1X agent=cove-host-duocnvs-macbook-air
+2026-12-17T16:29:34.588488Z  INFO cove_host::terminal::registry: terminal closed terminal=01MA2DCSDFCTHPFN9KVWBWZN1X project=01MA2DCSCG98HZRN8MRQDQCBES by="local" why="a close request"
+2026-12-17T16:29:34.589120Z  INFO cove_host::terminal::stream: the terminal's shell exited terminal=01MA2DCSDFCTHPFN9KVWBWZN1X code=Some(0)
+2026-12-17T16:29:41.554675Z  INFO cove_host::terminal::registry: terminal closed terminal=01MA2DD0RPDMJT5KVYCPJ09265 project=01MA2DD0QYKFW2P30WSHEH18ZS by="local" why="its project was deleted"
+2026-12-17T16:29:41.645993Z  INFO cove_host::terminal::stream: the terminal's shell exited terminal=01MA2DD0RPDMJT5KVYCPJ09265 code=Some(0)

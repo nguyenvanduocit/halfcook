@@ -1,0 +1,20 @@
+Thu Dec 17 23:28:49 +07 2026
+  PID STAT STARTED
+27032 S    Thu Dec 17 23:27:38 2026    
+62444 S    Thu Dec 17 18:01:37 2026    
+82849 S    Thu Dec 17 14:48:33 2026    
+89869 S    Thu Dec 17 22:50:41 2026    
+9ef938bc57e530de
+9ef938bc57e530de
+2026-12-17T16:28:38.661910Z  INFO cove_host::daemon: restarting notify=None fresh=false
+2026-12-17T16:28:39.237939Z  INFO cove_host::daemon: claude and the shells keep running across the restart sessions=3 terminals=0
+2026-12-17T16:28:40.855272Z  INFO cove_host::session: claude kept running across the restart session=01MA16QHRHG1922X8ATYW7X0J7
+2026-12-17T16:28:40.991120Z  WARN tailscale: tailscale-rs is early software in active development, expect more bugs and missing features than usual.
+2026-12-17T16:28:40.998462Z  INFO cove_host::session: claude kept running across the restart session=01MA2A76A3VQCBCYNN0VK15SBD
+2026-12-17T16:28:41.007248Z  INFO cove_host::session: claude kept running across the restart session=01MA2D8KR6CGHW6QHB9A8EH1TB
+2026-12-17T16:28:42.352594Z  INFO cove_host::mcp: agents' MCP endpoint listening bound=127.0.0.1:7444
+2026-12-17T16:28:43.290778Z  INFO cove_net::server: listening on the tailnet ip=100.110.239.74 port=7443
+2026-12-17T16:28:46.726441Z  WARN cove_net::server: undecodable request error=invalid message: unknown variant `permissions`, expected one of `hello`, `list_projects`, `sync_pool`, `export_accounts`, 
+"keep_claude_on_restart": true
+"keep_terminals_on_restart": true
+zombies under cove-host:

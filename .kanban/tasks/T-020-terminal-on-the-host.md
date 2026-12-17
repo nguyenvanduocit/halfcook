@@ -5,7 +5,7 @@
 - **verify**: on the iPhone app against an updated host: open one terminal on the Mac and the iPhone, type on the iPhone and check the shell's size follows it until the Mac types (acceptance 4); `cat` a 50 MB file with the iPhone on a throttled link and check the Mac's view stays live (acceptance 5). The Linux restart check is T-027.
 
 Spec: `docs/superpowers/specs/2026-12-17-terminal-design.md`. Plan: `docs/superpowers/plans/2026-12-17-terminal.md`. Research: `docs/terminal-research.md`.
-Evidence: `.superpowers/sdd/2026-12-17-terminal/task-10-evidence/` (the "ev/" below). Hosts on f8a4380: this Mac, kiot, Windows desktop.
+Evidence: `assets/T-020/` (the "ev/" below). Hosts on f8a4380: this Mac, kiot, Windows desktop.
 
 ## Criteria
 - [x] Scenario: open a terminal from a project

@@ -1,0 +1,11 @@
+Thu Dec 17 23:11:45 +07 2026
+{"failed_hosts":[],"terminals":[{"address":"cove-host-compass-macmini-kiot/01MA2C94H3KBMAFGFV17YDKC9E","created_at":"2026-12-17T16:10:04.707474Z","folder":"/tmp/t10-scratch","host":"cove-host-compass-macmini-kiot","id":"01MA2C94H3KBMAFGFV17YDKC9E","project":"01MA2BFHTVJNCF2RNWHHJXS9X1","project_name":"t10-scratch","status":{"t":"running"},"title":"zsh"},{"address":"cove-host-compass-macmini-kiot/01MA2CBX4N85ENT1A7S84Q1HEF","created_at":"2026-12-17T16:11:35.445025Z","folder":"/tmp/t10-scratch","host":"cove-host-compass-macmini-kiot","id":"01MA2CBX4N85ENT1A7S84Q1HEF","project":"01MA2BFHTVJNCF2RNWHHJXS9X1","project_name":"t10-scratch","status":{"t":"running"},"title":"zsh"}]}
+24933 24912 S    Sun Dec 13 04:00:13 2026     claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-to
+33689 33687 S    Sun Dec 13 01:10:16 2026     claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-to
+46812 46790 S    Tue Dec 15 10:00:34 2026     claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-to
+88675     1 S    Thu Dec 17 17:46:52 2026     /Users/firegroup/cove-bin/cove-host --state-dir /Users/firegroup/Library/Application Support/c
+99480 88675 S    Thu Dec 17 23:10:44 2026     /Users/firegroup/.local/bin/claude --output-format stream-json --verbose --input-format stream
+99354 98077 S+   Thu Dec 17 23:10:39 2026     top -o cpu
+ 1458  1175 S+   Thu Dec 17 23:11:38 2026     vim +5 lines.txt
+"keep_claude_on_restart": true
+"keep_terminals_on_restart": true

@@ -1,0 +1,9 @@
+Thu Dec 17 23:28:29 +07 2026
+27032 82849 S    Thu Dec 17 23:27:38 2026     /Users/firegroup/.local/bin/claude --output-format stream-json --verbose --input-format stream-json --await-initialize --replay-user-messages --include-partial-messages --effort medium --permission-mode bypassPermi
+27891 27888 R    Thu Dec 17 23:28:29 2026     ugrep -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl -J1 -E [c]ove-host --state|claude --output-format
+62444 82849 S    Thu Dec 17 18:01:37 2026     /Users/firegroup/.local/bin/claude --output-format stream-json --verbose --input-format stream-json --await-initialize --replay-user-messages --include-partial-messages --model claude-opus-5-5 --model claude-opus-5
+82849     1 S    Thu Dec 17 14:48:33 2026     /Users/firegroup/.cargo/bin/cove-host --state-dir /Users/firegroup/Library/Application Support/cove/host run
+89869 82849 S    Thu Dec 17 22:50:41 2026     /Users/firegroup/.local/bin/claude --output-format stream-json --verbose --input-format stream-json --await-initialize --replay-user-messages --include-partial-messages --model claude-opus-5-5 --model claude-opus-5
+27032 mcp/01MA2D8KR6CGHW6QHB9A8EH1TB
+62444 mcp/01MA16QHRHG1922X8ATYW7X0J7
+89869 mcp/01MA2A76A3VQCBCYNN0VK15SBD

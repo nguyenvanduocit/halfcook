@@ -1,0 +1,2 @@
+2026-12-17T16:08:26.621927Z  INFO cove_host::terminal::stream: the terminal's shell exited terminal=01MA2C43B480AT5MYPGHJ81H95 code=Some(0)
+2026-12-17T16:08:36.911108Z  INFO cove_host::terminal::registry: terminal closed terminal=01MA2C43B480AT5MYPGHJ81H95 project=01MA2BFGVJJPNK536ZB06822HX by="cove-duocnvs-macbook-air-dev-b" why="a close request"
