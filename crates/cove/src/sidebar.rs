@@ -1,6 +1,6 @@
 //! The sidebar: "New session", hosts → projects → sessions, and at the foot "Add host" and this Mac's Tailscale
 //! sign-in.
-use cove_proto::{ProjectId, SessionId, SessionInfo, SessionStatus};
+use cove_proto::{ChildKind, ProjectId, SessionId, SessionInfo, SessionStatus};
 use gui::component::{Row, dynamic_view, each, show};
 use gui::prelude::*;
 use gui::{Color, Div, Element, Icon, Signal, div, icon, text, text_bound};
@@ -12,7 +12,7 @@ use shadcn::{
 
 use crate::app::{
     AMBER, App, BLUE, GREEN, HostView, ProjectView, archive_session, column, copy_session_link,
-    current_project, dot, new_project, new_session, open_session, row, shown_session,
+    current_project, dot, new_child, new_project, new_session, open_session, row, shown_session,
 };
 use crate::net::SignIn;
 use crate::{present, settings};
@@ -338,7 +338,7 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
             },
         ))
         .child(each(
-            // Forks and side chats open in their parent's side panel, not here.
+            // Side chats open in their parent's side panel, not here.
             move || {
                 r.with_item(|p| {
                     p.sessions
@@ -353,7 +353,7 @@ fn project_sessions(app: &App, host: &str, r: Row<ProjectView, ProjectId>) -> Di
         ))
 }
 
-/// A session's row; a right click on it offers "Copy link" and "Archive".
+/// A session's row; a right click on it offers "Copy link", "Fork" (from its latest point) and "Archive".
 fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element {
     let t = theme();
     let st = app.s;
@@ -364,6 +364,7 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
     let hovered = Signal::new(false);
     let (archiver, archived) = (app.clone(), key.clone());
     let copied = key.clone();
+    let (forker, forked) = (app.clone(), key.clone());
     let sealed = key.clone();
     let (now, at) = (app.s.now, r.item_untracked().created_at);
     let area = row(8.0)
@@ -446,6 +447,20 @@ fn session_row(app: &App, host: &str, r: Row<SessionInfo, SessionId>) -> Element
                         .on_select(move |_| copy_session_link(&copied.0, &copied.1))
                         .child(icon(Icon::Copy).size(14.0))
                         .child("Copy link"),
+                )
+                .child(
+                    context_menu_item("Fork", MenuItem::default())
+                        .on_select(move |_| {
+                            new_child(
+                                &forker,
+                                forked.0.clone(),
+                                forked.1.clone(),
+                                ChildKind::Fork,
+                                None,
+                            )
+                        })
+                        .child(icon(Icon::GitBranch).size(14.0))
+                        .child("Fork"),
                 )
                 .child(
                     context_menu_item("Archive", MenuItem::default())

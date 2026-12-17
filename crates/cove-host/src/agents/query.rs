@@ -106,7 +106,7 @@ pub struct SessionQuery {
     pub archived: Archived,
     /// Case-insensitive substring of the title or the project name.
     pub text: Option<String>,
-    /// `None`: top-level sessions, as the sidebar lists them. `Some`: only that session's direct children.
+    /// `None`: top-level sessions, as the sidebar lists them. `Some`: only that session's side chats.
     pub parent: Option<SessionId>,
     pub sort: SessionSort,
     /// `None`: newest first for `created_at`, ascending otherwise.

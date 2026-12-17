@@ -5,9 +5,7 @@ use std::rc::Rc;
 use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
-use gui::{
-    Callback, Computed, Div, Element, Icon, Key, KeyEvent, Signal, div, icon, text, text_bound,
-};
+use gui::{Callback, Computed, Div, Element, Icon, Signal, div, icon, text, text_bound};
 use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, spinner, theme, toast};
 
 use crate::agent_pane::is_forward;
@@ -35,19 +33,9 @@ use crate::view::Item;
 /// bar's icons on the window's edge while a session is open.
 pub(crate) fn page(app: App) -> Element {
     let (s, pane) = (app.s, app.s.pane);
-    let key_app = app.clone();
     row(0.0)
         .named("page")
         .position(Position::Relative)
-        .on_key_down(move |e: &KeyEvent| {
-            // ⌘; starts a side chat of the open session from its latest point.
-            let side_chat =
-                e.modifiers.primary() && matches!(&e.key, Key::Character(c) if c == ";");
-            if side_chat && pane.open.with_untracked(Option::is_some) {
-                new_child(&key_app, pane, cove_proto::ChildKind::SideChat, None);
-            }
-            side_chat
-        })
         .size(pct(100.0))
         .align_items(Align::Stretch)
         .child(
@@ -467,7 +455,9 @@ pub(crate) fn chat_props(app: App, pane: Pane) -> ChatProps {
         stop: Rc::new(move || send_open(&stop_app, pane, |session| Request::Interrupt { session })),
         retry: Some(Rc::new(retry)),
         fork: Some(Rc::new(move |at, kind| {
-            new_child(&fork_app, pane, kind, Some(at))
+            if let Some((host, session)) = pane.open.get_untracked() {
+                new_child(&fork_app, host, session, kind, Some(at));
+            }
         })),
     };
     let modes: Vec<(String, String)> = present::MODES

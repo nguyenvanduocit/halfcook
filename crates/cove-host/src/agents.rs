@@ -664,14 +664,6 @@ impl Agents {
         self.call(&target.host, req).await.map(drop)
     }
 
-    /// Makes the fork `target` a session of its own, listed with the top-level sessions.
-    pub async fn move_to_sidebar(&self, target: &AgentAddr) -> Result<(), AgentError> {
-        let req = Request::MoveToSidebar {
-            session: session_of(target)?,
-        };
-        self.call(&target.host, req).await.map(drop)
-    }
-
     /// Queues `text` with `files` as a prompt of `to`, signed `from`. Returns once the target host accepted it.
     /// With `watch`, `from` hears what happens to `to` until it next has nothing running.
     pub async fn send(

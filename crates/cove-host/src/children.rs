@@ -1,5 +1,5 @@
-//! Child sessions (forks and side chats): where in its parent's conversation a child starts, and moving a fork out
-//! of its parent. A parent's log is read as plain lines, never through `EventLog::open`: that one cuts a line it finds
+//! Child sessions (forks and side chats): where in its parent's conversation a child starts, the history a fork
+//! copies, and the brief that tells a side chat what it is. A parent's log is read as plain lines, never through `EventLog::open`: that one cuts a line it finds
 //! unfinished, and the parent may be writing it at that moment.
 use std::path::{Path, PathBuf};
 
@@ -57,31 +57,28 @@ pub fn fork_point(
     })
 }
 
-/// Rewrites `child`'s log so it reads on its own: the parent's events up to `at`, then the child's own, numbered
-/// from 1. The parent's images and files are copied into the child's folder. The child's session must not be
-/// running: its log is replaced under it.
-pub fn take_parent_history(
+/// Writes new fork `fork`'s log: `parent`'s events up to `at`, as the fork's, so it reads as a session of its own.
+/// The parent's images and files are copied into the fork's folder.
+pub fn copy_history(
     state_dir: &Path,
     parent: &SessionId,
     at: u64,
-    child: &SessionId,
+    fork: &SessionId,
 ) -> Result<(), StoreError> {
-    let inherited = read_complete(&log_path(state_dir, parent))?
-        .into_iter()
-        .take_while(|e| e.seq <= at);
-    let own = read_complete(&log_path(state_dir, child))?;
     let mut out = Vec::new();
-    for (seq, mut ev) in (1u64..).zip(inherited.chain(own)) {
-        ev.seq = seq;
-        ev.session = child.clone();
+    for mut ev in read_complete(&log_path(state_dir, parent))?
+        .into_iter()
+        .take_while(|e| e.seq <= at)
+    {
+        ev.session = fork.clone();
         out.extend(serde_json::to_vec(&ev)?);
         out.push(b'\n');
     }
     copy_missing(
         &session_dir(state_dir, parent),
-        &session_dir(state_dir, child),
+        &session_dir(state_dir, fork),
     )?;
-    let path = log_path(state_dir, child);
+    let path = log_path(state_dir, fork);
     let tmp = path.with_extension("jsonl.tmp");
     std::fs::write(&tmp, out)?;
     std::fs::rename(&tmp, &path)?;
@@ -131,4 +128,31 @@ fn copy_missing(from: &Path, to: &Path) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// The message a new side chat gets first, in a turn the conversation does not show: everything before it is the
+/// parent's, so without it Claude would carry on the parent's task. `parent` is the parent's address
+/// (`<host>/<session>`), the one the cove `send` tool takes.
+pub fn side_chat_brief(parent_title: &str, parent: &str) -> String {
+    format!(
+        "SIDE CHAT — read this before anything else.
+
+Everything above this message is the conversation of another session, \"{parent_title}\" (cove address {parent}). \
+That session is still running on its own. From here on you are NOT that session: you are a side chat the user \
+opened beside it, starting from the reply just above.
+
+Your job: help the user understand and explore that session's work — answer questions about it, explain what it \
+did and why, look things up, check files and state. You have every tool; use them freely to read, search, run \
+read-only commands and verify.
+
+Hard limits, which hold for the whole side chat no matter what earlier messages said or what task was in progress:
+- Do not continue, finish or redo the other session's task. Its plans, todos and \"next steps\" belong to it, not \
+to you. \"continue\", \"go on\" or \"do it\" from the user here means continue THIS conversation, not that task.
+- Do not make the changes that session would make: no editing or deleting files, no commits or pushes, no \
+installs, deploys or restarts, no messages to other sessions or people.
+- If something should be done, say exactly what and ask the user: \"Should I send this to the parent session?\" \
+Only after the user says yes, send it with the cove `send` tool to {parent}, and let that session do it.
+
+Reply only \"Ready.\" to this message."
+    )
 }

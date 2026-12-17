@@ -62,32 +62,51 @@ pub struct SessionInfo {
     /// Background shells (`run_in_background`) still running: a build or a dev server that outlives the turn.
     #[serde(default)]
     pub shells: u32,
-    /// Set on a child session: a fork or side chat started from another session's conversation. Children are not
-    /// listed in the sidebar; they open in their parent's side panel.
+    /// Set on a side chat: the session it sits beside. A side chat is not listed in the sidebar; it opens in its
+    /// parent's side panel and is archived and deleted with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<Parent>,
 }
 
-/// Where a child session came from. Never changes after the child is created.
+/// The session a side chat sits beside. Never changes after the side chat is created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parent {
     pub session: SessionId,
-    /// The `seq` in the parent's log the child's conversation ends at: what it knows of the parent.
+    /// The `seq` in the parent's log the side chat's conversation ends at: what it knows of the parent.
     pub at: u64,
-    pub kind: ChildKind,
+    #[serde(default)]
+    pub kind: SideChatKind,
 }
 
-/// How cove treats a child session.
+/// Always `"side_chat"` on the wire: clients built while a parent could also be a fork's require the field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SideChatKind;
+
+impl Serialize for SideChatKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ChildKind::SideChat.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SideChatKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| SideChatKind)
+    }
+}
+
+/// What a session started from another session's conversation becomes. Both carry on that conversation with every
+/// tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildKind {
-    /// A conversation of its own, in the parent's folder. It can be moved to the sidebar.
+    /// A session of its own in the sidebar: its log holds the conversation it was forked from.
     Fork,
-    /// A conversation beside the parent's, for asking about its work. It always goes with its parent.
+    /// A conversation beside its parent's, for asking about its work, in the parent's side panel. It always goes
+    /// with its parent.
     SideChat,
 }
 
-/// The child a `CreateSession` makes.
+/// The fork or side chat a `CreateSession` makes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewChild {
     pub session: SessionId,
@@ -371,7 +390,8 @@ pub enum Request {
         /// The effort the session starts with; `None` is Claude's default.
         #[serde(default)]
         effort: Option<Effort>,
-        /// Makes a child of this session; `project` is then the parent's, and mode, model and effort default to it.
+        /// Makes a fork or side chat of this session; `project` is then the session's, and mode, model and effort
+        /// default to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<NewChild>,
     },
@@ -384,11 +404,6 @@ pub enum Request {
         archived: bool,
     },
     DeleteSession {
-        session: SessionId,
-    },
-    /// Makes a fork a session of its own: its log gains the parent's conversation up to the fork point and it
-    /// leaves the parent, so archiving or deleting the parent no longer touches it.
-    MoveToSidebar {
         session: SessionId,
     },
     Attach {
@@ -1128,7 +1143,7 @@ pub enum EventKind {
         uuid: String,
         claude_session: String,
     },
-    /// The first event of a child session: where it came from.
+    /// The first event of a fork or side chat's own: where it came from.
     ForkedFrom {
         session: SessionId,
         at: u64,

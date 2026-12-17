@@ -1,19 +1,16 @@
 //! The right side of a session, VS Code style: a bar of icons on the window's edge (the session's details, its
-//! context window, its background tasks, its processes, then one icon per background agent and per fork or side
-//! chat the user opened, and a button that starts a new one) that opens the panel beside the chat on one of them.
+//! context window, its background tasks, its processes, then one icon per background agent and per side
+//! chat the user opened) that opens the panel beside the chat on one of them.
 use std::collections::BTreeMap;
 
-use cove_proto::{ChildKind, SessionId, SessionInfo, SessionStatus};
+use cove_proto::{SessionId, SessionInfo, SessionStatus};
 use gui::component::dynamic_view;
 use gui::prelude::*;
 use gui::{Color, Element, Icon, div, icon, text, text_bound};
-use shadcn::{
-    ButtonSize, ButtonVariant, MenuItem, button, dropdown_menu, dropdown_menu_content,
-    dropdown_menu_item, dropdown_menu_trigger, theme, tooltip,
-};
+use shadcn::{ButtonSize, ButtonVariant, button, theme, tooltip};
 
 use crate::agent_pane;
-use crate::app::{App, Pane, State, column, find_session, new_child, row, title_row_height};
+use crate::app::{App, Pane, State, column, find_session, row, title_row_height};
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +23,7 @@ pub(crate) enum SideTab {
     Agent(String),
     /// A file on the session's host that a reply cites, by its path.
     File(String),
-    /// A fork or side chat of the session.
+    /// A side chat of the session.
     Child(SessionId),
 }
 
@@ -133,7 +130,7 @@ impl SideTabs {
         }
     }
 
-    /// Closes the panel in `session` if it shows fork or side chat `id`: it left the session's bar.
+    /// Closes the panel in `session` if it shows side chat `id`: it left the session's bar.
     pub(crate) fn child_gone(&mut self, session: Option<&SessionKey>, id: &SessionId) {
         if matches!(self.shown(session), Some(SideTab::Child(c)) if c == id) {
             self.set(session, None);
@@ -141,7 +138,7 @@ impl SideTabs {
     }
 }
 
-/// `pane`'s session's children (forks and side chats) as its host lists them, oldest first. Tracks `hosts`.
+/// `pane`'s session's side chats as its host lists them, oldest first. Tracks `hosts`.
 pub(crate) fn children_of(s: State, pane: Pane) -> Vec<SessionInfo> {
     let Some((host, parent)) = pane.open.get() else {
         return Vec::new();
@@ -167,14 +164,6 @@ pub(crate) fn child_info(s: State, pane: Pane, id: &SessionId) -> Option<Session
         .map(|(x, _)| x)
 }
 
-/// The icon a child of `kind` shows on the bar.
-fn child_icon(kind: Option<ChildKind>) -> Icon {
-    match kind {
-        Some(ChildKind::Fork) => Icon::GitBranch,
-        _ => Icon::MessageCircleDashed,
-    }
-}
-
 /// Opens the agent of tool call `tool_id` in the panel, adding it to the open session's bar.
 pub(crate) fn open_agent(pane: Pane, tool_id: String) {
     let session = pane.open.get_untracked();
@@ -188,8 +177,8 @@ pub(crate) fn shown(pane: Pane) -> Option<SideTab> {
     pane.side.with(|s| s.shown(session.as_ref()).cloned())
 }
 
-/// The bar on the window's right edge: the four fixed views, then the agents, forks and side chats the user
-/// opened, a blue dot on those still running, then the button that starts a fork or side chat.
+/// The bar on the window's right edge: the four fixed views, then the side chats and agents the user opened, a blue
+/// dot on those still running.
 pub(crate) fn rail(app: App, pane: Pane) -> Element {
     let t = theme();
     let st = app.s;
@@ -213,21 +202,14 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                         .iter()
                         .map(|id| (id.clone(), agent_pane::running_task(pane, id).is_some()))
                         .collect();
-                    let children: Vec<(SessionId, Icon, bool)> = children_of(st, pane)
+                    let children: Vec<(SessionId, bool)> = children_of(st, pane)
                         .into_iter()
-                        .map(|x| {
-                            let kind = x.parent.as_ref().map(|p| p.kind);
-                            (x.id, child_icon(kind), x.status == SessionStatus::Running)
-                        })
+                        .map(|x| (x.id, x.status == SessionStatus::Running))
                         .collect();
                     (s.shown(session.as_ref()).cloned(), agents, children)
                 })
             },
-            move |(shown, agents, children): &(
-                Option<SideTab>,
-                Vec<(String, bool)>,
-                Vec<(SessionId, Icon, bool)>,
-            )| {
+            move |(shown, agents, children): &RailTabs| {
                 let on = |tab: &SideTab| shown.as_ref() == Some(tab);
                 column(6.0)
                     .align_items(Align::Center)
@@ -241,7 +223,7 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                             .margin_y(2.0)
                             .background(t.border)
                     }))
-                    .children(children.iter().map(|(id, ic, running)| {
+                    .children(children.iter().map(|(id, running)| {
                         let tab = SideTab::Child(id.clone());
                         let tip = {
                             let id = id.clone();
@@ -255,7 +237,7 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                         rail_icon(
                             pane,
                             tab.clone(),
-                            *ic,
+                            Icon::MessageCircleDashed,
                             "side-child",
                             on(&tab),
                             *running,
@@ -281,46 +263,11 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                     .into_element()
             },
         ))
-        .child(new_child_menu(app, pane))
         .into_element()
 }
 
-/// The bar's + button: starts a side chat or a fork of the session from its latest point.
-fn new_child_menu(app: App, pane: Pane) -> Element {
-    let (side_app, fork_app) = (app.clone(), app);
-    dropdown_menu()
-        .child(dropdown_menu_trigger(
-            div()
-                .named("side-new-child")
-                .width(32.0)
-                .height(32.0)
-                .radius(8.0)
-                .display(Display::Flex)
-                .align_items(Align::Center)
-                .justify_content(Justify::Center)
-                .cursor(Cursor::Pointer)
-                .aria_label("New side chat or fork")
-                .child(
-                    icon(Icon::Plus)
-                        .size(16.0)
-                        .text_color(theme().muted_foreground),
-                ),
-        ))
-        .child(
-            dropdown_menu_content()
-                .child(
-                    dropdown_menu_item("New side chat", MenuItem::default())
-                        .on_select(move |_| new_child(&side_app, pane, ChildKind::SideChat, None))
-                        .child("New side chat  ⌘;"),
-                )
-                .child(
-                    dropdown_menu_item("New fork", MenuItem::default())
-                        .on_select(move |_| new_child(&fork_app, pane, ChildKind::Fork, None))
-                        .child("New fork"),
-                ),
-        )
-        .into_element()
-}
+/// What the rail shows: the panel's tab, the agents as `(id, running)`, and the side chats as `(id, running)`.
+type RailTabs = (Option<SideTab>, Vec<(String, bool)>, Vec<(SessionId, bool)>);
 
 /// One icon of the bar, highlighted while the panel shows its view; a click opens or closes it.
 fn rail_icon(

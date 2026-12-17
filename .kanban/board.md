@@ -6,7 +6,7 @@
 
 ## Todo
 - [T-020](tasks/T-020-terminal-on-the-host.md) Terminal on the host — high/L
-- [T-019](tasks/T-019-child-sessions.md) Child sessions: fork and side chat — high/L
+- [T-019](tasks/T-019-child-sessions.md) Forks and side chats — high/L
 - [T-017](tasks/T-017-ai-session-titles.md) AI session titles — high/S
 - [T-018](tasks/T-018-session-recap.md) Session recap in Details — high/M
 - [T-001](tasks/T-001-tool-call-header-uses-description.md) Tool call header uses the input's description — medium/XS

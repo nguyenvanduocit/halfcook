@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cove_proto::{
-    ChildKind, Effort, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo,
+    Effort, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo,
     SessionStatus, TitleSource,
 };
 use serde::{Deserialize, Serialize};
@@ -213,16 +213,17 @@ impl Store {
         mode: PermissionMode,
         model: Option<String>,
         effort: Option<Effort>,
-        child: Option<(Parent, ForkStart)>,
+        child: Option<(ForkStart, Option<Parent>)>,
     ) -> Result<SessionRecord, StoreError> {
         if !self.state.projects.contains_key(project) {
             return Err(StoreError::NotFound(format!("project {project}")));
         }
-        let (parent, fork) = child.unzip();
-        let untitled = match parent.as_ref().map(|p| p.kind) {
-            None => "New session",
-            Some(ChildKind::Fork) => "Fork",
-            Some(ChildKind::SideChat) => "Side chat",
+        let (fork, parent) = child.unzip();
+        let parent = parent.flatten();
+        let untitled = match (&fork, &parent) {
+            (None, _) => "New session",
+            (Some(_), None) => "Fork",
+            (Some(_), Some(_)) => "Side chat",
         };
         let (title, title_source) =
             match title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
@@ -264,7 +265,7 @@ impl Store {
             .collect()
     }
 
-    /// The sessions made from `id` (forks and side chats), not their own children.
+    /// The side chats of `id`, not their own.
     #[must_use]
     pub fn children(&self, id: &SessionId) -> Vec<SessionRecord> {
         self.state
@@ -275,7 +276,7 @@ impl Store {
             .collect()
     }
 
-    /// `id` and every session made from it, children before their parent.
+    /// `id` and every side chat beside it, side chats before their parent.
     #[must_use]
     pub fn family(&self, id: &SessionId) -> Vec<SessionId> {
         let mut out = vec![];

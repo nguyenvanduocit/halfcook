@@ -162,7 +162,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "query_sessions",
-                "Sessions of every cove host (or of `hosts`), each with its address (<host>/<session>), project, title, status, creation time and, on a child (fork or side chat), its `parent`. Lists top-level sessions; `parent` (a session address) lists that session's children instead. Filters: `projects` (ids), `status`, `archived` (false: hide archived, the default; true: only archived; \"any\"), and `query` (a substring of the title or project name). Sorted by `sort` (created_at, title, status or host; default created_at) in `order` (default: newest first for created_at, asc otherwise). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
+                "Sessions of every cove host (or of `hosts`), each with its address (<host>/<session>), project, title, status, creation time and, on a side chat, its `parent`. Lists top-level sessions; `parent` (a session address) lists that session's side chats instead. Filters: `projects` (ids), `status`, `archived` (false: hide archived, the default; true: only archived; \"any\"), and `query` (a substring of the title or project name). Sorted by `sort` (created_at, title, status or host; default created_at) in `order` (default: newest first for created_at, asc otherwise). Returns `limit` items (default 50, at most 500); pass `next_cursor` back as `cursor` for the next page. Hosts that did not answer are listed in `failed_hosts`.",
                 json!({
                     "hosts": hosts,
                     "projects": { "type": "array", "items": { "type": "string" } },
@@ -238,7 +238,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "create_session",
-                "Creates a session in a project of a host and returns its address. With `parent` (a session address) it creates a child of that session instead, on its host and in its project: both kinds have every tool and work in the parent's folder; `kind` \"side_chat\" (the default) always goes with its parent, \"fork\" can become a session of its own with `move_to_sidebar`. The child knows the parent's conversation up to `parent_at` (a seq from the parent's transcript; default its latest point), including a turn still running. Children are listed by `query_sessions` with `parent`.",
+                "Creates a session in a project of a host and returns its address. With `parent` (a session address) it starts from that session's conversation instead, on its host and in its project, with every tool, in the parent's folder: `kind` \"side_chat\" (the default) sits beside the parent and is archived and deleted with it; \"fork\" is a session of its own whose transcript holds the parent's conversation. Either knows the parent's conversation up to `parent_at` (a seq from the parent's transcript; default its latest point), including a turn still running. Side chats are listed by `query_sessions` with `parent`.",
                 json!({
                     "host": host, "project": { "type": "string" }, "title": { "type": "string" },
                     "mode": { "type": "string", "enum": ["default", "accept_edits", "plan", "bypass_permissions"] },
@@ -286,7 +286,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
-            def("archive_session", "Archives a session and its children: `query_sessions` hides them unless asked. They can still be messaged and read.", json!({ "target": target }), &["target"]),
+            def("archive_session", "Archives a session and its side chats: `query_sessions` hides them unless asked. They can still be messaged and read.", json!({ "target": target }), &["target"]),
             |a, _, args| async move { a.archive_session(&addr(&a, &args, "target").await?, true).await.map(|()| json!({ "archived": true })) },
         ))
         .tool(tool(
@@ -298,14 +298,8 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
-            def("delete_session", "Stops a session and deletes it with its history, and its children (forks and side chats) with it.", json!({ "target": target }), &["target"]),
+            def("delete_session", "Stops a session and deletes it with its history, and its side chats with it.", json!({ "target": target }), &["target"]),
             |a, _, args| async move { a.delete_session(&addr(&a, &args, "target").await?).await.map(|()| json!({ "deleted": true })) },
-        ))
-        .tool(tool(
-            agents,
-            me,
-            def("move_to_sidebar", "Makes a fork a session of its own: it gains its parent's conversation up to the fork point, is listed with the top-level sessions, and is no longer archived or deleted with its parent. Refused for a side chat, and while the fork's turn runs.", json!({ "target": target }), &["target"]),
-            |a, _, args| async move { a.move_to_sidebar(&addr(&a, &args, "target").await?).await.map(|()| json!({ "moved": true })) },
         ))
         .tool(tool(
             agents,

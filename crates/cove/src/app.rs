@@ -103,7 +103,7 @@ pub(crate) struct State {
     pub(crate) hosts: Signal<Vec<HostView>>,
     /// The open session and everything about showing it.
     pub(crate) pane: Pane,
-    /// The child session (fork or side chat) the side panel shows, beside its parent in `pane`.
+    /// The side chat the side panel shows, beside its parent in `pane`.
     pub(crate) child: Pane,
     /// Folded sidebar sections: `h:<host>` and `p:<host>/<project id>`.
     pub(crate) folded: Signal<BTreeSet<String>>,
@@ -603,7 +603,8 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                     p.sessions.insert(0, session.clone());
                 }
             });
-            // A fork or side chat opens in its parent's side panel, on its bar; the parent stays in the main pane.
+            // A side chat opens in its parent's side panel, on its bar, the parent staying in the main pane; a fork
+            // opens as a session of its own.
             if let Some(parent) = &session.parent {
                 let key = (host.clone(), parent.session.clone());
                 s.pane
@@ -1188,12 +1189,15 @@ pub(crate) fn new_session(app: &App, host: String, project: ProjectId) {
     );
 }
 
-/// Starts a fork or side chat of `pane`'s session from its point `at` (`None`: its latest); it opens in the side
-/// panel once the host made it.
-pub(crate) fn new_child(app: &App, pane: Pane, kind: cove_proto::ChildKind, at: Option<u64>) {
-    let Some((host, session)) = pane.open.get_untracked() else {
-        return;
-    };
+/// Starts a fork or side chat of `session` of `host` from its point `at` (`None`: its latest). Once the host made
+/// it, a fork opens as a session of its own and a side chat in the session's side panel.
+pub(crate) fn new_child(
+    app: &App,
+    host: String,
+    session: SessionId,
+    kind: cove_proto::ChildKind,
+    at: Option<u64>,
+) {
     let Some((_, project)) = app
         .s
         .hosts

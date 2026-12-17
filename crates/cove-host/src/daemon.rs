@@ -911,12 +911,13 @@ impl Daemon {
                 )
                 .map_err(|e| store_error(&e))?;
                 let project = parent.info.project_id.clone();
-                let link = Parent {
+                // A side chat stays its parent's; a fork is a session of its own.
+                let link = (child.kind == ChildKind::SideChat).then(|| Parent {
                     session: child.session.clone(),
                     at: point.at,
-                    kind: child.kind,
-                };
-                // A child left on the default mode runs in its parent's.
+                    kind: cove_proto::SideChatKind,
+                });
+                // A fork or side chat left on the default mode runs in its parent's.
                 let mode = if mode == PermissionMode::Default {
                     parent.info.mode
                 } else {
@@ -927,26 +928,60 @@ impl Daemon {
                     .store()
                     .create_session(
                         &project,
-                        title,
+                        // A fork is listed beside its parent, so it is named after it.
+                        title.or_else(|| {
+                            (child.kind == ChildKind::Fork)
+                                .then(|| format!("Fork: {}", parent.info.title))
+                        }),
                         mode,
                         model.or(parent.info.model),
                         effort.or(parent.info.effort),
-                        Some((link.clone(), point.start)),
+                        Some((point.start, link)),
                     )
                     .map_err(|e| store_error(&e))?;
+                if child.kind == ChildKind::Fork {
+                    crate::children::copy_history(
+                        &self.state_dir,
+                        &child.session,
+                        point.at,
+                        &record.info.id,
+                    )
+                    .map_err(|e| store_error(&e))?;
+                }
                 let mut log = EventLog::open(&self.state_dir, &record.info.id)
                     .map_err(|e| store_error(&e))?;
+                // A fork made mid-turn copies the parent's turn as far as the fork point, where the fork's own
+                // conversation ends: close it there, so the fork does not take it for a turn its host cut off.
+                for request_id in log.open_requests() {
+                    log.append(EventKind::RequestResolved {
+                        request_id,
+                        by: "forked".to_owned(),
+                    })
+                    .map_err(|e| store_error(&e))?;
+                }
+                if log.turn_open() {
+                    log.append(EventKind::Done { cost_usd: None })
+                        .map_err(|e| store_error(&e))?;
+                }
                 log.append(EventKind::ForkedFrom {
-                    session: link.session,
-                    at: link.at,
-                    kind: link.kind,
+                    session: child.session,
+                    at: point.at,
+                    kind: child.kind,
                 })
                 .map_err(|e| store_error(&e))?;
                 let info = record.info.clone();
-                self.sessions().insert(
-                    info.id.clone(),
-                    SessionHandle::spawn(self.ctx.clone(), record, log, None),
-                );
+                let handle = SessionHandle::spawn(self.ctx.clone(), record, log, None);
+                if child.kind == ChildKind::SideChat {
+                    // Queued before the side chat is announced, so the person's first prompt waits for it.
+                    let brief = crate::children::side_chat_brief(
+                        &parent.info.title,
+                        &format!("{}/{}", self.self_name().await, parent.info.id.0),
+                    );
+                    if let Err(e) = handle.brief(brief).await {
+                        tracing::warn!(session = %info.id.0, error = %e, "could not brief the side chat");
+                    }
+                }
+                self.sessions().insert(info.id.clone(), handle);
                 self.push(ControlPush::SessionsChanged { project });
                 Response::Session { session: info }
             }
@@ -968,7 +1003,7 @@ impl Daemon {
             }
             Request::ArchiveSession { session, archived } => {
                 self.handle(&session)?;
-                // A session's children (forks and side chats) are archived and restored with it.
+                // A session's side chats are archived and restored with it.
                 let family = self.ctx.store().family(&session);
                 let mut result = Ok(());
                 for id in family {
@@ -985,7 +1020,7 @@ impl Daemon {
                     .store()
                     .session(&session)
                     .map(|r| r.info.project_id);
-                // Children go first, then the session: none is left pointing at a parent that is gone.
+                // Side chats go first, then the session: none is left pointing at a parent that is gone.
                 let family = self.ctx.store().family(&session);
                 for id in family {
                     let handle = self.sessions().remove(&id);
@@ -1000,59 +1035,6 @@ impl Daemon {
                 if let Some(project) = project {
                     self.push(ControlPush::SessionsChanged { project });
                 }
-                Response::Ok
-            }
-            Request::MoveToSidebar { session } => {
-                let record = self.ctx.store().session(&session).ok_or_else(|| {
-                    error(ErrorCode::NotFound, format!("session {session} not found"))
-                })?;
-                let Some(parent) = record
-                    .info
-                    .parent
-                    .clone()
-                    .filter(|p| p.kind == ChildKind::Fork)
-                else {
-                    return Err(error(
-                        ErrorCode::Forbidden,
-                        "only a fork can move to the sidebar",
-                    ));
-                };
-                let record_project = record.info.project_id.clone();
-                if record.info.status == SessionStatus::Running {
-                    return Err(error(
-                        ErrorCode::Forbidden,
-                        "the fork is working; move it once its turn ends",
-                    ));
-                }
-                // The log is rewritten under the session, so its actor stops first and a fresh one reads the result.
-                let handle = self.sessions().remove(&session);
-                if let Some(handle) = handle {
-                    handle.shutdown().await;
-                }
-                let moved = crate::children::take_parent_history(
-                    &self.state_dir,
-                    &parent.session,
-                    parent.at,
-                    &session,
-                )
-                .and_then(|()| {
-                    self.ctx
-                        .store()
-                        .update_session(&session, |r| r.info.parent = None)
-                });
-                let record = self.ctx.store().session(&session);
-                if let Some(record) = record {
-                    let log =
-                        EventLog::open(&self.state_dir, &session).map_err(|e| store_error(&e))?;
-                    self.sessions().insert(
-                        session.clone(),
-                        SessionHandle::spawn(self.ctx.clone(), record, log, None),
-                    );
-                }
-                moved.map_err(|e| store_error(&e))?;
-                self.push(ControlPush::SessionsChanged {
-                    project: record_project,
-                });
                 Response::Ok
             }
             Request::Attach { session, .. } => done(self.handle(&session)?.announce_live().await),

@@ -183,6 +183,8 @@ enum Cmd {
     /// Ends the `claude` process; the next prompt starts a fresh one that resumes the session.
     RestartCli(Reply<()>),
     Recap(bool, Reply<()>),
+    /// Tells a side chat what it is, in a turn of its own the conversation does not show.
+    Brief(String),
     /// The running `claude` process, if any.
     Claude(oneshot::Sender<Option<Session>>),
     Status(oneshot::Sender<(SessionStatus, bool)>),
@@ -562,6 +564,15 @@ impl SessionHandle {
         self.call(|reply| Cmd::Recap(owner, reply)).await
     }
 
+    /// Queues `note` for Claude as a turn of its own that the session's log leaves out: a side chat's first turn,
+    /// which tells it what it is. Prompts sent after this call wait for that turn to end.
+    pub async fn brief(&self, note: String) -> Result<(), SessionError> {
+        self.tx
+            .send(Cmd::Brief(note))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
     /// What fills the context window, counted exactly by the CLI (`get_context_usage`, detail `full`); `None` while
     /// no `claude` runs. The CLI answers outside the session task, so events keep flowing while it counts.
     pub async fn context_detail(&self) -> Result<Option<Value>, SessionError> {
@@ -934,6 +945,11 @@ impl Actor {
                 self.pump().await;
             }
             Cmd::Recap(owner, reply) => self.start_recap(owner, reply).await,
+            Cmd::Brief(note) => {
+                if let Err(e) = self.start_brief(note).await {
+                    tracing::warn!(session = %self.id.0, error = %e, "could not brief the side chat");
+                }
+            }
             Cmd::Claude(reply) => {
                 let _ = reply.send(self.claude.clone());
             }
@@ -1166,6 +1182,55 @@ impl Actor {
         self.recap_reply = Some(reply);
     }
 
+    /// Starts the hidden turn [`SessionHandle::brief`] asks for.
+    async fn start_brief(&mut self, note: String) -> Result<(), SessionError> {
+        if self.turn.is_some() {
+            return Err(SessionError::Busy);
+        }
+        if self.claude.is_none() && !self.spawn_claude().await {
+            return Err(SessionError::Claude(
+                "could not start Claude Code; the conversation says why".to_owned(),
+            ));
+        }
+        let message = UserMessage::text(note);
+        let uuid = message.uuid.clone();
+        match &self.claude {
+            Some(c) => c
+                .send_prompt(&message)
+                .await
+                .map_err(|e| SessionError::Claude(e.to_string()))?,
+            None => return Err(SessionError::Claude("Claude Code is not running".to_owned())),
+        }
+        self.turn = Some(Turn::Brief { uuid });
+        Ok(())
+    }
+
+    /// An event of the brief's turn: none is logged, and its end lets queued prompts start.
+    async fn on_brief_event(&mut self, ev: AgentEvent) {
+        let Some(Turn::Brief { uuid }) = &self.turn else {
+            return;
+        };
+        match &ev {
+            // The side chat has its own conversation from this turn on: later starts resume it.
+            AgentEvent::System { subtype, data } if subtype == "init" => self.remember_claude_id(
+                data.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            AgentEvent::Done(r) if answers(r, uuid) => {
+                self.remember_claude_id(r.session_id.clone());
+                self.turn = None;
+                self.pump().await;
+            }
+            AgentEvent::Error(e) => {
+                tracing::warn!(session = %self.id.0, error = ?e, "the side chat's brief failed");
+                self.turn = None;
+                self.pump().await;
+            }
+            _ => {}
+        }
+    }
+
     /// Answers whoever waits for the recap that just ended.
     fn end_recap(&mut self, result: Result<(), SessionError>) {
         if let Some(reply) = self.recap_reply.take() {
@@ -1216,7 +1281,7 @@ impl Actor {
         let conversing = self
             .turn
             .as_ref()
-            .is_some_and(|t| !matches!(t, Turn::Recap { .. }));
+            .is_some_and(|t| !matches!(t, Turn::Recap { .. } | Turn::Brief { .. }));
         let Some(claude) = self.claude.as_ref().filter(|_| conversing) else {
             self.queue.push_front(q);
             self.pump().await;
@@ -1690,6 +1755,9 @@ impl Actor {
         if matches!(self.turn, Some(Turn::Recap { .. })) {
             return self.on_recap_event(ev).await;
         }
+        if matches!(self.turn, Some(Turn::Brief { .. })) {
+            return self.on_brief_event(ev).await;
+        }
         if matches!(&ev, AgentEvent::System { subtype, .. } if subtype == "init")
             && self.turn.is_none()
         {
@@ -1866,11 +1934,12 @@ impl Actor {
     }
 
     async fn on_claude_exit(&mut self) {
-        // `stop_claude` ends the turn, so whether one was running is read first. A recap is not the owner's turn.
+        // `stop_claude` ends the turn, so whether one was running is read first. A recap or brief is not the owner's
+        // turn.
         let mid_turn = self
             .turn
             .as_ref()
-            .is_some_and(|t| !matches!(t, Turn::Recap { .. }));
+            .is_some_and(|t| !matches!(t, Turn::Recap { .. } | Turn::Brief { .. }));
         self.stop_claude().await;
         if mid_turn {
             self.emit(EventKind::Error {
@@ -2367,6 +2436,8 @@ enum Turn {
     Own,
     /// The host's `/recap` (`UserMessage::uuid`), and the recap text so far.
     Recap { uuid: String, text: String },
+    /// A side chat's brief (`UserMessage::uuid`), the turn [`SessionHandle::brief`] starts.
+    Brief { uuid: String },
 }
 
 impl Turn {

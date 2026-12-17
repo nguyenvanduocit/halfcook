@@ -181,7 +181,6 @@ async fn lists_all_tools() {
             "delete_session",
             "hosts",
             "interrupt",
-            "move_to_sidebar",
             "query_projects",
             "query_sessions",
             "rename_session",
