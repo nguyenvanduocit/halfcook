@@ -756,9 +756,13 @@ impl Daemon {
                 h.shutdown().await;
             }
         }
-        self.terminals.close_project(project);
+        // Hung up only once the project is gone, so a refused delete leaves its shells running. A terminal opened
+        // meanwhile is closed by `OpenTerminal` itself.
         match self.ctx.store().delete_project(project) {
-            Ok(()) => Response::Ok,
+            Ok(()) => {
+                self.terminals.close_project(project);
+                Response::Ok
+            }
             Err(e) => store_error(&e).into(),
         }
     }
@@ -1304,12 +1308,21 @@ impl Daemon {
                     ));
                 }
                 let terminals = self.terminals.clone();
+                let opened = project.clone();
                 let terminal = tokio::task::spawn_blocking(move || {
-                    terminals.open(&project, Path::new(&found.path), cols, rows)
+                    terminals.open(&opened, Path::new(&found.path), cols, rows)
                 })
                 .await
                 .map_err(|e| error(ErrorCode::Internal, format!("cannot start a terminal: {e}")))?
                 .map_err(|e| error(ErrorCode::Internal, format!("cannot start a terminal: {e}")))?;
+                // The project was deleted while the shell started: its terminals are already closed, so this one is.
+                if self.ctx.store().project(&project).is_none() {
+                    let _ = self.terminals.close(&terminal.id);
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("project {project} not found"),
+                    ));
+                }
                 Response::Terminal { terminal }
             }
             Request::AttachTerminal { terminal, .. } => {

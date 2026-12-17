@@ -14,14 +14,18 @@ use tokio::sync::{Notify, mpsc};
 use super::registry::{Record, Shared};
 use super::{Ended, Pty, SCROLLBACK};
 
+/// Writes waiting for the shell's input, from all apps and the screen's answers together.
+const INPUT_QUEUE: usize = 256;
+
 /// One terminal: its shell (while it runs), its screen and the apps attached to it.
 pub(super) struct Terminal {
     pub(super) id: TerminalId,
     shared: Arc<Shared>,
     /// `None` for a terminal whose shell this host never had (it ended before the host started).
     pty: Option<Arc<Pty>>,
-    /// Bytes for the shell: apps' input and the screen's answers to the program's queries.
-    input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    /// Bytes for the shell: apps' input and the screen's answers to the program's queries. Bounded: an app whose
+    /// input the shell does not take waits.
+    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     state: Mutex<State>,
 }
 
@@ -38,6 +42,8 @@ pub(super) struct State {
     /// When the terminal last had output or lost its last app.
     pub(super) quiet_since: Instant,
     pub(super) closed: bool,
+    /// The owner's size the PTY refused, to try again.
+    unapplied: Option<(u16, u16)>,
 }
 
 struct Client {
@@ -47,7 +53,8 @@ struct Client {
 }
 
 /// Frames waiting for one app. Output counts against the app's 1 MiB queue; a snapshot does not, as it replaces
-/// what was dropped.
+/// what was dropped. Output queued behind other output joins it, up to [`MAX_CHUNK`] per frame, so a flood of small
+/// writes waits as a few large frames rather than many small ones.
 #[derive(Default)]
 struct Outbox {
     inner: Mutex<OutboxInner>,
@@ -56,16 +63,27 @@ struct Outbox {
 
 #[derive(Default)]
 struct OutboxInner {
-    /// Each frame with the generation of the queue it counts against, if it counts.
-    frames: VecDeque<(Vec<u8>, Option<u64>)>,
+    items: VecDeque<Item>,
     queue: ClientQueue,
-    /// Bumped when the queue is dropped, so a frame from the old one in flight is not taken off the new one.
+    /// Bumped when the queue is dropped, so output from the old one in flight is not taken off the new one.
     generation: u64,
     closed: bool,
 }
 
+enum Item {
+    /// An encoded frame that does not count against the queue (a snapshot's frames, an exit).
+    Control(Vec<u8>),
+    /// Output up to `seq`, counted against the queue of `generation`.
+    Output {
+        seq: u64,
+        bytes: Vec<u8>,
+        generation: u64,
+    },
+}
+
 enum Next {
-    Frame(Vec<u8>, Option<u64>),
+    /// An encoded frame, with the output bytes and generation it counts, if it counts.
+    Frame(Vec<u8>, Option<(usize, u64)>),
     Wait,
     Closed,
 }
@@ -75,14 +93,29 @@ impl Outbox {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues output; `false` when the app's queue is full.
-    fn output(&self, frame: Vec<u8>) -> bool {
+    /// Queues output numbered `seq`; `false` when the app's queue is full. Joins the output queued last when it
+    /// fits, taking its `seq`: the app gets the same bytes in the same order, in fewer frames.
+    fn output(&self, seq: u64, bytes: &[u8]) -> bool {
         let mut inner = self.lock();
-        if inner.queue.push(frame.len()) == Push::Overflow {
+        if inner.queue.push(bytes.len()) == Push::Overflow {
             return false;
         }
         let generation = inner.generation;
-        inner.frames.push_back((frame, Some(generation)));
+        match inner.items.back_mut() {
+            Some(Item::Output {
+                seq: last,
+                bytes: queued,
+                generation: g,
+            }) if *g == generation && queued.len().saturating_add(bytes.len()) <= MAX_CHUNK => {
+                queued.extend_from_slice(bytes);
+                *last = seq;
+            }
+            _ => inner.items.push_back(Item::Output {
+                seq,
+                bytes: bytes.to_vec(),
+                generation,
+            }),
+        }
         drop(inner);
         self.ready.notify_one();
         true
@@ -91,32 +124,49 @@ impl Outbox {
     /// Drops whatever is queued and queues `frames` (a snapshot, an exit) instead.
     fn replace(&self, frames: Vec<Vec<u8>>) {
         let mut inner = self.lock();
-        inner.frames.clear();
+        inner.items.clear();
         inner.queue = ClientQueue::default();
         inner.generation = inner.generation.wrapping_add(1);
-        inner.frames.extend(frames.into_iter().map(|f| (f, None)));
+        inner.items.extend(frames.into_iter().map(Item::Control));
         drop(inner);
         self.ready.notify_one();
     }
 
     /// Queues a frame that does not count against the queue.
     fn control(&self, frame: Vec<u8>) {
-        self.lock().frames.push_back((frame, None));
+        self.lock().items.push_back(Item::Control(frame));
         self.ready.notify_one();
     }
 
     fn next(&self) -> Next {
         let mut inner = self.lock();
-        match inner.frames.pop_front() {
-            Some((frame, counted)) => Next::Frame(frame, counted),
-            None if inner.closed => Next::Closed,
+        let item = inner.items.pop_front();
+        let closed = inner.closed;
+        drop(inner);
+        match item {
+            Some(Item::Control(frame)) => Next::Frame(frame, None),
+            Some(Item::Output {
+                seq,
+                bytes,
+                generation,
+            }) => {
+                let len = bytes.len();
+                Next::Frame(
+                    cove_term::encode(&Frame::Output { seq, bytes }),
+                    Some((len, generation)),
+                )
+            }
+            None if closed => Next::Closed,
             None => Next::Wait,
         }
     }
 
-    fn sent(&self, len: usize, counted: Option<u64>) {
+    /// The app took output counted as `counted`.
+    fn sent(&self, counted: Option<(usize, u64)>) {
         let mut inner = self.lock();
-        if counted == Some(inner.generation) {
+        if let Some((len, generation)) = counted
+            && generation == inner.generation
+        {
             inner.queue.sent(len);
         }
     }
@@ -136,7 +186,7 @@ impl Terminal {
     ) -> std::io::Result<Arc<Terminal>> {
         let reader = pty.reader()?;
         let pty = Arc::new(pty);
-        let (input, typed) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (input, mut typed) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
         let screen = Screen::new(record.cols, record.rows, SCROLLBACK);
         let terminal = Arc::new(Terminal {
             id: record.info.id.clone(),
@@ -149,7 +199,7 @@ impl Terminal {
         std::thread::Builder::new()
             .name(format!("term-in-{id}"))
             .spawn(move || {
-                for bytes in typed {
+                while let Some(bytes) = typed.blocking_recv() {
                     if let Err(e) = pty.write_all(&bytes) {
                         tracing::debug!(terminal = %id, error = %e, "the shell takes no more input");
                         break;
@@ -193,13 +243,23 @@ impl Terminal {
         running.then(|| (pty.pid(), pty.pgid()))
     }
 
-    fn type_in(&self, bytes: Vec<u8>) {
-        if bytes.is_empty() {
+    fn input(&self) -> Option<mpsc::Sender<Vec<u8>>> {
+        self.input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The screen's answers to the program's queries. The reader thread never waits for the shell's input: when the
+    /// queue is full the program is not reading its input, so the answers are dropped.
+    fn answer(&self, replies: Vec<u8>) {
+        if replies.is_empty() {
             return;
         }
-        let input = self.input.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(input) = input.as_ref() {
-            let _ = input.send(bytes);
+        if let Some(input) = self.input()
+            && let Err(mpsc::error::TrySendError::Full(_)) = input.try_send(replies)
+        {
+            tracing::warn!(terminal = %self.id, "the shell's input is full; dropping answers to its queries");
         }
     }
 
@@ -234,13 +294,10 @@ impl Terminal {
         let cwd = screen.cwd();
         state.seq = state.seq.wrapping_add(1);
         state.quiet_since = Instant::now();
-        let frame = cove_term::encode(&Frame::Output {
-            seq: state.seq,
-            bytes: bytes.to_vec(),
-        });
+        let seq = state.seq;
         let mut overflowed = Vec::new();
         for client in &state.clients {
-            if !client.outbox.output(frame.clone()) {
+            if !client.outbox.output(seq, bytes) {
                 overflowed.push(client.outbox.clone());
             }
         }
@@ -256,7 +313,7 @@ impl Terminal {
         }
         let save = (changed && !state.closed).then(|| state.record.clone());
         drop(state);
-        self.type_in(replies);
+        self.answer(replies);
         if let Some(record) = save {
             shared.save(&record);
             shared.changed(&record.info.id, &record.info.project);
@@ -351,12 +408,15 @@ impl Terminal {
     }
 
     /// Input from an app: it goes to the shell, and the app becomes the size owner.
-    fn typed(&self, client: ClientId, bytes: Vec<u8>) {
-        let mut state = self.state();
-        let size = state.sizes.typed(client);
-        self.apply_size(&mut state, size);
-        drop(state);
-        self.type_in(bytes);
+    async fn typed(&self, client: ClientId, bytes: Vec<u8>) {
+        {
+            let mut state = self.state();
+            let size = state.sizes.typed(client);
+            self.apply_size(&mut state, size);
+        }
+        if let Some(input) = self.input() {
+            let _ = input.send(bytes).await;
+        }
     }
 
     /// The caller's apps now have `cols`×`rows`.
@@ -375,8 +435,12 @@ impl Terminal {
     }
 
     /// Resizes the shell's terminal and the screen, between two reads of output.
+    /// A size the terminal could not take is kept and tried again on the next input, attach, resize or detach:
+    /// the size owner reports a size only when it changes.
     fn apply_size(&self, state: &mut State, size: Option<(u16, u16)>) {
-        let Some((cols, rows)) = size else { return };
+        let Some((cols, rows)) = size.or_else(|| state.unapplied.take()) else {
+            return;
+        };
         if (cols, rows) == (state.record.cols, state.record.rows) || cols == 0 || rows == 0 {
             return;
         }
@@ -386,7 +450,8 @@ impl Terminal {
         if let Some(pty) = &self.pty
             && let Err(e) = pty.resize(cols, rows)
         {
-            tracing::warn!(terminal = %self.id, error = %e, "cannot resize the terminal");
+            tracing::warn!(terminal = %self.id, error = %e, "cannot resize the terminal; trying again later");
+            state.unapplied = Some((cols, rows));
             return;
         }
         state.screen(&self.shared).resize(cols, rows);
@@ -426,6 +491,7 @@ impl State {
             sizes: SizeOwner::default(),
             quiet_since: Instant::now(),
             closed: false,
+            unapplied: None,
         }
     }
 
@@ -436,18 +502,25 @@ impl State {
     /// The live screen, loaded from disk first if it was suspended.
     pub(super) fn screen(&mut self, shared: &Shared) -> &mut Screen {
         let (cols, rows) = (self.record.cols, self.record.rows);
-        let on_disk = self.on_disk;
-        let id = &self.record.info.id;
-        self.screen.get_or_insert_with(|| {
-            if !on_disk {
-                return Screen::new(cols, rows, SCROLLBACK);
+        if self.screen.is_none() && self.on_disk {
+            // Once loaded, the screen in memory is the only current one: the file would show an older screen
+            // after a crash.
+            let path = shared.snapshot_path(&self.record.info.id);
+            let loaded = super::suspend::load(&path, cols, rows);
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(path = %path.display(), error = %e, "cannot remove a loaded screen");
+                }
+                _ => {}
             }
-            let path = shared.snapshot_path(id);
-            super::suspend::load(&path, cols, rows).unwrap_or_else(|e| {
+            self.on_disk = false;
+            self.screen = Some(loaded.unwrap_or_else(|e| {
                 tracing::warn!(path = %path.display(), error = %e, "cannot load the terminal's screen");
                 Screen::new(cols, rows, SCROLLBACK)
-            })
-        })
+            }));
+        }
+        self.screen
+            .get_or_insert_with(|| Screen::new(cols, rows, SCROLLBACK))
     }
 
     /// `SnapshotBegin`, the snapshot in chunks, `SnapshotEnd`: the screen as of the last output fed to it.
@@ -476,11 +549,10 @@ async fn write_frames(
     loop {
         match outbox.next() {
             Next::Frame(frame, counted) => {
-                let len = frame.len();
                 if to_app.send(frame).await.is_err() {
                     break;
                 }
-                outbox.sent(len, counted);
+                outbox.sent(counted);
             }
             Next::Wait => outbox.ready.notified().await,
             Next::Closed => break,
@@ -499,7 +571,7 @@ async fn read_frames(
 ) {
     while let Some(bytes) = from_app.recv().await {
         match cove_term::decode(&bytes) {
-            Ok(Frame::Input(input)) => terminal.typed(client, input),
+            Ok(Frame::Input(input)) => terminal.typed(client, input).await,
             Ok(other) => {
                 tracing::debug!(terminal = %terminal.id, frame = ?other, "ignoring a frame an app may not send");
             }
@@ -511,4 +583,52 @@ async fn read_frames(
     }
     outbox.close();
     terminal.detach(client);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Next, Outbox};
+    use cove_term::{Frame, MAX_CHUNK, MAX_PENDING, decode};
+
+    /// The frame the app's writer would send next, decoded, and how much it counts.
+    fn next(outbox: &Outbox) -> Option<(Frame, Option<(usize, u64)>)> {
+        match outbox.next() {
+            Next::Frame(bytes, counted) => decode(&bytes).ok().map(|f| (f, counted)),
+            Next::Wait | Next::Closed => None,
+        }
+    }
+
+    #[test]
+    fn output_joins_into_large_frames_and_overflows_at_the_queue_limit() {
+        let outbox = Outbox::default();
+        // Small writes join one frame that carries the last seq.
+        assert!(outbox.output(1, b"ab"));
+        assert!(outbox.output(2, b"cd"));
+        let Some((Frame::Output { seq, bytes }, counted)) = next(&outbox) else {
+            panic!("no output frame");
+        };
+        assert_eq!((seq, bytes.as_slice()), (2, b"abcd".as_slice()));
+        outbox.sent(counted);
+
+        // A frame never grows past MAX_CHUNK; the queue refuses output past MAX_PENDING.
+        let chunk = vec![b'x'; MAX_CHUNK];
+        let fits = MAX_PENDING / MAX_CHUNK;
+        for seq in 0..fits {
+            assert!(outbox.output(10 + seq as u64, &chunk));
+        }
+        assert!(!outbox.output(99, b"y"), "a full queue overflows");
+
+        // After a fresh snapshot, output joins again and an old frame's `sent` does not count.
+        let Some((_, stale)) = next(&outbox) else {
+            panic!("no queued frame");
+        };
+        outbox.replace(vec![cove_term::encode(&Frame::SnapshotEnd)]);
+        outbox.sent(stale);
+        assert!(outbox.output(100, b"z"));
+        assert!(matches!(next(&outbox), Some((Frame::SnapshotEnd, None))));
+        let Some((Frame::Output { seq, bytes }, Some((len, _)))) = next(&outbox) else {
+            panic!("no output after the snapshot");
+        };
+        assert_eq!((seq, bytes.as_slice(), len), (100, b"z".as_slice(), 1));
+    }
 }
