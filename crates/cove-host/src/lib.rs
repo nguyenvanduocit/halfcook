@@ -30,6 +30,7 @@ pub mod restart;
 pub mod schtask;
 pub mod session;
 pub mod store;
+pub mod terminal;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod systemd;
 pub mod text_file;

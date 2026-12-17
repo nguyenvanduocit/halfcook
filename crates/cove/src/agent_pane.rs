@@ -130,21 +130,21 @@ fn agent_chat(app: App, pane: Pane, tool_id: String) -> Element {
                 return Vec::new();
             };
             let head = forward_prompt(&agent, "");
-            crate::conversation::outgoing(st, s, |text| {
-                text.strip_prefix(&head).map(str::to_owned)
-            })
+            crate::conversation::outgoing(st, s, |text| text.strip_prefix(&head).map(str::to_owned))
         }),
         stopping: Rc::new(move || {
             running_task(s, &stopping_id).is_some_and(|task| {
-                crate::app::waiting_for(st, |r| {
-                    matches!(r, Request::StopTask { task_id, .. } if *task_id == task.id)
-                })
+                crate::app::waiting_for(
+                    st,
+                    |r| matches!(r, Request::StopTask { task_id, .. } if *task_id == task.id),
+                )
             })
         }),
         actions: ChatActions {
             send: Rc::new(send),
             stop: Rc::new(stop),
             retry: None,
+            fork: None,
         },
         draft: Signal::new(String::new()),
         queue: Rc::new(Vec::new),

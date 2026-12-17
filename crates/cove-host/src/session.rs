@@ -1448,10 +1448,14 @@ impl Actor {
             }
         };
         // Its environment names the seat, so only that seat's lease fits.
-        self.account = saved.seat.as_deref().and_then(|seat| match self.ctx.accounts.checkout(Some(seat)) {
-            Ok(Checkout::Account(lease)) if lease.id == seat => Some(lease),
-            _ => None,
-        });
+        self.account =
+            saved
+                .seat
+                .as_deref()
+                .and_then(|seat| match self.ctx.accounts.checkout(Some(seat)) {
+                    Ok(Checkout::Account(lease)) if lease.id == seat => Some(lease),
+                    _ => None,
+                });
         self.last_seat = saved.seat;
         self.events = Some(Agent::new(session.clone()).watch());
         self.claude = Some(session);
@@ -1737,12 +1741,13 @@ impl Actor {
         {
             Some(done) => Some(done),
             None => match &ev {
-                AgentEvent::Message { uuid } => self.claude_id().map(|claude_session| {
-                    EventKind::ClaudeMessage {
-                        uuid: uuid.clone(),
-                        claude_session,
-                    }
-                }),
+                AgentEvent::Message { uuid } => {
+                    self.claude_id()
+                        .map(|claude_session| EventKind::ClaudeMessage {
+                            uuid: uuid.clone(),
+                            claude_session,
+                        })
+                }
                 _ => map_event(&ev, &self.ctx.host_name),
             },
         };

@@ -76,6 +76,10 @@ pub enum Item {
     },
     /// The event before this one was cut to fit the size limit.
     Truncated,
+    /// Where a fork or side chat can start: Claude's conversation as of event `seq`, right after one of its messages.
+    ForkPoint {
+        seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -158,6 +162,7 @@ impl Transcript {
                 }
                 self.header.status = Some(status);
             }
+            EventKind::ClaudeMessage { .. } => self.items.push(Item::ForkPoint { seq: ev.seq }),
             EventKind::RequestResolved { request_id, .. } => {
                 self.items.retain(
                     |i| !matches!(i, Item::Pending { request_id: r, .. } if *r == request_id),

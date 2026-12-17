@@ -25,7 +25,9 @@ pub fn give(fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(PER_MESSAGE))];
         let mut anc = SendAncillaryBuffer::new(&mut space);
         if !anc.push(SendAncillaryMessage::ScmRights(chunk)) {
-            return Err(io::Error::other("the file descriptors do not fit one message"));
+            return Err(io::Error::other(
+                "the file descriptors do not fit one message",
+            ));
         }
         rustix::net::sendmsg(&tx, &[io::IoSlice::new(&[1])], &mut anc, SendFlags::empty())?;
     }

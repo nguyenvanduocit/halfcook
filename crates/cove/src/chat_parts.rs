@@ -29,6 +29,8 @@ pub(crate) struct Turn {
     pub ended: Option<i64>,
     /// A prompt the host does not show yet: the chat shows it as on its way.
     pub sending: Option<Outgoing>,
+    /// The answer's last point a fork or side chat can start from (an event seq), once Claude finished a message.
+    pub fork_at: Option<u64>,
 }
 
 /// A prompt on its way to its host.
@@ -63,6 +65,7 @@ pub(crate) fn sending_turn(o: &Outgoing) -> Turn {
         started: Some(o.since),
         ended: None,
         sending: Some(o.clone()),
+        fork_at: None,
     }
 }
 
@@ -130,6 +133,7 @@ pub(crate) fn turns(items: &[Item], running: bool) -> Vec<Turn> {
                 started: *at,
                 ended: None,
                 sending: None,
+                fork_at: None,
             });
             prompt = Some(*at);
             answering = false;
@@ -164,7 +168,7 @@ fn answer_turn(
     live: bool,
 ) -> Turn {
     let mut parts: Vec<Part> = Vec::new();
-    let (mut cost, mut ended) = (None, None);
+    let (mut cost, mut ended, mut fork_at) = (None, None, None);
     // The grouped steps waiting for the next item that is not one.
     let mut steps: Vec<(String, Item)> = Vec::new();
     let last = items.len().saturating_sub(1);
@@ -183,6 +187,10 @@ fn answer_turn(
             Item::Done { usd, at } => {
                 cost = *usd;
                 ended = *at;
+                continue;
+            }
+            Item::ForkPoint { seq } => {
+                fork_at = Some(*seq);
                 continue;
             }
             // A launched agent is content, as a reply is: it ends a group of steps rather than joining one.
@@ -213,6 +221,7 @@ fn answer_turn(
         started: prompt.flatten(),
         ended,
         sending: None,
+        fork_at,
     }
 }
 

@@ -27,8 +27,12 @@ rpassword = "7"
 axum = "0.8"
 
 [target.'cfg(unix)'.dependencies]
-# Hands the running Claude Code processes' pipes to the program a restart `exec`s.
-rustix = { version = "1.1.6", features = ["net", "stdio"] }
+# Hands the running Claude Code processes' pipes to the program a restart `exec`s; opens terminals' PTYs.
+rustix = { version = "1.1.6", features = ["net", "stdio", "pty", "termios", "process", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# ConPTY for terminals (wezterm's pty layer).
+portable-pty = "0.9"
 
 [dev-dependencies]
 tempfile = "3"

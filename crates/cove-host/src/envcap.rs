@@ -26,7 +26,7 @@ pub fn capture_login_env() -> io::Result<Vec<(String, String)>> {
 /// The shell to ask. A LaunchAgent starts with almost no environment, `SHELL` included, so macOS falls
 /// back to its default shell.
 #[cfg(target_os = "macos")]
-fn login_shell() -> Option<String> {
+pub fn login_shell() -> Option<String> {
     Some(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned()))
 }
 
@@ -34,7 +34,7 @@ fn login_shell() -> Option<String> {
 /// (a container's entrypoint) already runs in the environment its machine was set up with, which a login
 /// shell would replace: Debian's `/etc/profile` resets `PATH`.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn login_shell() -> Option<String> {
+pub fn login_shell() -> Option<String> {
     std::env::var("SHELL").ok().filter(|s| !s.is_empty())
 }
 

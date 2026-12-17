@@ -603,7 +603,7 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                     p.sessions.insert(0, session.clone());
                 }
             });
-            // A fork or side chat opens in its parent's side panel; the parent stays in the main pane.
+            // A fork or side chat opens in its parent's side panel, on its bar; the parent stays in the main pane.
             if let Some(parent) = &session.parent {
                 let key = (host.clone(), parent.session.clone());
                 s.pane
@@ -915,7 +915,9 @@ fn with_host(s: State, host: &str, f: impl FnOnce(&mut HostView)) {
 
 /// The pane that shows `session` of `host`: the main one, or the side panel's for a child session.
 fn pane_showing(s: State, host: &str, session: &SessionId) -> Option<Pane> {
-    [s.pane, s.child].into_iter().find(|p| p.shows(host, session))
+    [s.pane, s.child]
+        .into_iter()
+        .find(|p| p.shows(host, session))
 }
 
 /// The session the pane shows. Tracks it.
@@ -1015,9 +1017,9 @@ fn late_words(req: &Request, label: &str) -> Option<String> {
         Request::SetAccount { .. } => "Switching the account".to_owned(),
         Request::RestartHost { .. } => "Restarting cove-host".to_owned(),
         Request::SteerQueued { .. } => "Sending the queued message".to_owned(),
-        Request::EditQueued { .. } | Request::RemoveQueued { .. } | Request::ReorderQueue { .. } => {
-            "Changing the queue".to_owned()
-        }
+        Request::EditQueued { .. }
+        | Request::RemoveQueued { .. }
+        | Request::ReorderQueue { .. } => "Changing the queue".to_owned(),
         _ => return Some(format!("Waiting for {label}…")),
     };
     Some(format!("{what} on {label}…"))
@@ -1025,7 +1027,10 @@ fn late_words(req: &Request, label: &str) -> Option<String> {
 
 /// The host answered request `id`: it stops waiting, and its toast goes, or says why it failed.
 fn answered(s: State, id: u64, error: Option<String>) {
-    let Some(done) = s.waiting.with_untracked(|w| w.iter().find(|x| x.id == id).cloned()) else {
+    let Some(done) = s
+        .waiting
+        .with_untracked(|w| w.iter().find(|x| x.id == id).cloned())
+    else {
         return;
     };
     s.waiting.update(|w| w.retain(|x| x.id != id));
@@ -1400,12 +1405,14 @@ pub(crate) fn copy_session_link(host: &str, session: &SessionId) {
     gui::clipboard::write(
         link.clone(),
         link,
-        gui::port(|(wrote, link): (gui::clipboard::Wrote, String)| match wrote {
-            Ok(()) => {
-                toast(Toast::new(ToastKind::Success, "Link copied").description(link));
-            }
-            Err(e) => fail(format!("Could not copy the link: {e}")),
-        }),
+        gui::port(
+            |(wrote, link): (gui::clipboard::Wrote, String)| match wrote {
+                Ok(()) => {
+                    toast(Toast::new(ToastKind::Success, "Link copied").description(link));
+                }
+                Err(e) => fail(format!("Could not copy the link: {e}")),
+            },
+        ),
     );
 }
 

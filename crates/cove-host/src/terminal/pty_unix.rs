@@ -1,0 +1,208 @@
+//! The PTY on macOS and Linux, over `rustix`.
+//!
+//! The shell is started through cove-host itself (`cove-host pty-exec`): that process makes the PTY its controlling
+//! terminal (`setsid`, `TIOCSCTTY`) and then `exec`s the login shell, so no `unsafe` `pre_exec` hook is needed.
+use std::fs::File;
+use std::io::{self, Read, Write as _};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
+
+use rustix::fs::{Mode, OFlags};
+use rustix::io::{Errno, FdFlags};
+use rustix::process::{Pid, Signal, WaitOptions};
+use rustix::pty::OpenptFlags;
+use rustix::termios::Winsize;
+
+use super::{HANGUP_GRACE, TERM_ENV};
+
+/// A login shell running in a pseudoterminal; cove-host holds the master side.
+pub struct Pty {
+    master: File,
+    pid: u32,
+    pgid: u32,
+    /// The shell's exit code once [`Pty::wait`] has reaped it; the lock also keeps two callers from reaping at once.
+    exit: Mutex<Option<i32>>,
+}
+
+/// Reads what the shell writes. A blocking read; it returns 0 once no process has the terminal open.
+pub struct PtyReader(File);
+
+impl Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            // Linux reports a master whose terminal side is closed with EIO rather than end of file.
+            Err(e) if Errno::from_io_error(&e) == Some(Errno::IO) => Ok(0),
+            other => other,
+        }
+    }
+}
+
+impl Pty {
+    /// Starts the user's login shell (`$SHELL` as `envcap` sees it) in `folder` on a new `cols`×`rows` terminal.
+    /// `env` is the shell's whole environment (the captured login environment); `TERM` and `COLORTERM` are set on top.
+    pub fn spawn(folder: &Path, cols: u16, rows: u16, env: &[(String, String)]) -> io::Result<Pty> {
+        let program = crate::restart::program_path()
+            .ok_or_else(|| io::Error::other("cannot tell which program runs"))?;
+        let shell = crate::envcap::login_shell().unwrap_or_else(|| "/bin/sh".to_owned());
+        let master = open_master()?;
+        set_size(master.as_fd(), cols, rows)?;
+        let name = rustix::pty::ptsname(&master, Vec::new())?;
+        let terminal = rustix::fs::open(
+            name.as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        // The command, and with it the terminal side's three fds, is dropped at the end of this statement: the
+        // shell then holds the only ones, so the master reads end of file once it and its children exit.
+        let child = Command::new(program)
+            .arg("pty-exec")
+            .arg("--folder")
+            .arg(folder)
+            .arg("--")
+            .arg(&shell)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .envs(TERM_ENV)
+            .stdin(Stdio::from(terminal.try_clone()?))
+            .stdout(Stdio::from(terminal.try_clone()?))
+            .stderr(Stdio::from(terminal))
+            .spawn()?;
+        // `pty-exec` calls `setsid`, so the shell leads its own process group. It is reaped through `waitpid` in
+        // `wait`, the same way as an adopted shell.
+        let pid = child.id();
+        Ok(Pty::adopted(master, pid, pid))
+    }
+
+    /// Takes over a shell a previous cove-host started, from the master it handed over across its `exec`.
+    pub fn adopt(master: OwnedFd, pid: u32, pgid: u32) -> io::Result<Pty> {
+        rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+        Ok(Pty::adopted(master, pid, pgid))
+    }
+
+    fn adopted(master: OwnedFd, pid: u32, pgid: u32) -> Pty {
+        Pty {
+            master: File::from(master),
+            pid,
+            pgid,
+            exit: Mutex::new(None),
+        }
+    }
+
+    /// The master side, for the restart hand-over.
+    #[must_use]
+    pub fn master(&self) -> BorrowedFd<'_> {
+        self.master.as_fd()
+    }
+
+    /// A reader of the shell's output on its own copy of the master.
+    pub fn reader(&self) -> io::Result<PtyReader> {
+        self.master.try_clone().map(PtyReader)
+    }
+
+    /// Types `bytes` into the terminal. Blocks while the terminal's input queue is full.
+    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        (&self.master).write_all(bytes)
+    }
+
+    /// Sets the window size; the kernel sends `SIGWINCH` to the foreground process group.
+    pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        set_size(self.master.as_fd(), cols, rows)
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[must_use]
+    pub fn pgid(&self) -> u32 {
+        self.pgid
+    }
+
+    /// The shell's exit code if it has exited (128 + the signal if a signal ended it), without blocking.
+    pub fn wait(&self) -> io::Result<Option<i32>> {
+        let mut exit = self.exit.lock().unwrap_or_else(PoisonError::into_inner);
+        if exit.is_none() {
+            let Some((_, status)) = rustix::process::waitpid(Some(pid(self.pid)?), WaitOptions::NOHANG)?
+            else {
+                return Ok(None);
+            };
+            *exit = status
+                .exit_status()
+                .or_else(|| status.terminating_signal().map(|s| s.saturating_add(128)));
+        }
+        Ok(*exit)
+    }
+
+    /// Hangs the shell up: `SIGHUP` to its process group now, `SIGKILL` to the group 3 s later. Returns at once.
+    pub fn hangup(&self) {
+        let group = match pid(self.pgid) {
+            Ok(group) => group,
+            Err(e) => return tracing::warn!("pty: no process group to hang up: {e}"),
+        };
+        // ESRCH: the group is already gone.
+        let _ = rustix::process::kill_process_group(group, Signal::HUP);
+        let killer = std::thread::Builder::new()
+            .name("pty-hangup".to_owned())
+            .spawn(move || {
+                std::thread::sleep(HANGUP_GRACE);
+                let _ = rustix::process::kill_process_group(group, Signal::KILL);
+            });
+        if let Err(e) = killer {
+            tracing::warn!("pty: cannot schedule SIGKILL for group {}: {e}", self.pgid);
+        }
+    }
+}
+
+/// `cove-host pty-exec`: runs with the new terminal as stdin, stdout and stderr; makes it the controlling terminal of
+/// a new session, enters `folder` and `exec`s `shell` as a login shell (argv0 `-<name>`). Returns only on failure.
+pub fn pty_exec(folder: &Path, shell: &Path) -> io::Error {
+    if let Err(e) = rustix::process::setsid() {
+        return io::Error::new(e.kind(), format!("setsid: {e}"));
+    }
+    if let Err(e) = rustix::process::ioctl_tiocsctty(rustix::stdio::stdin()) {
+        return io::Error::new(e.kind(), format!("TIOCSCTTY: {e}"));
+    }
+    if let Err(e) = std::env::set_current_dir(folder) {
+        return io::Error::new(e.kind(), format!("{}: {e}", folder.display()));
+    }
+    let name = shell.file_name().unwrap_or(shell.as_os_str());
+    let mut argv0 = std::ffi::OsString::from("-");
+    argv0.push(name);
+    let e = Command::new(shell).arg0(argv0).exec();
+    io::Error::new(e.kind(), format!("{}: {e}", shell.display()))
+}
+
+/// A new master, close-on-exec so no other program the host starts holds it.
+fn open_master() -> io::Result<OwnedFd> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    // posix_openpt takes no close-on-exec flag here; it is set right after.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+    let master = rustix::pty::openpt(flags)?;
+    rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+    rustix::pty::grantpt(&master)?;
+    rustix::pty::unlockpt(&master)?;
+    Ok(master)
+}
+
+fn set_size(master: BorrowedFd<'_>, cols: u16, rows: u16) -> io::Result<()> {
+    let size = Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    Ok(rustix::termios::tcsetwinsize(master, size)?)
+}
+
+fn pid(raw: u32) -> io::Result<Pid> {
+    i32::try_from(raw)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("not a pid: {raw}")))
+}

@@ -1,115 +1,143 @@
-# cove
+<p align="center">
+  <img src="docs/assets/halfcook-banner.png" alt="halfcook — the hard half, cooked. The rest is yours." width="100%">
+</p>
 
-A desktop chat client for Claude Code sessions that run on another Mac.
+<p align="center">
+  <b>The hardest half of an AI agent app, already cooked.</b><br>
+  Networking, connections, agent management and agent-to-agent messaging are done.<br>
+  The product on top is yours to cook, with your own AI.
+</p>
 
-- **cove-host** runs on the machine that has your code and the `claude` CLI (signed in). It keeps projects and sessions, drives `claude`, and joins your tailnet as its own node.
-- **cove** is the desktop app. It joins the same tailnet and talks to one or more hosts.
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-orange.svg"></a>
+  <img alt="Rust 1.99" src="https://img.shields.io/badge/rust-1.99-b7410e.svg?logo=rust">
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20iOS%20%7C%20Linux%20host%20%7C%20Windows%20host-555.svg">
+</p>
 
-Neither needs the Tailscale app: each embeds its own tailnet node.
+---
 
-For local development, see [building Cove and working on shadcn-rs](docs/builds.md).
+## Why half-cooked
 
-## Install the host
+"Half" here is not the easy half. It is the half that takes months, fails in ways a demo never shows, and is where vibe coding gives up.
 
-On the host machine (Apple silicon macOS):
+Opinionated apps and plugin systems never fit as well as software you shape yourself, and with an AI agent shaping it yourself is now cheap. Screens, flows and features are the part an AI cooks well. A connection that recovers on a lossy network, an agent process that outlives a daemon restart, two agents on different machines handing work to each other: an AI does not get those right by prompting, and neither do most humans on the first try.
+
+halfcook ships that half finished and leaves the rest as a working, readable app that you are expected to change. Fork it, open it in Claude Code, and cook the features you want.
+
+## The hard half, cooked
+
+**Network**
+- An embedded Tailscale node in every host and app: no Tailscale app, no open ports, no VPN setup.
+- A patched tailscale-rs: TCP tuned for lossy links, UDP that keeps running through connection resets on Windows, and no panic or permanent stop when the network drops.
+- Direct `wss://` routes behind your own TLS proxy, admitted by revocable tokens, for networks that block Tailscale.
+
+**Connections**
+- Keepalive, reconnect, and catch-up: reopen a session and it replays what you missed.
+- Sessions keep running on the host while every client is closed, asleep or offline.
+- One typed protocol shared by host, desktop and phone, so a change breaks at compile time, not in production.
+
+**Agent management**
+- A host daemon that drives the `claude` CLI per project and session, on macOS, Linux and Windows.
+- Agent processes survive a host restart: the daemon hands their open pipes to its new self and takes them over.
+- Several Claude accounts: each new process runs on the least busy one, and a rate-limited session resumes the same conversation on another.
+- In progress: a terminal per project, kept on the host and sent to clients as screen snapshots.
+
+**Agent communication**
+- Every session gets MCP tools to find, create, message, watch, wait on and interrupt sessions on any host.
+- Messages queue behind a running turn and arrive as prompts naming the sender; watch notices report finish, errors, questions and lost connections.
+
+**Client**
+- One Rust codebase for the macOS app and the iPhone app, on [shadcn-rs](https://github.com/nguyenvanduocit/shadcn-rs).
+
+| Crate | Role |
+|---|---|
+| [`cove-proto`](crates/cove-proto) | Wire protocol: messages and session addresses |
+| [`cove-net`](crates/cove-net) | Transport: embedded tailnet, WebSocket + JSON, direct links and tokens |
+| [`cove-host`](crates/cove-host) | Host daemon: projects, sessions, `claude` processes, accounts, MCP tools |
+| [`cove-term`](crates/cove-term) | Terminal screens and snapshots (in progress) |
+| [`cove`](crates/cove) | The app: the part you cook |
+
+The crates, binaries and paths carry the working name `cove`.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    subgraph you["Your devices"]
+        mac["cove app<br/>macOS"]
+        ios["cove app<br/>iPhone"]
+    end
+    subgraph box["Machine with your code"]
+        host["cove-host"]
+        claude["claude CLI<br/>sessions"]
+        mcp["MCP tools<br/>127.0.0.1:7444"]
+        host --> claude
+        claude --> mcp --> host
+    end
+    other["other cove-hosts"]
+    mac -- "tailnet or wss + token" --> host
+    ios -- "tailnet or wss + token" --> host
+    host <-- "tailnet" --> other
+```
+
+Sessions keep running on the host when the app is closed. Reopening a session replays what you missed.
+
+## Quick start
+
+Requirements: Rust (the pinned toolchain in `rust-toolchain.toml` installs itself), a signed-in `claude` CLI on the host, and a Tailscale account.
+
+**1. Start a host** on the machine that has your code:
 
 ```sh
 cargo build --release -p cove-host
 mkdir -p ~/cove-bin && cp target/release/cove-host ~/cove-bin/
-~/cove-bin/cove-host install     # LaunchAgent dev.cove.host, starts at login
-# On the Mac that runs the app, `cove-host install --no-tailnet` serves only that app ("This Mac").
+~/cove-bin/cove-host install     # starts at login
 ~/cove-bin/cove-host status      # prints a sign-in link the first time
 ```
 
-Open the sign-in link and approve the node `cove-host-<machine>`. Then, in the Tailscale admin console, open that machine's menu and choose **Disable key expiry**; otherwise the host leaves the tailnet when its key expires.
+Approve the node `cove-host-<machine>` from the link, then choose **Disable key expiry** for it in the Tailscale admin console.
 
-Signing in without a browser: `cove-host login --auth-key-file <file>` (or `-` to read the key from stdin). The key is never passed on the command line.
-
-To update a host built from this checkout, run `scripts/install-host.sh` (`COVE_HOST_BIN` names the installed path). It moves the new program over the old one as a new file: macOS kills every start of a program file overwritten in place.
-
-Other commands: `cove-host reload` (restart), `cove-host logout`, `cove-host doctor <project path>` (what `claude` sees there: MCP servers, login).
-
-State lives in `~/Library/Application Support/cove/host`; the log is `cove-host.log` there.
-
-### Linux host
-
-Build on the machine (`cargo build --release -p cove-host`), or cross-build from a Mac with `cargo zigbuild --release -p cove-host --target x86_64-unknown-linux-gnu.2.36` (pick the glibc version of the host), then copy the binary to `~/cove-bin`. `cove-host install` writes the systemd user service `cove-host.service` and starts it. It runs while you are logged in; `sudo loginctl enable-linger $USER` keeps it running without a login.
-
-Where there is no systemd user manager (a container), start `~/cove-bin/cove-host run` from the machine's own startup. The host needs direct access to Tailscale (`controlplane.tailscale.com`, `login.tailscale.com`, `derp*.tailscale.com` on TCP 443; UDP 3478 and 41641 for direct connections); it does not go through `http_proxy`/`https_proxy`.
-
-State lives in `$XDG_DATA_HOME/cove/host` (`~/.local/share/cove/host`). Without `SHELL` set, the host passes its own environment to `claude` instead of a login shell's.
-
-### Several Claude accounts
-
-By default `claude` uses the host's own login. To spread sessions over several accounts, create a token for each with `claude setup-token` and add it:
-
-```sh
-~/cove-bin/cove-host account add work --name "Work seat"   # paste the token, then Enter
-~/cove-bin/cove-host account list
-~/cove-bin/cove-host account remove work
-```
-
-Tokens are kept in `accounts.json` (mode 0600) in the state directory, and changes take effect at the next Claude start without a restart. Each new Claude process runs on the least busy account. When an account hits its rate limit, it rests until the reset time and the session's next prompt resumes the same conversation on another account. When an account's token is rejected, it stays unused until you add the account again with a new token.
-
-### Share an account pool
-
-Use an updated client and host on each participating Mac. Importing a seats export merges IDs and email labels into the host's private `pool.json` (0600). OAuth fields are ignored. Pending seats do not change the host's login. Authorize each account locally using the same ID on each machine.
-
-```sh
-cove-host account import seats.json
-cove-host account list
-cove-host account share my-team
-cove-host account share off  # leave the group
-```
-
-Sharing defaults to off. Set the same group on trusted hosts to share imported seat IDs and coordinate the load of accounts configured on multiple machines. A connected Cove client relays these updates every eight seconds. Emails and tokens stay on their original host. Group names select peers and do not authenticate clients. Only enable sharing if all clients with access to the host are trusted.
-
-In **Settings → Hosts**, select **Manage** beside a machine. Its page shows the connection, platform, project count, session count and Account Pool. Search by email or seat ID, then select **Set up**. On This Mac, paste a Claude Code setup token in the masked field and select **Save on this Mac**. The app uses the installed `~/.cargo/bin/cove-host` CLI. On other hosts, copy the displayed command to Terminal (macOS) or PowerShell (Windows) on the target machine and enter the token at its hidden prompt. These commands assume the remote host was installed in `~/cove-bin`. If you need a new token, run `claude setup-token` on that machine.
-
-“Configured” means the host has a local entry. Claude checks authorization when it launches. Tokens stay on the machine where they were entered.
-
-The chat header shows the assigned seat during a turn and the last seat afterward. Existing history without a recorded seat shows “Not recorded”. The host uses the Rust SDK’s multi-account manager to register local accounts and disable rejected credentials. Streaming turns still use the session API for attachments and permission requests. The host never automatically resends a failed prompt.
-
-Account Pool displays configured and pending counts including pending IDs from connected peers. Remote entries are temporary. The CLI lists local entries only. Scheduling is best effort. Concurrent launches may pick the same account, and the latest client update replaces previous load estimates. Hosts discard estimates after 30 seconds without an update.
-
-## Run the app
+**2. Run the app:**
 
 ```sh
 cargo run --release -p cove
 ```
 
-The first start shows a sign-in screen for the app's own node; approve it the same way. Then **+ host** with the host's node name (e.g. `cove-host-mac-mini`), **+ project** (type or browse a folder on the host), and **+ session**.
+Approve the app's own node the same way. Then **+ host** with the host's node name (e.g. `cove-host-mac-mini`), **+ project** (type or browse a folder on the host), and **+ session**.
 
-Sessions keep running on the host when the app is closed. Reopening a session replays what you missed.
+No tailnet? Run the host with `--direct` behind a TLS proxy and connect with a token link: see [direct connections](docs/host.md#direct-connections-no-tailnet).
 
-## Agents talking to each other
+## Start cooking
 
-Every session runs with the `cove` MCP tools, so a Claude session can find and reach sessions on any cove host, with or without the app open:
+Open the repository in Claude Code. [`AGENTS.md`](AGENTS.md) tells the agent how to build, test, drive the running app through devtools, and research how other agent clients solved the same problem.
 
-| Tool | Does |
+- **Cook freely** in `crates/cove`: views, layout, flows, commands. That is the dish.
+- **Change with care** in `cove-proto`, `cove-net`, `cove-host` and `cove-term`: the foundation, shared by every client and host you run.
+
+```sh
+scripts/install-app.sh dev        # install a dev build next to the app you are using
+scripts/install-host.sh           # update the installed host safely
+scripts/install-ios.sh            # build and install on a paired iPhone
+```
+
+## Documentation
+
+| Topic | |
 |---|---|
-| `whoami` | your own address, host, project and title |
-| `hosts` | this host and the other cove hosts on the tailnet, with whether each answers |
-| `query_projects`, `query_sessions` | projects and sessions of every host at once, with filters (host, project, status, archived, text), sort, order and pages; hosts that do not answer are named in `failed_hosts` |
-| `create_project`, `delete_project` | add or remove a project on a host |
-| `create_session`, `rename_session`, `archive_session`, `unarchive_session`, `delete_session` | manage a session on any host |
-| `send` | a message to a session; it arrives as a prompt starting with `From: <host>/<session>`, at once if that session is idle, after its current turn otherwise. With `watch`, the sender gets notices until that session has nothing left running |
-| `watch`, `unwatch` | get notices about a session until `unwatch` |
-| `status`, `wait` | a session's status, or block until it changes (default: until it is no longer running) |
-| `result`, `transcript` | the last turn's text, or recent turns |
-| `interrupt` | stop a session's turn (its queued prompts, including messages others sent it, are dropped) |
-
-A session's address is `<host>/<session>`; `whoami` and `query_sessions` show it. `send` returns only that the message was accepted. Read the other session, wait for it, let it send you something, or watch it. A notice arrives as a prompt `From: <your host>` and names the session: it finished (with its last turn's text and errors), ended with an error such as `auth expired` or `rate limited`, waits for an answer, or stopped. A notice also comes when the connection to its host drops and when it comes back. The watch runs on the watcher's host, so a lost connection is still reported. A session reports idle only once its queued prompts and account resends are done, so a notice never comes between two turns.
-
-Hosts find each other on the tailnet (nodes named `cove-host-…`) and talk directly. The host serves the tools on `127.0.0.1:7444`. Any MCP client on that machine can use them too: `claude mcp add --transport http cove http://127.0.0.1:7444/mcp`. Messages it sends say `From: <host>`; it cannot receive messages or notices, so it uses `wait`.
-
-Trust: any device of your tailnet can already drive a host, and any program on a host's machine can use its endpoint and send as any of its sessions. There are no roles or limits on who messages whom. Update every host together: an older host refuses `send`.
+| [Running a host](docs/host.md) | macOS, Linux, Windows, updating, direct connections, several Claude accounts, shared account pools |
+| [Agents talking to each other](docs/agent-tools.md) | The MCP tools every session gets: find, message, watch and wait on sessions across hosts |
+| [Development builds](docs/builds.md) | Build profiles, local shadcn-rs changes, build measurements |
+| [Agent guide](AGENTS.md) | Task board, work order, peer research, builds, UI changes |
 
 ## Known limits
 
-- After the host restarts, the app needs about 2–3 minutes to reach it again. tailscale-rs does not start a new WireGuard handshake when a peer stops answering; it waits for the old session to expire. Meanwhile the host shows "connecting…" and prompts are refused with "not delivered — Retry".
+- After the host restarts, the app needs about 2–3 minutes to reach it again over the tailnet. tailscale-rs does not start a new WireGuard handshake when a peer stops answering; it waits for the old session to expire. Meanwhile the host shows "connecting…" and prompts are refused with "not delivered — Retry".
 - Images can be pasted (⌘V), not dropped onto the window.
 
 ## Development
 
 `COVE_HOST_SOCKET=/tmp/cove-dev-host/cove.sock cargo run -p cove` connects the app straight to a local host started with `cove-host --state-dir /tmp/cove-dev-host run --no-tailnet`, with no tailnet.
+
+## License
+
+[MIT](LICENSE) © nguyenvanduocit

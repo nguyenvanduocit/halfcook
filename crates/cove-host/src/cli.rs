@@ -87,6 +87,15 @@ enum Cmd {
     /// Take Cove problem reports (the `self_improve` tool) as new sessions in the project at PATH; `off` stops.
     /// With no argument, prints the project reports go to.
     SelfImprove { path: Option<String> },
+    /// Started by the host inside a new PTY: makes it the controlling terminal and `exec`s the login shell.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    PtyExec {
+        #[arg(long)]
+        folder: PathBuf,
+        #[arg(last = true, required = true)]
+        shell: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -178,7 +187,16 @@ pub async fn main() -> ExitCode {
             idle_minutes,
             direct,
             log_file,
-        } => run(&state, no_tailnet, idle_minutes, direct, log_file.as_deref()).await,
+        } => {
+            run(
+                &state,
+                no_tailnet,
+                idle_minutes,
+                direct,
+                log_file.as_deref(),
+            )
+            .await
+        }
         Cmd::Status => status(&state).await,
         Cmd::Login { auth_key_file } => login(&state, auth_key_file.as_deref()).await,
         Cmd::Logout => node_call(&state, Request::NodeLogout)
@@ -203,6 +221,8 @@ pub async fn main() -> ExitCode {
         Cmd::Account(cmd) => account(&state, cmd),
         Cmd::SelfImprove { path } => self_improve(&state, path.as_deref()),
         Cmd::Token(cmd) => token(&state, cmd),
+        #[cfg(unix)]
+        Cmd::PtyExec { folder, shell } => Err(crate::terminal::pty_exec(&folder, &shell).to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -305,14 +325,19 @@ async fn serve(
 fn token(state: &Path, cmd: TokenCmd) -> Result<(), String> {
     let path = cove_net::tokens_file(state);
     let mut tokens = Tokens::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let save = |t: &Tokens| t.save(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let save = |t: &Tokens| {
+        t.save(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
     match cmd {
         TokenCmd::Add { name, url } => {
             let token = tokens.issue(&name);
             let link = DirectRoute::new(&url, &token).map_err(|e| e.to_string())?;
             save(&tokens)?;
             println!("{link}");
-            eprintln!("Paste this link into cove (Settings → Connect with a link). It is a password: share it only with {name}.");
+            eprintln!(
+                "Paste this link into cove (Settings → Connect with a link). It is a password: share it only with {name}."
+            );
         }
         TokenCmd::List => tokens.names().for_each(|n| println!("{n}")),
         TokenCmd::Remove { name } => {
@@ -332,13 +357,18 @@ fn token(state: &Path, cmd: TokenCmd) -> Result<(), String> {
 async fn reload(state: &Path, fresh: bool) -> Result<(), String> {
     let asked = match connect(state).await {
         Ok(control) => control
-            .call(Request::RestartHost { notify: None, fresh })
+            .call(Request::RestartHost {
+                notify: None,
+                fresh,
+            })
             .await
             .map_err(|e| e.to_string()),
         Err(e) => Err(e),
     };
     if let Err(e) = asked {
-        eprintln!("cove-host: {e}; restarting it through the service manager, which stops its Claude processes");
+        eprintln!(
+            "cove-host: {e}; restarting it through the service manager, which stops its Claude processes"
+        );
         return autostart::reload()
             .map(|()| println!("restarted cove-host"))
             .map_err(|e| e.to_string());
@@ -353,7 +383,11 @@ async fn reload(state: &Path, fresh: bool) -> Result<(), String> {
         } else if went {
             println!(
                 "restarted cove-host{}",
-                if fresh { "" } else { "; Claude processes kept running" }
+                if fresh {
+                    ""
+                } else {
+                    "; Claude processes kept running"
+                }
             );
             return Ok(());
         }

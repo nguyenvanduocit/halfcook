@@ -60,8 +60,6 @@ pub(crate) struct SideTabs {
     /// The view of a session without one of its own: the last fixed view chosen, `None` after the panel closed.
     fallback: Option<SideTab>,
     agents: BTreeMap<SessionKey, Vec<String>>,
-    /// The forks and side chats on each session's bar, in the order they were opened.
-    children: BTreeMap<SessionKey, Vec<SessionId>>,
 }
 
 impl Default for SideTabs {
@@ -71,7 +69,6 @@ impl Default for SideTabs {
             views: BTreeMap::new(),
             fallback: Some(SideTab::Details),
             agents: BTreeMap::new(),
-            children: BTreeMap::new(),
         }
     }
 }
@@ -92,13 +89,6 @@ impl SideTabs {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The forks and side chats on `session`'s bar, in the order they were opened.
-    pub(crate) fn children(&self, session: Option<&SessionKey>) -> &[SessionId] {
-        session
-            .and_then(|k| self.children.get(k))
-            .map_or(&[], Vec::as_slice)
-    }
-
     /// Shows `view` (`None`: closes the panel) in `session`; a fixed view or a closed panel also becomes what a
     /// session without a view of its own shows.
     fn set(&mut self, session: Option<&SessionKey>, view: Option<SideTab>) {
@@ -115,20 +105,11 @@ impl SideTabs {
 
     /// Opens the panel on `tab` in `session`, adding an agent to the session's bar unless it is there already.
     pub(crate) fn open(&mut self, session: Option<&SessionKey>, tab: SideTab) {
-        match (session, &tab) {
-            (Some(k), SideTab::Agent(id)) => {
-                let agents = self.agents.entry(k.clone()).or_default();
-                if !agents.contains(id) {
-                    agents.push(id.clone());
-                }
+        if let (Some(k), SideTab::Agent(id)) = (session, &tab) {
+            let agents = self.agents.entry(k.clone()).or_default();
+            if !agents.contains(id) {
+                agents.push(id.clone());
             }
-            (Some(k), SideTab::Child(id)) => {
-                let children = self.children.entry(k.clone()).or_default();
-                if !children.contains(id) {
-                    children.push(id.clone());
-                }
-            }
-            _ => {}
         }
         self.set(session, Some(tab));
     }
@@ -152,11 +133,8 @@ impl SideTabs {
         }
     }
 
-    /// Takes the fork or side chat `id` off `session`'s bar, closing the panel if it showed it.
-    pub(crate) fn remove_child(&mut self, session: Option<&SessionKey>, id: &SessionId) {
-        if let Some(children) = session.and_then(|k| self.children.get_mut(k)) {
-            children.retain(|c| c != id);
-        }
+    /// Closes the panel in `session` if it shows fork or side chat `id`: it left the session's bar.
+    pub(crate) fn child_gone(&mut self, session: Option<&SessionKey>, id: &SessionId) {
         if matches!(self.shown(session), Some(SideTab::Child(c)) if c == id) {
             self.set(session, None);
         }
@@ -164,7 +142,7 @@ impl SideTabs {
 }
 
 /// `pane`'s session's children (forks and side chats) as its host lists them, oldest first. Tracks `hosts`.
-fn children_of(s: State, pane: Pane) -> Vec<SessionInfo> {
+pub(crate) fn children_of(s: State, pane: Pane) -> Vec<SessionInfo> {
     let Some((host, parent)) = pane.open.get() else {
         return Vec::new();
     };
@@ -184,7 +162,9 @@ fn children_of(s: State, pane: Pane) -> Vec<SessionInfo> {
 /// Child session `id` of `pane`'s host, as its host lists it. Tracks `hosts`.
 pub(crate) fn child_info(s: State, pane: Pane, id: &SessionId) -> Option<SessionInfo> {
     let (host, _) = pane.open.get()?;
-    s.hosts.with(|hs| find_session(hs, &host, id)).map(|(x, _)| x)
+    s.hosts
+        .with(|hs| find_session(hs, &host, id))
+        .map(|(x, _)| x)
 }
 
 /// The icon a child of `kind` shows on the bar.
@@ -233,10 +213,8 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                         .iter()
                         .map(|id| (id.clone(), agent_pane::running_task(pane, id).is_some()))
                         .collect();
-                    let children: Vec<(SessionId, Icon, bool)> = s
-                        .children(session.as_ref())
-                        .iter()
-                        .filter_map(|id| child_info(st, pane, id))
+                    let children: Vec<(SessionId, Icon, bool)> = children_of(st, pane)
+                        .into_iter()
                         .map(|x| {
                             let kind = x.parent.as_ref().map(|p| p.kind);
                             (x.id, child_icon(kind), x.status == SessionStatus::Running)
@@ -268,11 +246,21 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                         let tip = {
                             let id = id.clone();
                             text_bound(move || {
-                                child_info(st, pane, &id).map(|x| x.title).unwrap_or_default()
+                                child_info(st, pane, &id)
+                                    .map(|x| x.title)
+                                    .unwrap_or_default()
                             })
                             .max_width(260.0)
                         };
-                        rail_icon(pane, tab.clone(), *ic, "side-child", on(&tab), *running, tip)
+                        rail_icon(
+                            pane,
+                            tab.clone(),
+                            *ic,
+                            "side-child",
+                            on(&tab),
+                            *running,
+                            tip,
+                        )
                     }))
                     .children(agents.iter().map(|(id, running)| {
                         let tab = SideTab::Agent(id.clone());
@@ -297,10 +285,8 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
         .into_element()
 }
 
-/// The bar's + button: starts a side chat or a fork of the session from its latest point, or reopens one of its
-/// children that is not on the bar.
+/// The bar's + button: starts a side chat or a fork of the session from its latest point.
 fn new_child_menu(app: App, pane: Pane) -> Element {
-    let st = app.s;
     let (side_app, fork_app) = (app.clone(), app);
     dropdown_menu()
         .child(dropdown_menu_trigger(
@@ -314,7 +300,11 @@ fn new_child_menu(app: App, pane: Pane) -> Element {
                 .justify_content(Justify::Center)
                 .cursor(Cursor::Pointer)
                 .aria_label("New side chat or fork")
-                .child(icon(Icon::Plus).size(16.0).text_color(theme().muted_foreground)),
+                .child(
+                    icon(Icon::Plus)
+                        .size(16.0)
+                        .text_color(theme().muted_foreground),
+                ),
         ))
         .child(
             dropdown_menu_content()
@@ -327,37 +317,9 @@ fn new_child_menu(app: App, pane: Pane) -> Element {
                     dropdown_menu_item("New fork", MenuItem::default())
                         .on_select(move |_| new_child(&fork_app, pane, ChildKind::Fork, None))
                         .child("New fork"),
-                )
-                .child(dynamic_view(
-                    move || {
-                        let session = pane.open.get();
-                        let on_bar = pane.side.with(|s| s.children(session.as_ref()).to_vec());
-                        children_of(st, pane)
-                            .into_iter()
-                            .filter(|x| !on_bar.contains(&x.id))
-                            .map(|x| (x.id, x.title))
-                            .collect::<Vec<_>>()
-                    },
-                    move |closed: &Vec<(SessionId, String)>| {
-                        column(0.0)
-                            .children(closed.iter().map(|(id, title)| {
-                                let id = id.clone();
-                                dropdown_menu_item(title.as_str(), MenuItem::default())
-                                    .on_select(move |_| open_child(pane, id.clone()))
-                                    .child(title.clone())
-                            }))
-                            .into_element()
-                    },
-                )),
+                ),
         )
         .into_element()
-}
-
-/// Opens fork or side chat `id` of the open session in the panel, adding it to the session's bar.
-pub(crate) fn open_child(pane: Pane, id: SessionId) {
-    let session = pane.open.get_untracked();
-    pane.side
-        .update(|s| s.open(session.as_ref(), SideTab::Child(id)));
 }
 
 /// One icon of the bar, highlighted while the panel shows its view; a click opens or closes it.
@@ -451,7 +413,9 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
                 _ => None,
             },
             move |tab: &Option<SideTab>| match tab {
-                Some(SideTab::Child(id)) => crate::child_pane::heading_actions(&heading_app, pane, id),
+                Some(SideTab::Child(id)) => {
+                    crate::child_pane::heading_actions(&heading_app, pane, id)
+                }
                 Some(SideTab::Agent(id)) => {
                     let id = id.clone();
                     tooltip(
@@ -475,7 +439,8 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
                         .child(icon(Icon::X).size(14.0))
                         .on_click(move |_| {
                             let session = pane.open.get_untracked();
-                            pane.side.update(|s| s.toggle(session.as_ref(), file.clone()));
+                            pane.side
+                                .update(|s| s.toggle(session.as_ref(), file.clone()));
                         })
                         .into_element()
                 }
@@ -507,7 +472,9 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
                         Some(SideTab::Context) => {
                             scrolled(crate::context_tab::context_tab(app.clone(), pane))
                         }
-                        Some(SideTab::Tasks) => scrolled(crate::tasks_tab::tasks_tab(app.clone(), pane)),
+                        Some(SideTab::Tasks) => {
+                            scrolled(crate::tasks_tab::tasks_tab(app.clone(), pane))
+                        }
                         Some(SideTab::Processes) => {
                             scrolled(crate::processes_tab::processes_tab(app.clone(), pane))
                         }

@@ -131,9 +131,7 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             })
             .into_element()
         }
-        Item::Assistant { markdown: md } => div()
-            .child(reply_markdown(cx, md))
-            .into_element(),
+        Item::Assistant { markdown: md } => div().child(reply_markdown(cx, md)).into_element(),
         Item::Thinking { text: body } => {
             thought(cx, &format!("thinking/{key}"), body, false, false)
         }
@@ -195,6 +193,7 @@ fn item_body(cx: &Cx, key: &str, item: &Item) -> Element {
             .italic(true)
             .text_color(t.muted_foreground)
             .into_element(),
+        Item::ForkPoint { .. } => Element::Empty,
     }
 }
 

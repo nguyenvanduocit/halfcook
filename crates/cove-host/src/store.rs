@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cove_proto::{
-    ChildKind, Effort, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo, SessionStatus, TitleSource,
+    ChildKind, Effort, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo,
+    SessionStatus, TitleSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -212,12 +213,12 @@ impl Store {
         mode: PermissionMode,
         model: Option<String>,
         effort: Option<Effort>,
-        parent: Option<Parent>,
-        fork: Option<ForkStart>,
+        child: Option<(Parent, ForkStart)>,
     ) -> Result<SessionRecord, StoreError> {
         if !self.state.projects.contains_key(project) {
             return Err(StoreError::NotFound(format!("project {project}")));
         }
+        let (parent, fork) = child.unzip();
         let untitled = match parent.as_ref().map(|p| p.kind) {
             None => "New session",
             Some(ChildKind::Fork) => "Fork",
@@ -439,7 +440,7 @@ mod tests {
                 .create_project("w", work.path().to_str().unwrap(), false)
                 .unwrap();
             let auto = s
-                .create_session(&p.id, None, PermissionMode::Default, None, None, None, None)
+                .create_session(&p.id, None, PermissionMode::Default, None, None, None)
                 .unwrap();
             assert_eq!(
                 (auto.info.title.as_str(), auto.info.title_source),
@@ -450,7 +451,6 @@ mod tests {
                     &p.id,
                     Some("mine".into()),
                     PermissionMode::Default,
-                    None,
                     None,
                     None,
                     None,

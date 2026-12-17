@@ -5,14 +5,16 @@ use std::rc::Rc;
 use cove_proto::{Request, SessionStatus};
 use gui::component::{dynamic_view, each, show};
 use gui::prelude::*;
-use gui::{Callback, Computed, Div, Element, Icon, Signal, div, icon, text, text_bound};
+use gui::{
+    Callback, Computed, Div, Element, Icon, Key, KeyEvent, Signal, div, icon, text, text_bound,
+};
 use shadcn::{ButtonSize, ButtonVariant, Toast, ToastKind, button, spinner, theme, toast};
 
 use crate::agent_pane::is_forward;
 use crate::app::{
-    App, HostView, Pane, Sending, State, Undelivered, column, default_host, fail, find_session, load_older,
-    new_project, new_session, now_unix, open_mode, row, send, send_open, set_open_mode,
-    status_color, title_row_height,
+    App, HostView, Pane, Sending, State, Undelivered, column, default_host, fail, find_session,
+    load_older, new_child, new_project, new_session, now_unix, open_mode, row, send, send_open,
+    set_open_mode, status_color, title_row_height,
 };
 use crate::attach_files;
 use crate::attach_images::{self, Attached};
@@ -33,9 +35,19 @@ use crate::view::Item;
 /// bar's icons on the window's edge while a session is open.
 pub(crate) fn page(app: App) -> Element {
     let (s, pane) = (app.s, app.s.pane);
+    let key_app = app.clone();
     row(0.0)
         .named("page")
         .position(Position::Relative)
+        .on_key_down(move |e: &KeyEvent| {
+            // ⌘; starts a side chat of the open session from its latest point.
+            let side_chat =
+                e.modifiers.primary() && matches!(&e.key, Key::Character(c) if c == ";");
+            if side_chat && pane.open.with_untracked(Option::is_some) {
+                new_child(&key_app, pane, cove_proto::ChildKind::SideChat, None);
+            }
+            side_chat
+        })
         .size(pct(100.0))
         .align_items(Align::Stretch)
         .child(
@@ -43,8 +55,8 @@ pub(crate) fn page(app: App) -> Element {
                 .flex_grow(1.0)
                 .min_width(0.0)
                 .height(pct(100.0))
-                .child(dynamic_view(
-                    move || pane.open.with(Option::is_some),
+                .child(dynamic_view(move || pane.open.with(Option::is_some), {
+                    let app = app.clone();
                     move |open| {
                         if *open {
                             conversation(app.clone(), pane)
@@ -60,16 +72,13 @@ pub(crate) fn page(app: App) -> Element {
                                 )
                                 .into_element()
                         }
-                    },
-                )),
+                    }
+                })),
         )
-        .child(show(
-            move || pane.open.with(Option::is_some),
-            {
-                let app = app.clone();
-                move || rail(app.clone(), pane)
-            },
-        ))
+        .child(show(move || pane.open.with(Option::is_some), {
+            let app = app.clone();
+            move || rail(app.clone(), pane)
+        }))
         .child(show(
             move || {
                 pane.open.with(|o| {
@@ -365,8 +374,13 @@ pub(crate) fn chat_props(app: App, pane: Pane) -> ChatProps {
         app.clone(),
         app.clone(),
     );
-    let (side_app, older_app, banner_app, settings_app) =
-        (app.clone(), app.clone(), app.clone(), app.clone());
+    let (side_app, older_app, banner_app, settings_app, fork_app) = (
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        app.clone(),
+    );
     let send = move |text: String| {
         let text = text.trim().to_owned();
         let images: Vec<_> = pane
@@ -452,6 +466,9 @@ pub(crate) fn chat_props(app: App, pane: Pane) -> ChatProps {
         send: Rc::new(send),
         stop: Rc::new(move || send_open(&stop_app, pane, |session| Request::Interrupt { session })),
         retry: Some(Rc::new(retry)),
+        fork: Some(Rc::new(move |at, kind| {
+            new_child(&fork_app, pane, kind, Some(at))
+        })),
     };
     let modes: Vec<(String, String)> = present::MODES
         .iter()
@@ -512,14 +529,17 @@ pub(crate) fn chat_props(app: App, pane: Pane) -> ChatProps {
         turns: Rc::new(turns),
         busy: Rc::new(running),
         sending: Rc::new(move || {
-            outgoing(st, pane, |text| (!is_forward(text)).then(|| text.to_owned()))
+            outgoing(st, pane, |text| {
+                (!is_forward(text)).then(|| text.to_owned())
+            })
         }),
         stopping: Rc::new(move || {
             pane.open.with(|o| {
                 o.as_ref().is_some_and(|(_, open)| {
-                    crate::app::waiting_for(st, |r| {
-                        matches!(r, Request::Interrupt { session } if session == open)
-                    })
+                    crate::app::waiting_for(
+                        st,
+                        |r| matches!(r, Request::Interrupt { session } if session == open),
+                    )
                 })
             })
         }),

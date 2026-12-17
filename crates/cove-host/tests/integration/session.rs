@@ -141,7 +141,6 @@ impl Fixture {
                 None,
                 None,
                 None,
-                None,
             )
             .unwrap();
         store
@@ -493,7 +492,12 @@ async fn restart_resolves_the_requests_its_log_left_open() {
     assert_eq!(s.status().await.unwrap(), (SessionStatus::Stopped, false));
     let logged = EventLog::open(f.state.path(), &id).unwrap();
     assert!(logged.open_requests().is_empty());
-    let kinds: Vec<EventKind> = logged.read_from(1).unwrap().into_iter().map(|e| e.kind).collect();
+    let kinds: Vec<EventKind> = logged
+        .read_from(1)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
     assert!(
         kinds.iter().any(|k| matches!(k, EventKind::RequestResolved { request_id, by } if request_id.0 == "asked" && by == "stopped")),
         "{kinds:?}"

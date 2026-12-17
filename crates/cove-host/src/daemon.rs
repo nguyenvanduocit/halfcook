@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use cove_net::{AuthState, Caller, Endpoint, Handler, NetError, Node, ServerHandle, serve};
 use cove_proto::{
-    AttachFrom, ChildKind, ControlPush, ErrorCode, EventKind, HostInfo, NodeAuth, NodeState, Parent,
-    PermissionMode, Request, Response,
-    SessionEvent, SessionId, SessionProcesses, SessionStatus, TitleSource,
+    AttachFrom, ChildKind, ControlPush, ErrorCode, EventKind, HostInfo, NodeAuth, NodeState,
+    Parent, PermissionMode, Request, Response, SessionEvent, SessionId, SessionProcesses,
+    SessionStatus, TitleSource,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -296,13 +296,22 @@ fn hand_over(state_dir: &Path, survivors: Vec<(SessionId, Survivor)>) -> std::io
     let mut saved = Vec::with_capacity(survivors.len());
     let mut fds = Vec::with_capacity(survivors.len());
     for (id, survivor) in survivors {
-        saved.push(SavedSession { id, saved: survivor.saved });
+        saved.push(SavedSession {
+            id,
+            saved: survivor.saved,
+        });
         fds.push(survivor.fds);
     }
     let path = survivors_path(state_dir);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
-    let borrowed: Vec<_> = fds.iter().flat_map(|f| f.iter().map(|fd| fd.as_fd())).collect();
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec(&saved).map_err(std::io::Error::other)?,
+    )?;
+    let borrowed: Vec<_> = fds
+        .iter()
+        .flat_map(|f| f.iter().map(|fd| fd.as_fd()))
+        .collect();
     if let Err(e) = crate::handover::give(&borrowed) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -339,14 +348,24 @@ fn take_survivors(state_dir: &Path) -> HashMap<SessionId, Survivor> {
         }
     };
     if fds.len() != saved.len() * 3 {
-        tracing::error!(fds = fds.len(), sessions = saved.len(), "the handed-over files do not match the sessions");
+        tracing::error!(
+            fds = fds.len(),
+            sessions = saved.len(),
+            "the handed-over files do not match the sessions"
+        );
         return HashMap::new();
     }
     let mut fds = fds.into_iter();
     let mut out = HashMap::new();
     for s in saved {
         if let (Some(stdin), Some(stdout), Some(stderr)) = (fds.next(), fds.next(), fds.next()) {
-            out.insert(s.id, Survivor { saved: s.saved, fds: [stdin, stdout, stderr] });
+            out.insert(
+                s.id,
+                Survivor {
+                    saved: s.saved,
+                    fds: [stdin, stdout, stderr],
+                },
+            );
         }
     }
     out
@@ -839,7 +858,7 @@ impl Daemon {
                 let record = self
                     .ctx
                     .store()
-                    .create_session(&project, title, mode, model, effort, None, None)
+                    .create_session(&project, title, mode, model, effort, None)
                     .map_err(|e| store_error(&e))?;
                 let log = EventLog::open(&self.state_dir, &record.info.id)
                     .map_err(|e| store_error(&e))?;
@@ -859,11 +878,12 @@ impl Daemon {
                 parent: Some(child),
                 ..
             } => {
-                let parent = self
-                    .ctx
-                    .store()
-                    .session(&child.session)
-                    .ok_or_else(|| error(ErrorCode::NotFound, format!("session {} not found", child.session)))?;
+                let parent = self.ctx.store().session(&child.session).ok_or_else(|| {
+                    error(
+                        ErrorCode::NotFound,
+                        format!("session {} not found", child.session),
+                    )
+                })?;
                 let Some(claude_session) = parent.claude_session_id.clone() else {
                     return Err(error(
                         ErrorCode::Forbidden,
@@ -884,7 +904,11 @@ impl Daemon {
                     kind: child.kind,
                 };
                 // A child left on the default mode runs in its parent's.
-                let mode = if mode == PermissionMode::Default { parent.info.mode } else { mode };
+                let mode = if mode == PermissionMode::Default {
+                    parent.info.mode
+                } else {
+                    mode
+                };
                 let record = self
                     .ctx
                     .store()
@@ -894,8 +918,7 @@ impl Daemon {
                         mode,
                         model.or(parent.info.model),
                         effort.or(parent.info.effort),
-                        Some(link.clone()),
-                        Some(point.start),
+                        Some((link.clone(), point.start)),
                     )
                     .map_err(|e| store_error(&e))?;
                 let mut log = EventLog::open(&self.state_dir, &record.info.id)
@@ -967,13 +990,19 @@ impl Daemon {
                 Response::Ok
             }
             Request::MoveToSidebar { session } => {
-                let record = self
-                    .ctx
-                    .store()
-                    .session(&session)
-                    .ok_or_else(|| error(ErrorCode::NotFound, format!("session {session} not found")))?;
-                let Some(parent) = record.info.parent.clone().filter(|p| p.kind == ChildKind::Fork) else {
-                    return Err(error(ErrorCode::Forbidden, "only a fork can move to the sidebar"));
+                let record = self.ctx.store().session(&session).ok_or_else(|| {
+                    error(ErrorCode::NotFound, format!("session {session} not found"))
+                })?;
+                let Some(parent) = record
+                    .info
+                    .parent
+                    .clone()
+                    .filter(|p| p.kind == ChildKind::Fork)
+                else {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "only a fork can move to the sidebar",
+                    ));
                 };
                 let record_project = record.info.project_id.clone();
                 if record.info.status == SessionStatus::Running {
@@ -1000,9 +1029,12 @@ impl Daemon {
                 });
                 let record = self.ctx.store().session(&session);
                 if let Some(record) = record {
-                    let log = EventLog::open(&self.state_dir, &session).map_err(|e| store_error(&e))?;
-                    self.sessions()
-                        .insert(session.clone(), SessionHandle::spawn(self.ctx.clone(), record, log, None));
+                    let log =
+                        EventLog::open(&self.state_dir, &session).map_err(|e| store_error(&e))?;
+                    self.sessions().insert(
+                        session.clone(),
+                        SessionHandle::spawn(self.ctx.clone(), record, log, None),
+                    );
                 }
                 moved.map_err(|e| store_error(&e))?;
                 self.push(ControlPush::SessionsChanged {

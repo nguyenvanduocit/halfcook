@@ -25,19 +25,20 @@ pub fn fork_point(
     claude_session: &str,
 ) -> Result<ForkPoint, StoreError> {
     let events = read_complete(&log_path(state_dir, parent))?;
-    let markers = events.iter().filter_map(|e| match &e.kind {
+    let mut markers = events.iter().filter_map(|e| match &e.kind {
         EventKind::ClaudeMessage {
             uuid,
             claude_session,
         } => Some((e.seq, uuid, claude_session)),
         _ => None,
     });
-    let marker = match at {
-        Some(at) => Some(markers.filter(|(seq, ..)| *seq == at).last().ok_or_else(|| {
-            StoreError::NotFound(format!("fork point {at} in session {parent}"))
-        })?),
-        None => markers.last(),
-    };
+    let marker =
+        match at {
+            Some(at) => Some(markers.rfind(|(seq, ..)| *seq == at).ok_or_else(|| {
+                StoreError::NotFound(format!("fork point {at} in session {parent}"))
+            })?),
+            None => markers.next_back(),
+        };
     Ok(match marker {
         Some((seq, uuid, session)) => ForkPoint {
             at: seq,
@@ -76,7 +77,10 @@ pub fn take_parent_history(
         out.extend(serde_json::to_vec(&ev)?);
         out.push(b'\n');
     }
-    copy_missing(&session_dir(state_dir, parent), &session_dir(state_dir, child))?;
+    copy_missing(
+        &session_dir(state_dir, parent),
+        &session_dir(state_dir, child),
+    )?;
     let path = log_path(state_dir, child);
     let tmp = path.with_extension("jsonl.tmp");
     std::fs::write(&tmp, out)?;

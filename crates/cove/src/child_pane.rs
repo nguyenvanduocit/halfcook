@@ -28,29 +28,35 @@ pub(crate) fn child_pane(app: App, pane: Pane, id: SessionId) -> Element {
     props.header = Rc::clone(&none);
     props.side_panel = none;
     props.side = Rc::new(|| Side::Closed);
+    // A child's own children are not offered: they would belong to no session on screen.
+    props.actions.fork = None;
     props.empty_title = "Nothing asked yet".to_owned();
-    props.empty_description = "It knows this session's conversation up to where it started.".to_owned();
+    props.empty_description =
+        "It knows this session's conversation up to where it started.".to_owned();
     chat::chat(props)
 }
 
-/// The child's buttons in the panel's top row: "Move to sidebar" on a fork, and the X that takes it off the bar.
+/// The child's buttons in the panel's top row: "Move to sidebar" on a fork, and Delete.
 pub(crate) fn heading_actions(app: &App, pane: Pane, id: &SessionId) -> Element {
     let st = app.s;
     let fork = child_info(st, pane, id)
         .and_then(|x| x.parent)
         .is_some_and(|p| p.kind == ChildKind::Fork);
     let close = {
-        let id = id.clone();
+        let (app, id) = (app.clone(), id.clone());
         tooltip(
             button(ButtonVariant::Ghost, ButtonSize::IconSm)
-                .named("side-remove-child")
-                .aria_label("Remove from the bar")
-                .child(icon(Icon::X).size(14.0))
+                .named("side-delete-child")
+                .aria_label("Delete")
+                .child(icon(Icon::Trash2).size(14.0))
                 .on_click(move |_| {
+                    send_open(&app, app.s.child, |session| Request::DeleteSession {
+                        session,
+                    });
                     let session = pane.open.get_untracked();
-                    pane.side.update(|s| s.remove_child(session.as_ref(), &id));
+                    pane.side.update(|s| s.child_gone(session.as_ref(), &id));
                 }),
-            text("Remove from the bar"),
+            text("Delete"),
         )
     };
     let move_out = fork.then(|| {
@@ -60,9 +66,11 @@ pub(crate) fn heading_actions(app: &App, pane: Pane, id: &SessionId) -> Element 
                 .named("side-move-to-sidebar")
                 .child("Move to sidebar")
                 .on_click(move |_| {
-                    send_open(&app, app.s.child, |session| Request::MoveToSidebar { session });
+                    send_open(&app, app.s.child, |session| Request::MoveToSidebar {
+                        session,
+                    });
                     let session = pane.open.get_untracked();
-                    pane.side.update(|s| s.remove_child(session.as_ref(), &id));
+                    pane.side.update(|s| s.child_gone(session.as_ref(), &id));
                 }),
             text("Make this fork a session of its own"),
         )

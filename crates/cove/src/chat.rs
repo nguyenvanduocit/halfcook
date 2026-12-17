@@ -42,6 +42,9 @@ pub(crate) struct ChatActions {
     pub stop: Rc<dyn Fn()>,
     /// Sends again the prompt of the answer with this turn key; `None`: answers have no Retry.
     pub retry: Option<Rc<dyn Fn(String)>>,
+    /// Starts a side chat or a fork from an answer's fork point (an event seq); `None`: answers have no
+    /// "from here" buttons.
+    pub fork: Option<Rc<dyn Fn(u64, cove_proto::ChildKind)>>,
 }
 
 /// What a chat shows and does.
@@ -307,7 +310,9 @@ fn turn_view(p: &ChatProps, turn: Computed<Turn>, stopped: Signal<Option<String>
     let parts = parts_view(p.cx.clone(), shown, live);
     let sending = gui::untrack(|| turn.with(|t| t.sending.clone()));
     let footer = match (role, &sending) {
-        (Role::User, Some(o)) => sending_caption(o).justify_content(Justify::End).into_element(),
+        (Role::User, Some(o)) => sending_caption(o)
+            .justify_content(Justify::End)
+            .into_element(),
         (Role::User, None) => Element::Empty,
         (Role::Assistant, _) => answer_footer(p, turn, key, stopped),
     };
@@ -439,6 +444,7 @@ fn answer_footer(
     stopped: Signal<Option<String>>,
 ) -> Element {
     let retry = p.actions.retry.clone();
+    let fork = p.actions.fork.clone();
     let k = key.clone();
     column(2.0)
         .child(show(
@@ -463,7 +469,7 @@ fn answer_footer(
         .child(show(
             move || turn.with(|t| !t.live && !turn_text(t).is_empty()),
             move || {
-                let (retry, k) = (retry.clone(), k.clone());
+                let (retry, fork, k) = (retry.clone(), fork.clone(), k.clone());
                 row(2.0)
                     .text_color(theme().muted_foreground)
                     .child(quiet_icon("chat-copy", "Copy", Icon::Copy, move || {
@@ -482,6 +488,26 @@ fn answer_footer(
                             .into_element()
                         }
                         None => Element::Empty,
+                    })
+                    .child(match (fork, turn.with_untracked(|t| t.fork_at)) {
+                        (Some(fork), Some(at)) => {
+                            let side = fork.clone();
+                            row(2.0)
+                                .child(quiet_icon(
+                                    "chat-side-chat",
+                                    "Side chat from here",
+                                    Icon::MessageCircleDashed,
+                                    move || side(at, cove_proto::ChildKind::SideChat),
+                                ))
+                                .child(quiet_icon(
+                                    "chat-fork",
+                                    "Fork from here",
+                                    Icon::GitBranch,
+                                    move || fork(at, cove_proto::ChildKind::Fork),
+                                ))
+                                .into_element()
+                        }
+                        _ => Element::Empty,
                     })
                     .child({
                         // How long it worked; hovered, what it cost.
@@ -572,7 +598,13 @@ fn dock(p: &ChatProps, busy: Computed<bool>, sending: Computed<Vec<Outgoing>>) -
             },
         ))
         .child(each(
-            move || if busy.get() { sending.get() } else { Vec::new() },
+            move || {
+                if busy.get() {
+                    sending.get()
+                } else {
+                    Vec::new()
+                }
+            },
             |o: &Outgoing| o.id,
             move |r| dynamic_view(move || r.item(), joining_queue),
         ))

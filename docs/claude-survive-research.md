@@ -86,45 +86,50 @@ From `../claude-code-agent/src/session.rs` (2026-12-17):
 - No API is close: `connect_io` (`session.rs:808-828`) always sends `initialize`; `reconnect` and `DurableSession`
   (`hibernate.rs`) start a new process with `--resume`.
 
-## Where each part belongs
+## Design (built 2026-12-17)
 
-**SDK (`claude-code-agent`)**: what a live CLI process is.
+**SDK (`../claude-code-agent/src/session.rs`)**: what a live CLI process is.
 
-```rust
-pub struct Detached { /* serializable: pid, pgid, fd slots, leftovers, the plain data above, unanswered requests */ }
-impl Session {
-    /// Stop reading and writing without signalling the process. Flushes the writer, waits for host→CLI requests
-    /// to be answered, returns the fds to hand over and the state to write down.
-    pub async fn detach(self) -> Result<(Detached, Vec<OwnedFd>)>;
-    /// Continue a detached CLI over the handed-over fds: no initialize, leftovers first, handlers from `opts`.
-    pub async fn adopt(d: Detached, fds: Vec<OwnedFd>, opts: SessionOptions) -> Result<Session>;
-}
-/// The SCM_RIGHTS-over-fd-0 hand-over, usable by any host that restarts by exec (cove-host also needs it for PTYs).
-pub mod handover { pub fn send(fds: &[BorrowedFd], body: &[u8]) -> io::Result<()>; pub fn take() -> io::Result<Option<(Vec<OwnedFd>, Vec<u8>)>>; }
-```
+- `Transport` keeps copies of a spawned CLI's three pipe ends; `close()` drops them before stdin, so EOF still ends
+  the CLI.
+- `Session::detach() -> (Detached, [OwnedFd; 3])`: gives handlers waiting for a hook or SDK MCP call
+  `DETACH_GRACE` (5 s), carries every unanswered CLI request as its raw line, lets the writer drain, stops the reader
+  between lines and takes its unread bytes, then stops every task without signalling the CLI.
+- `Session::adopt(Detached, fds, opts)`: reads the carried requests and unread bytes before the pipe, so the
+  adopter's handlers answer the requests under their old ids; no second `initialize`; the request id counter, the
+  prompts in flight, the model and the init response carry over; the exit is a `waitpid` on a plain thread (a
+  blocking-pool task would hold up a runtime shutdown for the CLI's lifetime).
 
-**cove-host**: when to restart, and the session around the CLI.
+**cove-host**
 
-- `restart_host { keep_claude: bool }` (default `true`). `false` stops every CLI as today and the startup check marks
-  the cut turns.
-- On a keeping restart: refuse new prompts, `detach` every live session, write `restart.json` with each session's
-  `Detached` plus the actor state that lives only in memory (`turn`, `pending`, `inflight`, `queue`, account lease,
-  tasks; the queue is lost on any restart today: `session.rs:570`), hand the fds over, `exec`.
-- On start: `handover::take()`, then for each recorded session `adopt` before anything can start a CLI for it (the
-  peers' duplicate-agent failure), then the startup check for every other open turn.
-- `scripts/install-host.sh` and `cove-host reload` restart by asking the running host (`exec`), not through
-  `launchctl kickstart -k`. The terminal design already requires this (`docs/superpowers/specs/2026-12-17-terminal-design.md:145-152`).
-- A crash, `kill -9`, a reboot or Windows (which restarts as a new process) cannot keep the CLI: the startup check
-  marks the turn, as now.
+- `crates/cove-host/src/handover.rs`: `give` / `take`, the `SCM_RIGHTS`-over-fd-0 hand-over from the spike.
+- `Request::RestartHost { notify, fresh }`: `fresh` (default `false`) stops every CLI instead. `restart_host` (MCP)
+  and `cove-host reload --fresh` set it.
+- On a keeping restart (`daemon::run`): every session detaches together (`Daemon::detach_all`), the survivors leave
+  the `cut_off` list (no "continue" message), `survivors.json` gets each session's `Saved` (the SDK's `Detached`,
+  `turn`, seat, status, task tools, flags), the fds go to fd 0, then `exec`.
+- On start (`daemon::start`): `survivors.json` is read once and removed, the fds taken, and each session adopts its
+  CLI before anything else can start one (`SessionHandle::spawn(.., survivor)`); a CLI that cannot be adopted falls
+  back to the startup check.
+- `cove-host reload` (and so `scripts/install-host.sh`) asks the running host for this restart and waits for its
+  socket to go and come back; a host that is not running or too old is restarted by launchd/systemd instead.
+- The app's restart dialog says running sessions keep going.
 
-## Open questions
+Checked on a throwaway host (`--no-tailnet`, its own state dir, haiku): a turn running `sleep 15` across
+`RestartHost` continued with its `tool_result`, answer and `done`, no "stopped during the turn", same pid; a second
+restart with two CLIs (one already adopted once) kept both; `cove-host reload` kept both in 0.9 s; `reload --fresh`
+stopped both; SIGTERM afterwards left no `claude` behind. SDK tests: 24 passed.
 
-1. A host→CLI request (`interrupt`, `set_model`) or a CLI→host request (`can_use_tool`, a hook) in flight at handover:
-   wait for host→CLI to drain; for CLI→host, carry the raw request and answer it after `adopt` under the same
-   `request_id`, or let a hook/MCP call finish first (running one twice can repeat its side effects).
-2. Events Claude writes during the gap wait in the pipe (64 KiB on macOS), then the CLI blocks on write. Measure the
-   gap with many sessions.
-3. A `restart.json` whose host died before `exec`: the fds are gone, so adopt fails and the startup check marks the turn.
-   Check that the CLI then ends (stdin EOF) rather than lingering.
-4. The `restart.rs` notices that tell a cut session to continue (uncommitted, another session's work) only apply to
-   sessions that did not survive.
+## Open
+
+1. A permission request pending at the restart is carried and asked again: built, not run (Bash ran without asking
+   on this machine even with no setting sources).
+2. Prompts queued in a session are still lost on any restart (`Actor::queue`, `session.rs`); `Saved` is where they
+   would go.
+3. A restart less than a second after another can leave the first start's model probe (`claude -p`) as a zombie
+   until the host exits.
+4. A crash, `kill -9`, a reboot, `launchctl kickstart -k`, Windows: the CLI cannot be kept; the startup check marks the
+   turn (`cove-host stopped during the turn`).
+5. Linux: `SCM_RIGHTS` and `dup2` on fd 0 are POSIX, but not run there yet.
+6. The `restart.rs` notices still tell a cut-off session to continue; with a keeping restart only sessions that could
+   not be detached get one.
