@@ -195,7 +195,12 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
             probe.keep_claude_models(&init);
         }
     });
-    let mut survivors = take_survivors(&cfg.state_dir);
+    let mut pending = crate::restart::take(&cfg.state_dir);
+    let kept = pending
+        .as_mut()
+        .map(|p| std::mem::take(&mut p.terminals))
+        .unwrap_or_default();
+    let mut survivors = take_survivors(&cfg.state_dir, &daemon.terminals, kept);
     let records = daemon.ctx.store().all_sessions();
     for record in records {
         let id = record.info.id.clone();
@@ -228,7 +233,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         )?),
         None => None,
     };
-    if let Some(pending) = crate::restart::take(&cfg.state_dir) {
+    if let Some(pending) = pending {
         crate::agents::Agents::new(Arc::downgrade(&daemon)).announce_restart(pending);
     }
     Ok(DaemonHandle {
@@ -265,22 +270,40 @@ pub async fn run(cfg: DaemonConfig) -> Result<crate::restart::Exit, DaemonError>
     };
     let mut cut_off = handle.daemon.busy_sessions().await;
     cut_off.retain(|id| !survivors.iter().any(|(s, _)| s == id));
+    // Shells keep running across every restart but a fresh one, whether or not the Claude sessions do. Their
+    // masters are handed over after the sessions' three pipes each.
+    let terminals = if restart.fresh {
+        crate::terminal::Handover::default()
+    } else {
+        let (all, first) = (handle.daemon.terminals.clone(), survivors.len() * 3);
+        tokio::task::spawn_blocking(move || all.for_restart(first))
+            .await
+            .unwrap_or_default()
+    };
     let pending = crate::restart::Pending {
         notify: restart.notify,
         cut_off,
         old_pid: std::process::id(),
         asked_ms,
+        terminals: terminals.kept.clone(),
     };
     if let Err(e) = crate::restart::save(&state_dir, &pending) {
         tracing::error!(error = %e, "cannot record the restart; nobody hears when the host is back");
     }
     handle.stop().await;
-    if !survivors.is_empty() {
-        let kept = survivors.len();
-        match hand_over(&state_dir, survivors) {
-            Ok(()) => tracing::info!(sessions = kept, "claude keeps running across the restart"),
-            // The fds close with this process: each CLI sees its stdin end, and the new host marks the turn cut.
-            Err(e) => tracing::error!(error = %e, "cannot hand the running claude processes over"),
+    if !survivors.is_empty() || !terminals.kept.is_empty() {
+        let (kept, shells) = (survivors.len(), terminals.kept.len());
+        match hand_over(&state_dir, survivors, terminals) {
+            Ok(()) => tracing::info!(
+                sessions = kept,
+                terminals = shells,
+                "claude and the shells keep running across the restart"
+            ),
+            // The fds close with this process: each CLI sees its stdin end, and the new host marks the turn cut;
+            // each shell is hung up, and the new host shows its terminal ended.
+            Err(e) => {
+                tracing::error!(error = %e, "cannot hand the running claude processes and shells over")
+            }
         }
     }
     Ok(crate::restart::Exit::Restart)
@@ -297,10 +320,15 @@ struct SavedSession {
     saved: crate::session::Saved,
 }
 
-/// Writes the survivors' state, then queues their fds for the program the restart `exec`s. The file appears only
-/// once the fds are queued: the started host reads fd 0 only when it finds the file.
+/// Writes the survivors' state, then queues their fds, and after them the terminals' masters, for the program the
+/// restart `exec`s. The file appears only once the fds are queued: the started host reads fd 0 only when it finds
+/// the file.
 #[cfg(unix)]
-fn hand_over(state_dir: &Path, survivors: Vec<(SessionId, Survivor)>) -> std::io::Result<()> {
+fn hand_over(
+    state_dir: &Path,
+    survivors: Vec<(SessionId, Survivor)>,
+    terminals: crate::terminal::Handover,
+) -> std::io::Result<()> {
     use std::os::fd::AsFd as _;
     let mut saved = Vec::with_capacity(survivors.len());
     let mut fds = Vec::with_capacity(survivors.len());
@@ -320,6 +348,7 @@ fn hand_over(state_dir: &Path, survivors: Vec<(SessionId, Survivor)>) -> std::io
     let borrowed: Vec<_> = fds
         .iter()
         .flat_map(|f| f.iter().map(|fd| fd.as_fd()))
+        .chain(terminals.masters.iter().map(|m| m.as_fd()))
         .collect();
     if let Err(e) = crate::handover::give(&borrowed) {
         let _ = std::fs::remove_file(&tmp);
@@ -329,14 +358,23 @@ fn hand_over(state_dir: &Path, survivors: Vec<(SessionId, Survivor)>) -> std::io
 }
 
 #[cfg(not(unix))]
-fn hand_over(_: &Path, _: Vec<(SessionId, Survivor)>) -> std::io::Result<()> {
+fn hand_over(
+    _: &Path,
+    _: Vec<(SessionId, Survivor)>,
+    _: crate::terminal::Handover,
+) -> std::io::Result<()> {
     Ok(())
 }
 
 /// The sessions whose `claude` the host before this `exec` handed over. Read once: the file is removed, so a later
-/// start (a crash, a reboot) does not look for fds that are gone.
+/// start (a crash, a reboot) does not look for fds that are gone. The terminals' masters, which follow the sessions'
+/// fds, go to `terminals` for the `kept` ones; without the file they stay ended.
 #[cfg(unix)]
-fn take_survivors(state_dir: &Path) -> HashMap<SessionId, Survivor> {
+fn take_survivors(
+    state_dir: &Path,
+    terminals: &crate::terminal::Terminals,
+    kept: Vec<crate::terminal::Kept>,
+) -> HashMap<SessionId, Survivor> {
     let path = survivors_path(state_dir);
     let Ok(text) = std::fs::read(&path) else {
         return HashMap::new();
@@ -349,13 +387,23 @@ fn take_survivors(state_dir: &Path) -> HashMap<SessionId, Survivor> {
             return HashMap::new();
         }
     };
-    let fds = match crate::handover::take() {
+    let mut fds = match crate::handover::take() {
         Ok(fds) => fds,
         Err(e) => {
             tracing::error!(error = %e, "cannot take over the claude processes the restart kept running");
             return HashMap::new();
         }
     };
+    let Some(first_master) = fds.len().checked_sub(kept.len()) else {
+        tracing::error!(
+            fds = fds.len(),
+            terminals = kept.len(),
+            "the handed-over files do not match the terminals"
+        );
+        return HashMap::new();
+    };
+    let masters = fds.split_off(first_master);
+    terminals.adopt(kept, (first_master..).zip(masters).collect());
     if fds.len() != saved.len() * 3 {
         tracing::error!(
             fds = fds.len(),
@@ -381,7 +429,11 @@ fn take_survivors(state_dir: &Path) -> HashMap<SessionId, Survivor> {
 }
 
 #[cfg(not(unix))]
-fn take_survivors(_: &Path) -> HashMap<SessionId, Survivor> {
+fn take_survivors(
+    _: &Path,
+    _: &crate::terminal::Terminals,
+    _: Vec<crate::terminal::Kept>,
+) -> HashMap<SessionId, Survivor> {
     HashMap::new()
 }
 

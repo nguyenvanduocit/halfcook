@@ -46,6 +46,7 @@ pub(super) fn sweep(terminals: Weak<Terminals>) {
 fn suspend_if_idle(terminal: &Terminal, idle: Duration) {
     let mut state = terminal.state();
     if state.closed
+        || state.handed_over
         || state.screen.is_none()
         || state.has_clients()
         || state.quiet_since.elapsed() < idle

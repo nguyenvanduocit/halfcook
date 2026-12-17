@@ -30,6 +30,14 @@ pub struct Kept {
     pub created_at: String,
 }
 
+/// The running terminals a restart hands over: what goes in `restart.json`, and their PTY masters in the same order.
+#[derive(Default)]
+pub struct Handover {
+    pub kept: Vec<Kept>,
+    #[cfg(unix)]
+    pub masters: Vec<std::os::fd::OwnedFd>,
+}
+
 /// A terminal's record, `<state>/terminals/<id>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -58,6 +66,9 @@ enum Job {
     Remove(TerminalId),
     /// The terminal's row changed; tell the apps (at most once per [`PUSH_EVERY`] per terminal).
     Changed(TerminalId, ProjectId),
+    /// Answer once every job asked for before is done.
+    #[cfg(unix)]
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 /// The least time between two `TerminalsChanged` pushes for one terminal. The last change is always pushed.
@@ -114,6 +125,17 @@ impl Shared {
     pub(super) fn changed(&self, id: &TerminalId, project: &ProjectId) {
         let _ = self.jobs.send(Job::Changed(id.clone(), project.clone()));
     }
+
+    /// Waits (up to 5 s) until every save and removal asked for so far is on disk.
+    #[cfg(unix)]
+    fn flush(&self) {
+        let (done, flushed) = std::sync::mpsc::sync_channel(1);
+        if self.jobs.send(Job::Flush(done)).is_err()
+            || flushed.recv_timeout(Duration::from_secs(5)).is_err()
+        {
+            tracing::warn!("the terminals' records may not all be saved");
+        }
+    }
 }
 
 /// The records writer: runs the jobs in order and sends each terminal's pushes at most once per [`PUSH_EVERY`],
@@ -160,6 +182,10 @@ fn write_records(
                 {
                     tracing::warn!(path = %files.display(), error = %e, "cannot remove the terminal's files");
                 }
+            }
+            #[cfg(unix)]
+            Some(Job::Flush(done)) => {
+                let _ = done.send(());
             }
             Some(Job::Changed(id, project)) => {
                 let now = Instant::now();
@@ -212,9 +238,9 @@ pub struct Terminals {
 }
 
 impl Terminals {
-    /// Loads the records under `<state_dir>/terminals`. A record of a running terminal has no shell left (this host
-    /// did not start it), so it loads as ended. Starts the task that moves idle screens to disk; call it inside the
-    /// runtime. Fails only when the records writer cannot start.
+    /// Loads the records under `<state_dir>/terminals`. A record of a running terminal loads as ended: its shell is
+    /// gone, unless a restart handed it over ([`Terminals::adopt`] takes it back then). Starts the task that moves
+    /// idle screens to disk; call it inside the runtime. Fails only when the records writer cannot start.
     pub fn load(
         state_dir: &Path,
         env: Vec<(String, String)>,
@@ -290,7 +316,7 @@ impl Terminals {
         };
         let info = record.info.clone();
         self.shared.save(&record);
-        let terminal = Terminal::start(self.shared.clone(), record, pty)?;
+        let terminal = Terminal::start(self.shared.clone(), record, pty, false)?;
         self.terminals().insert(info.id.clone(), terminal);
         self.shared.changed(&info.id, project);
         Ok(info)
@@ -381,19 +407,72 @@ impl Terminals {
         self.get(terminal)?.paste(text).await
     }
 
-    /// The running terminals to hand to the program a restart `exec`s. Filled in by the restart hand-over.
+    /// Readies the running terminals for the program a restart `exec`s: each stops reading its PTY and saves its
+    /// screen, and every record is on disk when this returns. Their masters are to be handed over from
+    /// `first_index` on, in order. Blocks.
+    #[cfg(unix)]
     #[must_use]
-    pub fn for_restart(&self) -> Vec<Kept> {
-        Vec::new()
+    pub fn for_restart(&self, first_index: usize) -> Handover {
+        let mut handover = Handover::default();
+        for terminal in self.all() {
+            let index = first_index.saturating_add(handover.kept.len());
+            if let Some((kept, master)) = terminal.hand_over(index) {
+                handover.kept.push(kept);
+                handover.masters.push(master);
+            }
+        }
+        self.shared.flush();
+        handover
     }
 
-    /// Takes over the terminals a previous host handed over. Filled in by the restart hand-over.
-    pub fn adopt(&self, kept: Vec<Kept>) {
-        if !kept.is_empty() {
-            tracing::warn!(
-                count = kept.len(),
-                "terminals were handed over, but this host cannot take them over yet"
-            );
+    /// Windows cannot hand a pseudoconsole to another process: its shells end with the host.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn for_restart(&self, _first_index: usize) -> Handover {
+        Handover::default()
+    }
+
+    /// Takes over the terminals the host before this `exec` handed over, from their masters by hand-over index.
+    /// A terminal whose master did not arrive stays ended. A shell that ended during the restart is taken over
+    /// too: its last output reaches the screen, then it shows as ended.
+    #[cfg(unix)]
+    pub fn adopt(&self, kept: Vec<Kept>, mut masters: HashMap<usize, std::os::fd::OwnedFd>) {
+        for k in kept {
+            let Some(master) = masters.remove(&k.handover_index) else {
+                tracing::error!(terminal = %k.id, "the terminal's master was not handed over; its shell is lost");
+                continue;
+            };
+            let Ok(ended) = self.get(&k.id) else {
+                tracing::error!(terminal = %k.id, "no record of the handed-over terminal; hanging its shell up");
+                continue;
+            };
+            let mut record = ended.state().record.clone();
+            let pty = match Pty::adopt(master, k.pid, k.pgid) {
+                Ok(pty) => pty,
+                Err(e) => {
+                    tracing::error!(terminal = %k.id, error = %e, "cannot take the terminal over");
+                    continue;
+                }
+            };
+            // Not this process's child: nothing could tell when it ends. Dropping the master hangs it up.
+            if let Err(e) = pty.wait() {
+                tracing::error!(terminal = %k.id, pid = k.pid, error = %e, "the handed-over shell is not ours");
+                continue;
+            }
+            record.info.status = TerminalStatus::Running;
+            record.info.title = k.title;
+            record.info.folder = k.folder;
+            record.info.created_at = k.created_at;
+            let on_disk = k.snapshot.exists();
+            match Terminal::start(self.shared.clone(), record.clone(), pty, on_disk) {
+                Ok(terminal) => {
+                    self.shared.save(&record);
+                    self.terminals().insert(k.id, terminal);
+                }
+                Err(e) => {
+                    tracing::error!(terminal = %k.id, error = %e, "cannot take the terminal over")
+                }
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ mod suspend;
 pub use pty_unix::{Pty, PtyReader, pty_exec};
 #[cfg(windows)]
 pub use pty_windows::{Pty, PtyReader};
-pub use registry::{Kept, Terminals};
+pub use registry::{Handover, Kept, Terminals};
 
 /// What the shell is told the terminal understands.
 const TERM_ENV: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];

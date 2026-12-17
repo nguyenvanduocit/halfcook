@@ -34,6 +34,9 @@ pub struct Pending {
     pub old_pid: u32,
     /// Unix milliseconds when the restart was accepted.
     pub asked_ms: u64,
+    /// The terminals whose shells keep running; their PTY masters are handed over after the Claude Code pipes.
+    #[serde(default)]
+    pub terminals: Vec<crate::terminal::Kept>,
 }
 
 /// The program the started host runs, for the caller to check it is the one it installed.

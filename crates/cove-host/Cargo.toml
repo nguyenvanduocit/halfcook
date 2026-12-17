@@ -31,7 +31,7 @@ listeners = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # Hands the running Claude Code processes' pipes to the program a restart `exec`s; opens terminals' PTYs.
-rustix = { version = "1.1.6", features = ["net", "stdio", "pty", "termios", "process", "fs"] }
+rustix = { version = "1.1.6", features = ["net", "stdio", "pty", "termios", "process", "fs", "event"] }
 
 [target.'cfg(windows)'.dependencies]
 # ConPTY for terminals (wezterm's pty layer).

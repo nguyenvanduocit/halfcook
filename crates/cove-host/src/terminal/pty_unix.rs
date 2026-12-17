@@ -5,11 +5,13 @@
 use std::fs::File;
 use std::io::{self, Read, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
+use rustix::event::{PollFd, PollFlags};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, FdFlags};
 use rustix::process::{Pid, Signal, WaitOptions};
@@ -24,14 +26,39 @@ pub struct Pty {
     pgid: u32,
     /// How the shell ended once [`Pty::wait`] has reaped it; the lock also keeps two callers from reaping at once.
     exit: Mutex<Option<Ended>>,
+    /// The reader's other end: dropping it stops the reader ([`Pty::stop_reading`]).
+    stop: Mutex<Option<UnixStream>>,
 }
 
-/// Reads what the shell writes. A blocking read; it returns 0 once no process has the terminal open.
-pub struct PtyReader(File);
+/// Reads what the shell writes. A blocking read; it returns 0 once no process has the terminal open, or once
+/// [`Pty::stop_reading`] was called (the output then stays in the terminal for whoever reads it next).
+pub struct PtyReader {
+    master: File,
+    stop: UnixStream,
+}
 
 impl Read for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.0.read(buf) {
+        loop {
+            let mut fds = [
+                PollFd::new(&self.master, PollFlags::IN),
+                PollFd::new(&self.stop, PollFlags::IN),
+            ];
+            match rustix::event::poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+            let [master, stop] = &fds;
+            // Checked first: once asked to stop, no more output is taken from the terminal.
+            if !stop.revents().is_empty() {
+                return Ok(0);
+            }
+            if !master.revents().is_empty() {
+                break;
+            }
+        }
+        match self.master.read(buf) {
             // Linux reports a master whose terminal side is closed with EIO rather than end of file.
             Err(e) if Errno::from_io_error(&e) == Some(Errno::IO) => Ok(0),
             other => other,
@@ -88,6 +115,7 @@ impl Pty {
             pid,
             pgid,
             exit: Mutex::new(None),
+            stop: Mutex::new(None),
         }
     }
 
@@ -97,9 +125,24 @@ impl Pty {
         self.master.as_fd()
     }
 
-    /// A reader of the shell's output on its own copy of the master.
+    /// A reader of the shell's output on its own copy of the master. One reader per PTY: a second one replaces the
+    /// first's stop.
     pub fn reader(&self) -> io::Result<PtyReader> {
-        self.master.try_clone().map(PtyReader)
+        let (stop, stopped) = UnixStream::pair()?;
+        let reader = PtyReader {
+            master: self.master.try_clone()?,
+            stop: stopped,
+        };
+        *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);
+        Ok(reader)
+    }
+
+    /// Makes the reader return 0 without taking more output, for a restart that hands the terminal over.
+    pub fn stop_reading(&self) {
+        self.stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 
     /// Types `bytes` into the terminal. Blocks while the terminal's input queue is full.

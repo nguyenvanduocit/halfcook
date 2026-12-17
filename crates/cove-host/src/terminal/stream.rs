@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::Read as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cove_net::{Caller, Duplex};
@@ -11,6 +12,8 @@ use cove_proto::{ErrorCode, ProjectId, TerminalId, TerminalInfo, TerminalStatus}
 use cove_term::{ClientId, ClientQueue, Frame, MAX_CHUNK, Push, Screen, SizeOwner};
 use tokio::sync::{Notify, mpsc};
 
+#[cfg(unix)]
+use super::registry::{Kept, write_private};
 use super::registry::{Record, Shared};
 use super::{Ended, Pty, SCROLLBACK};
 
@@ -27,6 +30,8 @@ pub(super) struct Terminal {
     /// input the shell does not take waits.
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     state: Mutex<State>,
+    /// The thread reading the PTY, joined when a restart hands the terminal over.
+    reader: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub(super) struct State {
@@ -42,6 +47,9 @@ pub(super) struct State {
     /// When the terminal last had output or lost its last app.
     pub(super) quiet_since: Instant,
     pub(super) closed: bool,
+    /// A restart handed the terminal over: its reader has stopped, and `<id>.snap` is the screen the next host
+    /// loads, so it stays on disk.
+    pub(super) handed_over: bool,
     /// The owner's size the PTY refused, to try again.
     unapplied: Option<(u16, u16)>,
 }
@@ -178,22 +186,25 @@ impl Outbox {
 }
 
 impl Terminal {
-    /// A terminal whose shell runs in `pty`: starts its PTY reader and input writer.
+    /// A terminal whose shell runs in `pty`: starts its PTY reader and input writer. `on_disk`: its screen is in
+    /// `<id>.snap` (a shell a restart handed over), loaded before the first output.
     pub(super) fn start(
         shared: Arc<Shared>,
         record: Record,
         pty: Pty,
+        on_disk: bool,
     ) -> std::io::Result<Arc<Terminal>> {
         let reader = pty.reader()?;
         let pty = Arc::new(pty);
         let (input, mut typed) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
-        let screen = Screen::new(record.cols, record.rows, SCROLLBACK);
+        let screen = (!on_disk).then(|| Screen::new(record.cols, record.rows, SCROLLBACK));
         let terminal = Arc::new(Terminal {
             id: record.info.id.clone(),
             shared,
             pty: Some(pty.clone()),
             input: Mutex::new(Some(input)),
-            state: Mutex::new(State::new(record, Some(screen), false)),
+            state: Mutex::new(State::new(record, screen, on_disk)),
+            reader: Mutex::new(None),
         });
         let id = terminal.id.clone();
         std::thread::Builder::new()
@@ -207,9 +218,13 @@ impl Terminal {
                 }
             })?;
         let read = terminal.clone();
-        std::thread::Builder::new()
+        let reading = std::thread::Builder::new()
             .name(format!("term-out-{}", terminal.id))
             .spawn(move || read.read_pty(reader))?;
+        *terminal
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reading);
         Ok(terminal)
     }
 
@@ -222,6 +237,7 @@ impl Terminal {
             pty: None,
             input: Mutex::new(None),
             state: Mutex::new(State::new(record, None, on_disk)),
+            reader: Mutex::new(None),
         })
     }
 
@@ -278,6 +294,10 @@ impl Terminal {
                 }
             };
             self.output(buf.get(..n).unwrap_or_default());
+        }
+        // The shell runs on under the host a restart starts.
+        if self.state().handed_over {
+            return;
         }
         let ended = self.reap();
         self.exited(ended);
@@ -454,7 +474,8 @@ impl Terminal {
         if (cols, rows) == (state.record.cols, state.record.rows) || cols == 0 || rows == 0 {
             return;
         }
-        if state.record.info.status != TerminalStatus::Running {
+        // A handed-over terminal keeps the size its saved screen is laid out for.
+        if state.record.info.status != TerminalStatus::Running || state.handed_over {
             return;
         }
         if let Some(pty) = &self.pty
@@ -490,6 +511,73 @@ impl Terminal {
     }
 }
 
+#[cfg(unix)]
+impl Terminal {
+    /// Readies a running terminal for the host a restart starts: stops reading its PTY, so what the shell writes
+    /// from now on waits in the terminal for that host, and writes its screen to `<id>.snap` and its record. Returns
+    /// what that host needs and a copy of the PTY master, handed over at `handover_index`; `None` when the shell is
+    /// not running (it ends with this host).
+    pub(super) fn hand_over(&self, handover_index: usize) -> Option<(Kept, std::os::fd::OwnedFd)> {
+        let pty = self.pty.as_ref()?;
+        {
+            let mut state = self.state();
+            if state.closed || state.record.info.status != TerminalStatus::Running {
+                return None;
+            }
+            state.handed_over = true;
+        }
+        pty.stop_reading();
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(reader) = reader
+            && reader.join().is_err()
+        {
+            tracing::warn!(terminal = %self.id, "the terminal's reader panicked");
+        }
+        let state = self.state();
+        // The shell ended before the reader stopped.
+        if state.record.info.status != TerminalStatus::Running {
+            return None;
+        }
+        let master = match pty.master().try_clone_to_owned() {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!(terminal = %self.id, error = %e, "cannot keep the terminal across the restart");
+                return None;
+            }
+        };
+        let snapshot = self.shared.snapshot_path(&self.id);
+        // A suspended screen is on disk already; one never made has nothing to show.
+        if let Some(screen) = state.screen.as_ref()
+            && let Err(e) = write_private(&snapshot, &cove_term::snapshot(screen))
+        {
+            tracing::warn!(terminal = %self.id, error = %e, "cannot save the screen; the shell keeps running without it");
+        }
+        // The record holds the size the snapshot is laid out for.
+        let record = state.record.clone();
+        drop(state);
+        self.shared.save(&record);
+        let info = record.info;
+        Some((
+            Kept {
+                id: info.id,
+                project: info.project,
+                handover_index,
+                pid: pty.pid(),
+                pgid: pty.pgid(),
+                snapshot,
+                title: info.title,
+                folder: info.folder,
+                created_at: info.created_at,
+            },
+            master,
+        ))
+    }
+}
+
 impl State {
     fn new(record: Record, screen: Option<Screen>, on_disk: bool) -> State {
         State {
@@ -501,6 +589,7 @@ impl State {
             sizes: SizeOwner::default(),
             quiet_since: Instant::now(),
             closed: false,
+            handed_over: false,
             unapplied: None,
         }
     }
@@ -514,10 +603,15 @@ impl State {
         let (cols, rows) = (self.record.cols, self.record.rows);
         if self.screen.is_none() && self.on_disk {
             // Once loaded, the screen in memory is the only current one: the file would show an older screen
-            // after a crash.
+            // after a crash. A handed-over terminal's file is the next host's.
             let path = shared.snapshot_path(&self.record.info.id);
             let loaded = super::suspend::load(&path, cols, rows);
-            match std::fs::remove_file(&path) {
+            let removed = if self.handed_over {
+                Ok(())
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match removed {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     tracing::warn!(path = %path.display(), error = %e, "cannot remove a loaded screen");
                 }
