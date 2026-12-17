@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use cove_proto::{
     API_REVISION, AttachFrom, ControlPush, Envelope, ErrorCode, HostInfo, MAX_MESSAGE, Request, Response,
-    ServerMsg, SessionEvent, SessionId, decode, encode,
+    ServerMsg, SessionEvent, SessionId, TerminalId, decode, encode,
 };
+use cove_term::frame::{Frame, decode as decode_frame, encode as encode_frame};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -17,7 +18,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::{CONTROL_PROTOCOL, DATA_PROTOCOL, DirectRoute, NetError, Node, PORT};
+use crate::{
+    CONTROL_PROTOCOL, DATA_PROTOCOL, DOWNLOAD_PROTOCOL, DirectRoute, Duplex, FORWARD_PROTOCOL, NetError, Node, PORT,
+    TERMINAL_PROTOCOL,
+};
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -374,6 +378,182 @@ impl Attachment {
         });
         Ok(rx)
     }
+}
+
+/// A terminal's data connection: the host's frames, and the app's `Input` frames back.
+pub struct TerminalLink {
+    pub frames: mpsc::Receiver<Frame>,
+    pub input: mpsc::Sender<Frame>,
+}
+
+impl TerminalLink {
+    /// Asks for a ticket on `control` and opens the terminal's data connection. Frames reach `frames`
+    /// only once the snapshot is complete: everything up to `SnapshotEnd` is held, then released in
+    /// order. A connection that ends before `SnapshotEnd` yields nothing from this attach, so the
+    /// receiver ends empty and the app reattaches. A frame that cannot be decoded ends the link.
+    pub async fn open(
+        control: &Control,
+        dialer: &Dialer,
+        terminal: &TerminalId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalLink, NetError> {
+        let ws = open_ticketed(
+            control,
+            dialer,
+            Request::AttachTerminal {
+                terminal: terminal.clone(),
+                cols,
+                rows,
+            },
+            TERMINAL_PROTOCOL,
+        )
+        .await?;
+        let Duplex { rx: mut bytes, tx: wire } = pump(ws, true);
+        let (frames_tx, frames) = mpsc::channel(1024);
+        let (input, mut input_rx) = mpsc::channel::<Frame>(256);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut live = false;
+            loop {
+                tokio::select! {
+                    () = frames_tx.closed() => break,
+                    chunk = bytes.recv() => {
+                        let Some(chunk) = chunk else { break };
+                        let frame = match decode_frame(&chunk) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "undecodable terminal frame");
+                                break;
+                            }
+                        };
+                        if live {
+                            if frames_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let end = frame == Frame::SnapshotEnd;
+                        held.push(frame);
+                        if end {
+                            live = true;
+                            for f in held.drain(..) {
+                                if frames_tx.send(f).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    frame = input_rx.recv() => {
+                        let Some(frame) = frame else { break };
+                        if wire.send(encode_frame(&frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(TerminalLink { frames, input })
+    }
+}
+
+/// Opens a connection to `port` of the host through the terminal.
+pub async fn forward(
+    control: &Control,
+    dialer: &Dialer,
+    terminal: &TerminalId,
+    port: u16,
+) -> Result<Duplex, NetError> {
+    let ws = open_ticketed(
+        control,
+        dialer,
+        Request::OpenForward {
+            terminal: terminal.clone(),
+            port,
+        },
+        FORWARD_PROTOCOL,
+    )
+    .await?;
+    Ok(pump(ws, true))
+}
+
+/// Streams `path` under the terminal's folder. The receiver ends when the download does.
+pub async fn download(
+    control: &Control,
+    dialer: &Dialer,
+    terminal: &TerminalId,
+    path: &str,
+) -> Result<mpsc::Receiver<Vec<u8>>, NetError> {
+    let ws = open_ticketed(
+        control,
+        dialer,
+        Request::Download {
+            terminal: terminal.clone(),
+            path: path.to_owned(),
+        },
+        DOWNLOAD_PROTOCOL,
+    )
+    .await?;
+    Ok(pump(ws, false).rx)
+}
+
+/// Sends `request` (answered with a ticket) on `control` and opens the data connection it names.
+async fn open_ticketed(
+    control: &Control,
+    dialer: &Dialer,
+    request: Request,
+    protocol: &str,
+) -> Result<Ws, NetError> {
+    let Response::Attached { ticket } = control.call(request).await? else {
+        return Err(NetError::Protocol("the request did not return a ticket".to_owned()));
+    };
+    dialer
+        .open(&format!("/api/data?ticket={}", ticket.0), protocol)
+        .await
+}
+
+/// Runs a binary data connection: messages from the host arrive on the returned `rx`, messages sent
+/// into `tx` go to the host (when `send` is false, nothing is sent and `tx` is unused). Ends when
+/// either side drops or the connection dies.
+fn pump(mut ws: Ws, send: bool) -> Duplex {
+    let (in_tx, rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+    tokio::spawn(async move {
+        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut heard = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                () = in_tx.closed() => break,
+                _ = ping.tick() => {
+                    if heard.elapsed() >= DEAD_AFTER
+                        || ws.send(Message::Ping(Vec::new().into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                bytes = out_rx.recv(), if send => {
+                    let Some(bytes) = bytes else { break };
+                    if ws.send(Message::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+                msg = ws.next() => {
+                    heard = tokio::time::Instant::now();
+                    match msg {
+                        Some(Ok(Message::Binary(b))) => {
+                            if in_tx.send(b.to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+        let _ = ws.close(None).await;
+    });
+    Duplex { rx, tx }
 }
 
 /// Wait before reconnect attempt `attempt` (0-based): 0.5 s doubling, capped at 10 s.

@@ -12,9 +12,12 @@ pub mod tickets;
 pub mod tokens;
 
 pub use direct::{DirectRoute, LinkError};
-pub use client::{Attachment, CONNECT_TIMEOUT, Control, Dialer, Link, Resilient, UPGRADE_EVERY, backoff};
+pub use client::{
+    Attachment, CONNECT_TIMEOUT, Control, Dialer, Link, Resilient, TerminalLink, UPGRADE_EVERY, backoff, download,
+    forward,
+};
 pub use node::{AuthState, Node, Peer};
-pub use server::{Endpoint, Handler, ServerHandle, serve};
+pub use server::{Duplex, Endpoint, Handler, ServerHandle, serve};
 pub use tokens::{Tokens, tokens_file};
 
 use cove_proto::ErrorCode;
@@ -23,6 +26,12 @@ use cove_proto::ErrorCode;
 pub const CONTROL_PROTOCOL: &str = "cove.control.v1";
 /// Subprotocol of a session's data connection.
 pub const DATA_PROTOCOL: &str = "cove.data.events.v1";
+/// Subprotocol of a terminal's data connection: binary `cove_term::frame::Frame`s.
+pub const TERMINAL_PROTOCOL: &str = "cove.data.terminal.v1";
+/// Subprotocol of a port forward's data connection: the forwarded bytes.
+pub const FORWARD_PROTOCOL: &str = "cove.data.forward.v1";
+/// Subprotocol of a download's data connection: the downloaded bytes.
+pub const DOWNLOAD_PROTOCOL: &str = "cove.data.download.v1";
 /// Port of the tailnet listener.
 pub const PORT: u16 = 7443;
 

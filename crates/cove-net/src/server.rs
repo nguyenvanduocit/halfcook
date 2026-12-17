@@ -18,15 +18,25 @@ use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use cove_proto::{
     API_REVISION, AttachFrom, ControlPush, Envelope, ErrorCode, HostInfo, MAX_MESSAGE,
-    MIN_SUPPORTED_REVISION, Request, Response, ServerMsg, SessionEvent, SessionId, decode, encode,
+    MIN_SUPPORTED_REVISION, Request, Response, ServerMsg, SessionEvent, SessionId, TerminalId, decode, encode,
     revision_supported,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::tickets::Tickets;
-use crate::{CONTROL_PROTOCOL, Caller, DATA_PROTOCOL, NetError, Node, PORT, Tokens};
+use crate::tickets::{Target, Tickets};
+use crate::{
+    CONTROL_PROTOCOL, Caller, DATA_PROTOCOL, DOWNLOAD_PROTOCOL, FORWARD_PROTOCOL, NetError, Node, PORT,
+    TERMINAL_PROTOCOL, Tokens,
+};
+
+/// A binary data connection seen from the program behind the server: `rx` is what it sends to the
+/// peer, `tx` what the peer sent to it. Each item is one binary message.
+pub struct Duplex {
+    pub rx: mpsc::Receiver<Vec<u8>>,
+    pub tx: mpsc::Sender<Vec<u8>>,
+}
 
 /// What the server asks of the program behind it (the host daemon, or a test double).
 #[async_trait]
@@ -42,6 +52,37 @@ pub trait Handler: Send + Sync + 'static {
         session: &SessionId,
         from: AttachFrom,
     ) -> Result<mpsc::Receiver<SessionEvent>, ErrorCode>;
+    /// The terminal's byte stream (`cove_term::frame::Frame`s), sized `cols` x `rows`. Opened when a
+    /// ticket is redeemed. Default: `Unsupported`.
+    async fn open_terminal(
+        &self,
+        _caller: &Caller,
+        _terminal: &TerminalId,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<Duplex, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+    /// A connection to `port` of the host, for the terminal. Opened when a ticket is redeemed.
+    /// Default: `Unsupported`.
+    async fn open_forward(
+        &self,
+        _caller: &Caller,
+        _terminal: &TerminalId,
+        _port: u16,
+    ) -> Result<Duplex, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+    /// The bytes of `path` under the terminal's folder. Opened when a ticket is redeemed.
+    /// Default: `Unsupported`.
+    async fn open_download(
+        &self,
+        _caller: &Caller,
+        _terminal: &TerminalId,
+        _path: &str,
+    ) -> Result<mpsc::Receiver<Vec<u8>>, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
     /// Pushes every control connection forwards.
     fn pushes(&self) -> broadcast::Receiver<ControlPush>;
     /// Who this host is, sent in every `Hello` reply. `None`: a handler without an identity (tests).
@@ -455,21 +496,49 @@ async fn dispatch(shared: &Shared, caller: &Caller, req: Request) -> Response {
                 message: "node commands work only on the host itself".to_owned(),
             }
         }
-        Request::Attach { ref session, from } => {
-            let session = session.clone();
-            match shared.handler.call(caller, req).await {
-                Response::Ok => {
+        other => {
+            let target = target_of(&other);
+            let reply = shared.handler.call(caller, other).await;
+            match (reply, target) {
+                (Response::Ok, Some(target)) => {
                     let ticket = shared
                         .tickets
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .issue(caller.clone(), session, from, Instant::now());
+                        .issue(caller.clone(), target, Instant::now());
                     Response::Attached { ticket }
                 }
-                other => other,
+                (reply, _) => reply,
             }
         }
-        other => shared.handler.call(caller, other).await,
+    }
+}
+
+/// What `req` opens when the handler accepts it: the requests answered with a ticket.
+fn target_of(req: &Request) -> Option<Target> {
+    match req {
+        Request::Attach { session, from } => Some(Target::Events {
+            session: session.clone(),
+            from: *from,
+        }),
+        Request::AttachTerminal {
+            terminal,
+            cols,
+            rows,
+        } => Some(Target::Terminal {
+            terminal: terminal.clone(),
+            cols: *cols,
+            rows: *rows,
+        }),
+        Request::OpenForward { terminal, port } => Some(Target::Forward {
+            terminal: terminal.clone(),
+            port: *port,
+        }),
+        Request::Download { terminal, path } => Some(Target::Download {
+            terminal: terminal.clone(),
+            path: path.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -485,11 +554,7 @@ async fn data(
         Err(r) => return r,
     };
     let Some(protocol) = requested(&headers).into_iter().next() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "subprotocol cove.data.events.v1 required",
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, "a cove.data.* subprotocol required").into_response();
     };
     let Some(ticket) = query.get("ticket") else {
         return (StatusCode::BAD_REQUEST, "ticket required").into_response();
@@ -505,23 +570,55 @@ async fn data(
             &protocol,
             Instant::now(),
         );
-    let (session, from) = match redeemed {
+    let target = match redeemed {
         Ok(v) => v,
         Err(e) => return (StatusCode::FORBIDDEN, e.to_string()).into_response(),
     };
-    let events = match ctx
-        .shared
-        .handler
-        .open_events(&caller, &session, from)
-        .await
-    {
-        Ok(rx) => rx,
-        Err(code) => return (StatusCode::NOT_FOUND, format!("{code:?}")).into_response(),
-    };
+    let handler = &ctx.shared.handler;
     let stop = ctx.shared.stop.clone();
-    ws.protocols([DATA_PROTOCOL])
-        .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| data_session(socket, events, stop))
+    let not_found = |code: ErrorCode| (StatusCode::NOT_FOUND, format!("{code:?}")).into_response();
+    match target {
+        Target::Events { session, from } => {
+            let events = match handler.open_events(&caller, &session, from).await {
+                Ok(rx) => rx,
+                Err(code) => return not_found(code),
+            };
+            ws.protocols([DATA_PROTOCOL])
+                .max_message_size(MAX_MESSAGE)
+                .on_upgrade(move |socket| data_session(socket, events, stop))
+        }
+        Target::Terminal {
+            terminal,
+            cols,
+            rows,
+        } => {
+            let duplex = match handler.open_terminal(&caller, &terminal, cols, rows).await {
+                Ok(d) => d,
+                Err(code) => return not_found(code),
+            };
+            ws.protocols([TERMINAL_PROTOCOL])
+                .max_message_size(MAX_MESSAGE)
+                .on_upgrade(move |socket| binary_session(socket, duplex.rx, Some(duplex.tx), stop))
+        }
+        Target::Forward { terminal, port } => {
+            let duplex = match handler.open_forward(&caller, &terminal, port).await {
+                Ok(d) => d,
+                Err(code) => return not_found(code),
+            };
+            ws.protocols([FORWARD_PROTOCOL])
+                .max_message_size(MAX_MESSAGE)
+                .on_upgrade(move |socket| binary_session(socket, duplex.rx, Some(duplex.tx), stop))
+        }
+        Target::Download { terminal, path } => {
+            let rx = match handler.open_download(&caller, &terminal, &path).await {
+                Ok(rx) => rx,
+                Err(code) => return not_found(code),
+            };
+            ws.protocols([DOWNLOAD_PROTOCOL])
+                .max_message_size(MAX_MESSAGE)
+                .on_upgrade(move |socket| binary_session(socket, rx, None, stop))
+        }
+    }
 }
 
 async fn data_session(
@@ -547,6 +644,40 @@ async fn data_session(
                 }
             }
             msg = stream.next() => match msg {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+    let _ = sink.close().await;
+}
+
+/// Binary messages both ways: `out` goes to the peer, the peer's messages go to `incoming` (a download
+/// has none, so what the peer sends is dropped). Ends when either side ends.
+async fn binary_session(
+    socket: WebSocket,
+    mut out: mpsc::Receiver<Vec<u8>>,
+    incoming: Option<mpsc::Sender<Vec<u8>>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let (mut sink, mut stream) = socket.split();
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            bytes = out.recv() => {
+                let Some(bytes) = bytes else { break };
+                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+            msg = stream.next() => match msg {
+                Some(Ok(Message::Binary(bytes))) => {
+                    if let Some(tx) = &incoming
+                        && tx.send(bytes.to_vec()).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 Some(Ok(_)) => {}
             },
