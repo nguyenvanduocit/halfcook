@@ -412,6 +412,20 @@ impl TerminalLink {
         let Duplex { rx: mut bytes, tx: wire } = pump(ws, true);
         let (frames_tx, frames) = mpsc::channel(1024);
         let (input, mut input_rx) = mpsc::channel::<Frame>(256);
+        // Input goes out on its own task, so a paste waiting for room never stops the frames coming in.
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = wire.closed() => break,
+                    frame = input_rx.recv() => {
+                        let Some(frame) = frame else { break };
+                        if wire.send(encode_frame(&frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         tokio::spawn(async move {
             let mut held = Vec::new();
             let mut live = false;
@@ -442,12 +456,6 @@ impl TerminalLink {
                                     return;
                                 }
                             }
-                        }
-                    }
-                    frame = input_rx.recv() => {
-                        let Some(frame) = frame else { break };
-                        if wire.send(encode_frame(&frame)).await.is_err() {
-                            break;
                         }
                     }
                 }
@@ -550,45 +558,48 @@ async fn open_ticketed(
 }
 
 /// Runs a binary data connection: messages from the host arrive on the returned `rx`, messages sent
-/// into `tx` go to the host (when `send` is false, nothing is sent and `tx` is unused). Ends when
-/// either side drops or the connection dies.
-fn pump(mut ws: Ws, send: bool) -> Duplex {
+/// into `tx` go to the host (when `send` is false, nothing is sent and `tx` is unused). Each direction
+/// runs on its own, so a slow reader of `rx` never stops `tx` and the reverse. Ends when either
+/// direction ends, `rx` is dropped, or nothing arrives from the host for [`DEAD_AFTER`].
+fn pump(ws: Ws, send: bool) -> Duplex {
     let (in_tx, rx) = mpsc::channel::<Vec<u8>>(1024);
     let (tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
     tokio::spawn(async move {
-        let mut ping = tokio::time::interval(PING_EVERY);
-        let mut heard = tokio::time::Instant::now();
-        loop {
-            tokio::select! {
-                () = in_tx.closed() => break,
-                _ = ping.tick() => {
-                    if heard.elapsed() >= DEAD_AFTER
-                        || ws.send(Message::Ping(Vec::new().into())).await.is_err()
-                    {
-                        break;
+        let (mut sink, mut stream) = ws.split();
+        let write = async {
+            let mut ping = tokio::time::interval(PING_EVERY);
+            loop {
+                let msg = tokio::select! {
+                    _ = ping.tick() => Message::Ping(Vec::new().into()),
+                    bytes = out_rx.recv(), if send => {
+                        let Some(bytes) = bytes else { break };
+                        Message::Binary(bytes.into())
                     }
-                }
-                bytes = out_rx.recv(), if send => {
-                    let Some(bytes) = bytes else { break };
-                    if ws.send(Message::Binary(bytes.into())).await.is_err() {
-                        break;
-                    }
-                }
-                msg = ws.next() => {
-                    heard = tokio::time::Instant::now();
-                    match msg {
-                        Some(Ok(Message::Binary(b))) => {
-                            if in_tx.send(b.to_vec()).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        Some(Ok(_)) => {}
-                    }
+                };
+                if sink.send(msg).await.is_err() {
+                    break;
                 }
             }
+        };
+        let read = async {
+            while let Ok(Some(Ok(msg))) = tokio::time::timeout(DEAD_AFTER, stream.next()).await {
+                match msg {
+                    Message::Binary(b) => {
+                        if in_tx.send(b.to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            () = in_tx.closed() => {}
+            () = write => {}
+            () = read => {}
         }
-        let _ = ws.close(None).await;
+        let _ = sink.close().await;
     });
     Duplex { rx, tx }
 }

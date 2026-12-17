@@ -653,7 +653,8 @@ async fn data_session(
 }
 
 /// Binary messages both ways: `out` goes to the peer, the peer's messages go to `incoming` (a download
-/// has none, so what the peer sends is dropped). Ends when either side ends.
+/// has none, so what the peer sends is dropped). Each direction runs on its own, so a full `incoming`
+/// never stops `out` and the reverse. Ends when either direction ends or `stop` fires.
 async fn binary_session(
     socket: WebSocket,
     mut out: mpsc::Receiver<Vec<u8>>,
@@ -661,27 +662,32 @@ async fn binary_session(
     mut stop: watch::Receiver<bool>,
 ) {
     let (mut sink, mut stream) = socket.split();
-    loop {
-        tokio::select! {
-            _ = stop.changed() => break,
-            bytes = out.recv() => {
-                let Some(bytes) = bytes else { break };
-                if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                    break;
-                }
+    let write = async {
+        while let Some(bytes) = out.recv().await {
+            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                break;
             }
-            msg = stream.next() => match msg {
-                Some(Ok(Message::Binary(bytes))) => {
+        }
+    };
+    let read = async {
+        while let Some(Ok(msg)) = stream.next().await {
+            match msg {
+                Message::Binary(bytes) => {
                     if let Some(tx) = &incoming
                         && tx.send(bytes.to_vec()).await.is_err()
                     {
                         break;
                     }
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(_)) => {}
-            },
+                Message::Close(_) => break,
+                _ => {}
+            }
         }
+    };
+    tokio::select! {
+        _ = stop.changed() => {}
+        () = write => {}
+        () = read => {}
     }
     let _ = sink.close().await;
 }
