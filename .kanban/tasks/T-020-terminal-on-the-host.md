@@ -2,7 +2,7 @@
 > A login shell on the host, opened from a project, shown as its own page; comes back exactly as it was and survives a cove-host restart
 - **priority**: high
 - **effort**: L
-- **verify**: on the iPhone app against an updated host: open one terminal on the Mac and the iPhone, type on the iPhone and check the shell's size follows it until the Mac types (acceptance 4); `cat` a 50 MB file with the iPhone on a throttled link and check the Mac's view stays live (acceptance 5). On a Linux host: `vim` open, `cove-host reload`, vim still there and takes keys.
+- **verify**: on the iPhone app against an updated host: open one terminal on the Mac and the iPhone, type on the iPhone and check the shell's size follows it until the Mac types (acceptance 4); `cat` a 50 MB file with the iPhone on a throttled link and check the Mac's view stays live (acceptance 5). The Linux restart check is T-027.
 
 Spec: `docs/superpowers/specs/2026-12-17-terminal-design.md`. Plan: `docs/superpowers/plans/2026-12-17-terminal.md`. Research: `docs/terminal-research.md`.
 Evidence: `.superpowers/sdd/2026-12-17-terminal/task-10-evidence/` (the "ev/" below). Hosts on f8a4380: this Mac, kiot, Windows desktop.
@@ -56,8 +56,8 @@ Evidence: `.superpowers/sdd/2026-12-17-terminal/task-10-evidence/` (the "ev/" be
 Also: a kiot terminal opened from this Mac's app ran `ls -la`, came back the same after a detach and reattach, and closed (ev/kiot-*.png, ev/kiot-close-log.txt). A 1 MB paste (10 000 lines, agent terminal_input) into `cat > big2.txt` with echo on, cove Dev B attached: the file had 1 000 000 bytes within 5 s and typing after it answered at once (ev/paste-1mb-after.png). No zombie shells under cove-host on kiot or this Mac after each restart.
 
 ## Notes
-- Downloading a relative path fails in zsh after a `cd`: zsh does not report its folder (no OSC 7), so the host resolves the name in the folder the shell started in. Right-click `inner.txt` after `cd src` gave "cannot download inner.txt: No such file or directory" (ev/zsh-relative-download.png). fish reports its folder; an absolute path works in every shell.
+- Downloading a relative path fails in zsh after a `cd`: zsh does not report its folder (no OSC 7), so the host resolves the name in the folder the shell started in. Right-click `inner.txt` after `cd src` gave "cannot download inner.txt: No such file or directory" (ev/zsh-relative-download.png). fish reports its folder; an absolute path works in every shell. Fix: T-028.
 - The host logs each terminal it closes with the caller and the reason: `terminal closed … by=<caller> why="a close request" | "its project was deleted"`, `the terminal's shell exited … code=…`, a restart that does not keep terminals logs each one, and an agent's close_terminal logs `an agent closes a terminal … agent=<address>` (ev/mac-close-log.txt).
 
 ## Next
-On an iPhone and a Linux host, run the checks in **verify**; then move the card to Done.
+On an iPhone, run the checks in **verify**; then move the card to Done.

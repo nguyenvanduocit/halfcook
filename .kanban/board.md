@@ -5,6 +5,10 @@
 - [T-004](tasks/T-004-new-session-is-a-draft-screen.md) New session is a draft screen, not a real session — high/M
 
 ## Todo
+- [T-030](tasks/T-030-claude-code-agent-not-a-local-path.md) The workspace builds without a sibling claude-code-agent folder — high/S
+- [T-028](tasks/T-028-download-follows-shell-folder.md) Download of a relative path follows the shell's current folder — medium/S
+- [T-029](tasks/T-029-terminal-memory-counters.md) The host reports terminal memory, so idle suspend can be shown — medium/S
+- [T-027](tasks/T-027-terminal-restart-on-linux.md) A terminal survives a host restart on Linux — medium/S
 - [T-024](tasks/T-024-watcher-always-hears-the-end.md) A watcher always hears how its watch ended — high/M
 - [T-019](tasks/T-019-child-sessions.md) Forks and side chats — high/L
 - [T-017](tasks/T-017-ai-session-titles.md) AI session titles — high/S
