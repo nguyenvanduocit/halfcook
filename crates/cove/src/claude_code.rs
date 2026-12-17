@@ -90,6 +90,8 @@ struct Group {
     folder: String,
     /// Cove has no project for the folder yet: opening makes one.
     new_project: bool,
+    /// The folder is gone from the host: its conversations cannot be opened.
+    missing: bool,
     items: Vec<Item>,
 }
 
@@ -181,6 +183,7 @@ fn groups(list: &[ClaudeCodeSession], query: &str, filter: &str, now: i64) -> (V
             None => out.push(Group {
                 folder: c.cwd.clone(),
                 new_project: c.project.is_none(),
+                missing: c.missing,
                 items: vec![it],
             }),
         }
@@ -233,7 +236,8 @@ fn actions(app: &App, it: &Item) -> Element {
     }
 }
 
-fn session_row(app: &App, it: &Item) -> Element {
+/// A conversation's row; `openable` is false when its folder is gone, and the row then offers nothing.
+fn session_row(app: &App, it: &Item, openable: bool) -> Element {
     let t = theme();
     let (label, variant) = match it.found {
         Found::Idle => ("Idle", BadgeVariant::Secondary),
@@ -279,7 +283,11 @@ fn session_row(app: &App, it: &Item) -> Element {
         .border_color(t.border)
         .child(info)
         .child(div().flex_shrink(0.0).child(badge(variant).child(label)))
-        .child(div().flex_shrink(0.0).child(actions(app, it)))
+        .child(div().flex_shrink(0.0).child(if openable {
+            actions(app, it)
+        } else {
+            Element::Empty
+        }))
         .into_element()
 }
 
@@ -299,7 +307,13 @@ fn group(app: &App, g: &Group) -> Element {
                 .truncate(true)
                 .min_width(0.0),
         );
-    if g.new_project {
+    if g.missing {
+        header = header.child(
+            div()
+                .flex_shrink(0.0)
+                .child(badge(BadgeVariant::Destructive).child("folder missing")),
+        );
+    } else if g.new_project {
         header = header.child(
             div()
                 .flex_shrink(0.0)
@@ -314,7 +328,7 @@ fn group(app: &App, g: &Group) -> Element {
         .overflow_x(Overflow::Hidden)
         .child(header);
     for it in &g.items {
-        out = out.child(session_row(app, it));
+        out = out.child(session_row(app, it, !g.missing));
     }
     out.into_element()
 }

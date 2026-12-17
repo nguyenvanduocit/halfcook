@@ -143,6 +143,9 @@ pub struct ClaudeCodeSession {
     pub claude_session: String,
     /// The folder it works in.
     pub cwd: String,
+    /// `cwd` no longer exists on the host, so the conversation cannot be opened.
+    #[serde(default)]
+    pub missing: bool,
     /// Its name, else its first prompt.
     pub title: String,
     /// When its transcript last changed (RFC 3339).

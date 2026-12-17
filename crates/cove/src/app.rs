@@ -2064,6 +2064,7 @@ mod tests {
         let cc = |id: &str, cwd: &str, title: &str, running: Option<ClaudeCodeState>, in_cove: bool| {
             ClaudeCodeSession {
                 claude_session: id.into(),
+                missing: cwd.starts_with("/private/"),
                 cwd: cwd.into(),
                 title: title.into(),
                 updated_at: "2026-12-17T09:00:00Z".into(),

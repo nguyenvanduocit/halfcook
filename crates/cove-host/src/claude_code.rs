@@ -177,7 +177,9 @@ fn describe(head: &[String], tail: &[String]) -> (Option<String>, Option<String>
     let first_prompt = || {
         head.iter().find_map(|l| {
             entries(l).into_iter().find_map(|e| match e {
-                Entry::Prompt { text, .. } => Some(text),
+                Entry::Prompt {
+                    text, origin: None, ..
+                } => Some(text),
                 _ => None,
             })
         })
@@ -224,7 +226,7 @@ pub fn history(path: &Path, claude_session: &str, host: &str) -> std::io::Result
     for line in file.lines() {
         for entry in entries(&line?) {
             let event = match entry {
-                Entry::Prompt { text, .. } => {
+                Entry::Prompt { text, origin, .. } => {
                     if std::mem::replace(&mut turn_open, true) {
                         out.push(EventKind::Done { cost_usd: None });
                     }
@@ -232,16 +234,19 @@ pub fn history(path: &Path, claude_session: &str, host: &str) -> std::io::Result
                         text,
                         images: vec![],
                         files: vec![],
-                        from: None,
+                        // As a live session shows a turn Claude Code started itself.
+                        from: origin.map(|o| cove_proto::PromptFrom::Other { origin: Some(o) }),
                     }
                 }
-                Entry::Event(AgentEvent::Message { uuid }) => EventKind::ClaudeMessage {
-                    uuid,
-                    claude_session: claude_session.to_owned(),
-                },
-                Entry::Event(e) => match crate::mapping::map_event(&e, host) {
-                    Some(kind) => kind,
-                    None => continue,
+                Entry::Event(e) => match *e {
+                    AgentEvent::Message { uuid } => EventKind::ClaudeMessage {
+                        uuid,
+                        claude_session: claude_session.to_owned(),
+                    },
+                    e => match crate::mapping::map_event(&e, host) {
+                        Some(kind) => kind,
+                        None => continue,
+                    },
                 },
                 _ => continue,
             };
@@ -328,6 +333,7 @@ pub fn list(
                 in_cove: in_cove.get(&t.claude_session).cloned(),
                 running: proc.as_ref().map(|(r, tree)| process(r, tree)),
                 claude_session: t.claude_session,
+                missing: !Path::new(&cwd).is_dir(),
                 cwd,
             })
         })
