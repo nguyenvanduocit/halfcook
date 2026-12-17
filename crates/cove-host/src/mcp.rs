@@ -535,7 +535,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "terminal_wait",
-                "Waits on a terminal, then answers like `terminal_screen` plus `reason`: `matched` when the screen's lines as `terminal_screen` gives them (trailing blanks trimmed), joined by newlines, match the regular expression `pattern`; `quiet` when no output came for `quiet_ms` milliseconds (default 500 without `pattern`; with `pattern`, only when `quiet_ms` is given); `exited` when the shell ended; `timeout` after `timeout_ms` (default 30000, at most 600000).",
+                "Waits on a terminal, then answers like `terminal_screen` plus `reason`: `matched` when the screen's lines as `terminal_screen` gives them (trailing blanks trimmed), joined by newlines, match the regular expression `pattern`; `quiet` when no output came for `quiet_ms` milliseconds, counted from the start of the call, so a command slow to print can end the wait (default 500 without `pattern`; with `pattern` there is no default: the wait ends on a match, the shell's exit or the timeout unless `quiet_ms` is given); `exited` when the shell ended; `timeout` after `timeout_ms` (default 30000, at most 600000). The screen includes the echo of what was typed and earlier output, so write a `pattern` that only the new output matches.",
                 json!({
                     "terminal": term,
                     "pattern": { "type": "string" },
