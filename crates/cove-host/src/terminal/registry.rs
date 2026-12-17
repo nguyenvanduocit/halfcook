@@ -68,7 +68,6 @@ enum Job {
     /// The terminal's row changed; tell the apps (at most once per [`PUSH_EVERY`] per terminal).
     Changed(TerminalId, ProjectId),
     /// Answer once every job asked for before is done.
-    #[cfg(unix)]
     Flush(std::sync::mpsc::SyncSender<()>),
 }
 
@@ -128,7 +127,6 @@ impl Shared {
     }
 
     /// Waits (up to 5 s) until every save and removal asked for so far is on disk.
-    #[cfg(unix)]
     fn flush(&self) {
         let (done, flushed) = std::sync::mpsc::sync_channel(1);
         if self.jobs.send(Job::Flush(done)).is_err()
@@ -184,7 +182,6 @@ fn write_records(
                     tracing::warn!(path = %files.display(), error = %e, "cannot remove the terminal's files");
                 }
             }
-            #[cfg(unix)]
             Some(Job::Flush(done)) => {
                 let _ = done.send(());
             }
@@ -411,7 +408,8 @@ impl Terminals {
         Ok(self.get(terminal)?.screen_text(scrollback))
     }
 
-    /// Readies the terminals for the program a restart `exec`s, and every record is on disk when this returns.
+    /// Readies the terminals for the program a restart `exec`s, and every record is on disk when this returns, with
+    /// the last screen of every terminal not kept: one whose shell ended, or ends here.
     ///
     /// With `keep`, every running terminal stops reading its PTY at once and saves its screen; their masters are to
     /// be handed over from `first_index` on, in order. A reader that has not stopped within [`RESTART_WAIT`] waits
@@ -451,14 +449,24 @@ impl Terminals {
             terminal.kill();
         }
         wait_for_readers(ending.iter(), Instant::now() + KILL_REAP);
+        for terminal in self.all() {
+            if !handover.kept.iter().any(|k| k.id == terminal.id) {
+                terminal.save_screen();
+            }
+        }
         self.shared.flush();
         handover
     }
 
-    /// Windows cannot hand a pseudoconsole to another process: its shells end with the host.
+    /// Windows cannot hand a pseudoconsole to another process: its shells end with the host, and every terminal
+    /// comes back ended with the screen saved here.
     #[cfg(windows)]
     #[must_use]
     pub fn for_restart(&self, _first_index: usize, _keep: bool) -> Handover {
+        for terminal in self.all() {
+            terminal.save_screen();
+        }
+        self.shared.flush();
         Handover::default()
     }
 

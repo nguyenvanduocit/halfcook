@@ -13,8 +13,8 @@ use cove_term::{ClientId, ClientQueue, Frame, MAX_CHUNK, Push, Screen, SizeOwner
 use tokio::sync::{Notify, mpsc};
 
 #[cfg(unix)]
-use super::registry::{Kept, write_private};
-use super::registry::{Record, Shared};
+use super::registry::Kept;
+use super::registry::{Record, Shared, write_private};
 use super::{Ended, Pty, SCROLLBACK};
 
 /// Writes waiting for the shell's input, from all apps and the screen's answers together.
@@ -519,6 +519,26 @@ impl Terminal {
         }
     }
 
+    /// Writes the screen in memory to `<id>.snap`, and the record that holds its size, so the host a restart starts
+    /// shows it: the last screen of a shell that ended, or one the restart ends. Nothing for a closed terminal.
+    pub(super) fn save_screen(&self) {
+        let state = self.state();
+        if state.closed {
+            return;
+        }
+        let Some(screen) = state.screen.as_ref() else {
+            return;
+        };
+        let path = self.shared.snapshot_path(&self.id);
+        if let Err(e) = write_private(&path, &cove_term::snapshot(screen)) {
+            tracing::warn!(path = %path.display(), error = %e, "cannot save the terminal's screen for the restart");
+            return;
+        }
+        let record = state.record.clone();
+        drop(state);
+        self.shared.save(&record);
+    }
+
     /// Hangs the shell up and ends every app's stream. Returns the project it was in.
     pub(super) fn close(&self) -> ProjectId {
         self.input
@@ -669,11 +689,13 @@ impl State {
     pub(super) fn screen(&mut self, shared: &Shared) -> &mut Screen {
         let (cols, rows) = (self.record.cols, self.record.rows);
         if self.screen.is_none() && self.on_disk {
-            // Once loaded, the screen in memory is the only current one: the file would show an older screen
-            // after a crash. A handed-over terminal's file is the next host's.
+            // While the shell runs, the screen in memory is the only current one once loaded: the file would show
+            // an older screen after a crash. An ended shell's screen never changes, so its file stays the copy that
+            // outlives a crash. A handed-over terminal's file is the next host's.
             let path = shared.snapshot_path(&self.record.info.id);
             let loaded = super::suspend::load(&path, cols, rows);
-            let removed = if self.handed_over {
+            let running = self.record.info.status == TerminalStatus::Running;
+            let removed = if self.handed_over || !running {
                 Ok(())
             } else {
                 std::fs::remove_file(&path)
