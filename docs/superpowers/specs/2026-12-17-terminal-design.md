@@ -153,10 +153,11 @@ an attach loads the snapshot back first. Scrollback is limited to 10 000 lines p
 
 ### Surviving a cove-host restart (macOS, Linux)
 
-Before `exec`, the host clears close-on-exec on each terminal's PTY master fd, writes each terminal's snapshot to disk
-and records `{ id, project, fd, child pid, pgid, snapshot path, title, folder, created }` in `restart.json`
-(`crates/cove-host/src/restart.rs`). After `exec` the new host reopens them, loads the snapshots and keeps reading;
-shells see no change. `scripts/install-host.sh` and `cove-host reload` must use this `exec` restart rather than
+Before `exec`, the host stops reading each terminal's PTY, writes its snapshot to disk, records
+`{ id, project, hand-over index, child pid, pgid, snapshot path, title, folder, created }` in `restart.json`
+(`crates/cove-host/src/restart.rs`) and passes the PTY masters to the program it `exec`s with `SCM_RIGHTS`, after the
+Claude Code pipes (`crates/cove-host/src/handover.rs`). After `exec` the new host takes the masters back by index, loads
+the snapshots and keeps reading, so output written during the restart reaches the screen; shells see no change. `scripts/install-host.sh` and `cove-host reload` must use this `exec` restart rather than
 `launchctl kickstart -k` (`crates/cove-host/src/launchd.rs:97-99`), which kills the process. A crash or an external kill
 still ends the shells. This happens when the host setting "Keep terminals running when the host restarts" is on (the
 default); off, a restart ends the shells.
