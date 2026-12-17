@@ -146,6 +146,9 @@ type Pending = oneshot::Sender<Result<Response, NetError>>;
 pub const PING_EVERY: Duration = Duration::from_secs(10);
 /// A connection that has heard nothing from the host for this long is closed (and redialed).
 pub const DEAD_AFTER: Duration = Duration::from_secs(30);
+/// How long a binary link's closing handshake may take. A peer gone silent while the send buffer is
+/// full never takes the close frame, so the link would never end and the app would never reattach.
+pub(crate) const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// One control connection. Requests are answered out of order by id; pushes fan out to subscribers.
 pub struct Control {
@@ -599,7 +602,7 @@ fn pump(ws: Ws, send: bool) -> Duplex {
             () = write => {}
             () = read => {}
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(CLOSE_WITHIN, sink.close()).await;
     });
     Duplex { rx, tx }
 }

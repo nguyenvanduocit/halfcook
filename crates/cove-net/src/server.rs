@@ -689,5 +689,5 @@ async fn binary_session(
         () = write => {}
         () = read => {}
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(crate::client::CLOSE_WITHIN, sink.close()).await;
 }
