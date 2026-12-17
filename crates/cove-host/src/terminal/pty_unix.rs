@@ -13,7 +13,6 @@ use std::sync::{Mutex, PoisonError};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, FdFlags};
 use rustix::process::{Pid, Signal, WaitOptions};
-use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
 
 use super::{HANGUP_GRACE, TERM_ENV};
@@ -124,6 +123,9 @@ impl Pty {
     }
 
     /// The shell's exit code if it has exited (128 + the signal if a signal ended it), without blocking.
+    ///
+    /// Keep a [`PtyReader`] draining the output until it reads end of file, after [`Pty::hangup`] too: on macOS a
+    /// shell whose output nobody reads cannot finish exiting, and this stays `None`.
     pub fn wait(&self) -> io::Result<Option<i32>> {
         let mut exit = self.exit.lock().unwrap_or_else(PoisonError::into_inner);
         if exit.is_none() {
@@ -139,23 +141,53 @@ impl Pty {
         Ok(*exit)
     }
 
-    /// Hangs the shell up: `SIGHUP` to its process group now, `SIGKILL` to the group 3 s later. Returns at once.
+    /// Hangs the terminal up, returning at once: `SIGHUP` now, then 3 s later `SIGKILL` to whichever of those groups
+    /// is still alive. The groups are the shell's and the terminal's foreground job's (a job-control shell runs each
+    /// job in its own group), so a foreground job that ignores `SIGHUP` still ends. A background job that ignores it
+    /// is not reached.
+    ///
+    /// Keep a [`PtyReader`] draining the output until end of file: on macOS a killed shell whose output nobody reads
+    /// cannot finish exiting.
     pub fn hangup(&self) {
-        let group = match pid(self.pgid) {
+        let shell = match pid(self.pgid) {
             Ok(group) => group,
             Err(e) => return tracing::warn!("pty: no process group to hang up: {e}"),
         };
-        // ESRCH: the group is already gone.
-        let _ = rustix::process::kill_process_group(group, Signal::HUP);
+        let mut groups = vec![shell];
+        add_foreground(&mut groups, self.master.as_fd());
+        for &group in &groups {
+            // ESRCH: the group is already gone.
+            let _ = rustix::process::kill_process_group(group, Signal::HUP);
+        }
+        // The foreground group is read again at the deadline (the shell may have started another job by then), so
+        // the thread keeps its own copy of the master.
+        let master = self.master.as_fd().try_clone_to_owned();
         let killer = std::thread::Builder::new()
             .name("pty-hangup".to_owned())
             .spawn(move || {
                 std::thread::sleep(HANGUP_GRACE);
-                let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                if let Ok(master) = &master {
+                    add_foreground(&mut groups, master.as_fd());
+                }
+                for group in groups {
+                    // Only a group that still has a member: one that emptied has no process to end.
+                    if rustix::process::test_kill_process_group(group).is_ok() {
+                        let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                    }
+                }
             });
         if let Err(e) = killer {
             tracing::warn!("pty: cannot schedule SIGKILL for group {}: {e}", self.pgid);
         }
+    }
+}
+
+/// Adds the terminal's foreground process group to `groups` unless it is there already.
+fn add_foreground(groups: &mut Vec<Pid>, master: BorrowedFd<'_>) {
+    if let Ok(group) = rustix::termios::tcgetpgrp(master)
+        && !groups.contains(&group)
+    {
+        groups.push(group);
     }
 }
 
@@ -178,15 +210,14 @@ pub fn pty_exec(folder: &Path, shell: &Path) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", shell.display()))
 }
 
-/// A new master, close-on-exec so no other program the host starts holds it.
+/// A new master, close-on-exec from the moment it opens so no program another thread starts holds it. `/dev/ptmx`
+/// is opened directly because macOS's `posix_openpt` takes no close-on-exec flag.
 fn open_master() -> io::Result<OwnedFd> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-    // posix_openpt takes no close-on-exec flag here; it is set right after.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
-    let master = rustix::pty::openpt(flags)?;
-    rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+    let master = rustix::fs::open(
+        "/dev/ptmx",
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
     rustix::pty::grantpt(&master)?;
     rustix::pty::unlockpt(&master)?;
     Ok(master)
