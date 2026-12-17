@@ -1,5 +1,5 @@
 //! The host's terminals: which exist, their records on disk, and the requests apps make of them.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,8 +55,16 @@ pub(super) struct Shared {
     pub(super) dir: PathBuf,
     /// The records writer (`write_records`): file writes and pushes stay off the PTY reader threads.
     jobs: std::sync::mpsc::Sender<Job>,
+    unsaved: Mutex<Unsaved>,
+}
+
+#[derive(Default)]
+struct Unsaved {
     /// The latest record per terminal not yet written; a newer one replaces it.
-    unsaved: Mutex<HashMap<TerminalId, Record>>,
+    records: HashMap<TerminalId, Record>,
+    /// Terminals removed: a save asked for after the removal (output read as the terminal closed) is dropped, so a
+    /// closed terminal never comes back from its record.
+    removed: HashSet<TerminalId>,
 }
 
 /// Work for the records writer, done in the order it was asked for.
@@ -80,7 +88,7 @@ impl Shared {
         let shared = Arc::new(Shared {
             dir,
             jobs,
-            unsaved: Mutex::new(HashMap::new()),
+            unsaved: Mutex::new(Unsaved::default()),
         });
         let writer = Arc::downgrade(&shared);
         std::thread::Builder::new()
@@ -102,14 +110,19 @@ impl Shared {
         self.dir.join(id.0.as_str())
     }
 
-    fn unsaved(&self) -> MutexGuard<'_, HashMap<TerminalId, Record>> {
+    fn unsaved(&self) -> MutexGuard<'_, Unsaved> {
         self.unsaved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Saves the record soon, on the records writer.
     pub(super) fn save(&self, record: &Record) {
         let id = record.info.id.clone();
-        let queued = self.unsaved().insert(id.clone(), record.clone()).is_some();
+        let mut unsaved = self.unsaved();
+        if unsaved.removed.contains(&id) {
+            return;
+        }
+        let queued = unsaved.records.insert(id.clone(), record.clone()).is_some();
+        drop(unsaved);
         if !queued {
             let _ = self.jobs.send(Job::Save(id));
         }
@@ -117,7 +130,10 @@ impl Shared {
 
     /// Removes the terminal's files, after any save already asked for.
     fn remove(&self, id: &TerminalId) {
-        self.unsaved().remove(id);
+        let mut unsaved = self.unsaved();
+        unsaved.records.remove(id);
+        unsaved.removed.insert(id.clone());
+        drop(unsaved);
         let _ = self.jobs.send(Job::Remove(id.clone()));
     }
 
@@ -161,7 +177,7 @@ fn write_records(
         match job {
             Some(Job::Save(id)) => {
                 let Some(shared) = shared.upgrade() else { break };
-                let record = shared.unsaved().remove(&id);
+                let record = shared.unsaved().records.remove(&id);
                 if let Some(record) = record {
                     write_record(&shared.record_path(&id), &record);
                 }
