@@ -400,8 +400,13 @@ impl Terminals {
 
     /// Stores `files` for the terminal's shell as a session's files are stored
     /// (`<state>/terminals/<id>/files/<hash>/<name>`, [`crate::files::FileStore`]). Returns their paths in order.
+    /// Nothing is stored for a shell that has ended: no one could paste them.
     pub fn store_files(&self, terminal: &TerminalId, files: &[FileInput]) -> Result<Vec<PathBuf>, StoreError> {
-        let terminal = self.get(terminal).map_err(|_| StoreError::NotFound(format!("terminal {terminal}")))?;
+        let not_found = || StoreError::NotFound(format!("terminal {terminal}"));
+        let terminal = self.get(terminal).map_err(|_| not_found())?;
+        if terminal.pids().is_none() {
+            return Err(not_found());
+        }
         files
             .iter()
             .map(|f| self.files.put(&terminal.id.0, f).map(|(_, path)| path))
