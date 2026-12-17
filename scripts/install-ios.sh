@@ -3,6 +3,7 @@
 #   scripts/install-ios.sh [device|sim]
 # IOS_DEVICE names the device for devicectl (default: the first paired iPhone). IOS_PROFILE is a provisioning
 # profile covering IOS_BUNDLE_ID and that device (default: the team's wildcard development profile).
+# COVE_IOS_TEAM is the Apple Developer Team ID that signs the app.
 # COVE_SHADCN_PATH builds gui and shadcn from a local shadcn-rs checkout, as scripts/cargo does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
