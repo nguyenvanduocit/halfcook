@@ -25,6 +25,19 @@ fn assert_same(a: &Screen, b: &Screen) {
 }
 
 #[test]
+fn snapshot_replays_a_tab_as_the_cell_it_occupies() {
+    let mut screen = Screen::new(80, 24, 100);
+    screen.feed(b"a\tb\r\n");
+    let mut fresh = Screen::new(80, 24, 100);
+    fresh.feed(&snapshot(&screen));
+    for s in [&screen, &fresh] {
+        assert_eq!(s.cells().cell(0, 8).unwrap().ch, 'b');
+        assert_eq!(s.cells().cell(0, 1).unwrap().ch, ' ');
+    }
+    assert_same(&screen, &fresh);
+}
+
+#[test]
 fn snapshot_reproduces_the_grid() {
     let mut screen = Screen::new(80, 24, 1000);
     for n in 0..40 {

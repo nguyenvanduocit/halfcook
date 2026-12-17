@@ -42,7 +42,9 @@ pub(crate) fn dump(screen: &Screen) -> Dump {
             }
             skip_next = vs16_widened(cell);
             style.switch_to(Style::of(cell), &mut out);
-            out.push(if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            // A tab stores '\t' in the cell where it started; replayed, it would jump to the next
+            // tab stop instead of painting this one cell.
+            out.push(if cell.c == '\t' || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
                 ' '
             } else {
                 cell.c

@@ -391,7 +391,8 @@ pub(crate) fn vs16_widened(cell: &RawCell) -> bool {
 
 fn view_cell(raw: &RawCell) -> Cell {
     Cell {
-        ch: raw.c,
+        // A tab stores '\t' in the cell where it started; it draws as the blank it is.
+        ch: if raw.c == '\t' { ' ' } else { raw.c },
         extra: raw
             .zerowidth()
             .filter(|z| !z.is_empty())
