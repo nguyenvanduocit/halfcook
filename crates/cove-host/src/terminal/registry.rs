@@ -397,6 +397,17 @@ impl Terminals {
         self.get(terminal)?.paste(text).await
     }
 
+    /// Types `text` (a `\n` is Enter), then `keys`, into the terminal's shell, as an agent does. `NotFound` once the
+    /// shell has ended.
+    pub async fn type_in(&self, terminal: &TerminalId, text: &str, keys: &[cove_proto::TerminalKey]) -> Result<(), ErrorCode> {
+        self.get(terminal)?.type_in(text, keys).await
+    }
+
+    /// The terminal's screen as text, with up to `scrollback` lines above it.
+    pub fn screen(&self, terminal: &TerminalId, scrollback: usize) -> Result<cove_proto::TerminalScreen, ErrorCode> {
+        Ok(self.get(terminal)?.screen_text(scrollback))
+    }
+
     /// Readies the terminals for the program a restart `exec`s, and every record is on disk when this returns.
     ///
     /// With `keep`, every running terminal stops reading its PTY at once and saves its screen; their masters are to

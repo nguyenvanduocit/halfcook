@@ -1512,6 +1512,7 @@ impl Daemon {
                 project,
                 cols,
                 rows,
+                folder,
             } => {
                 let found = self.ctx.store().project(&project);
                 let Some(found) = found else {
@@ -1526,10 +1527,20 @@ impl Daemon {
                         format!("{} no longer exists on this host", found.path),
                     ));
                 }
+                let start = match folder {
+                    Some(f) => Path::new(&found.path).join(f),
+                    None => PathBuf::from(&found.path),
+                };
+                if !start.is_dir() {
+                    return Err(error(
+                        ErrorCode::InvalidPath,
+                        format!("{} is not a folder on this host", start.display()),
+                    ));
+                }
                 let terminals = self.terminals.clone();
                 let opened = project.clone();
                 let terminal = tokio::task::spawn_blocking(move || {
-                    terminals.open(&opened, Path::new(&found.path), cols, rows)
+                    terminals.open(&opened, &start, cols, rows)
                 })
                 .await
                 .map_err(|e| error(ErrorCode::Internal, format!("cannot start a terminal: {e}")))?
@@ -1600,6 +1611,34 @@ impl Daemon {
                     .await
                     .map_err(not_found)?;
                 Response::Ok
+            }
+            Request::TerminalInput {
+                terminal,
+                text,
+                keys,
+            } => {
+                if !self.terminals.exists(&terminal) {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("terminal {terminal} not found"),
+                    ));
+                }
+                self.terminals
+                    .type_in(&terminal, &text, &keys)
+                    .await
+                    .map_err(|code| error(code, format!("terminal {terminal} has ended")))?;
+                Response::Ok
+            }
+            Request::TerminalScreen {
+                terminal,
+                scrollback,
+            } => {
+                let scrollback = usize::try_from(scrollback).unwrap_or(usize::MAX);
+                let screen = self
+                    .terminals
+                    .screen(&terminal, scrollback)
+                    .map_err(|code| error(code, format!("terminal {terminal} not found")))?;
+                Response::TerminalScreen { screen }
             }
             // Answered `Ok` once the file is there to read; the server then issues the ticket `open_download` redeems.
             Request::Download { terminal, path } => {

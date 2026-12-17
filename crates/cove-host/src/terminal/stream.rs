@@ -436,6 +436,40 @@ impl Terminal {
         }
     }
 
+    /// An agent types `text` (a `\n` is Enter), then `keys`, encoded for the program's modes. No app becomes the size
+    /// owner: it counts as typing only while no app is attached. Fails when the shell has ended.
+    pub(super) async fn type_in(&self, text: &str, keys: &[cove_proto::TerminalKey]) -> Result<(), ErrorCode> {
+        let bytes = {
+            let mut state = self.state();
+            if !state.has_clients() {
+                // As an app's typing does: a size the PTY refused is tried again.
+                self.apply_size(&mut state, None);
+            }
+            let modes = state.screen(&self.shared).modes();
+            super::text::typed(text, keys, &modes)
+        };
+        let input = self.input().ok_or(ErrorCode::NotFound)?;
+        input.send(bytes).await.map_err(|_| ErrorCode::NotFound)
+    }
+
+    /// The screen as text, with up to `scrollback` lines above it.
+    pub(super) fn screen_text(&self, scrollback: usize) -> cove_proto::TerminalScreen {
+        let mut state = self.state();
+        let (seq, cols, rows) = (state.seq, state.record.cols, state.record.rows);
+        let (lines, cursor) = super::text::lines(state.screen(&self.shared), scrollback);
+        let info = &state.record.info;
+        cove_proto::TerminalScreen {
+            lines,
+            cursor,
+            title: info.title.clone(),
+            cwd: info.folder.clone(),
+            status: info.status.clone(),
+            cols,
+            rows,
+            seq,
+        }
+    }
+
     /// `text` typed as a paste (bracketed when the program asked for it). Fails when the shell has ended.
     pub(super) async fn paste(&self, text: &str) -> Result<(), ErrorCode> {
         let modes = self.state().screen(&self.shared).modes();

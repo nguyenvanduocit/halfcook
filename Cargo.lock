@@ -1159,6 +1159,7 @@ dependencies = [
  "futures-util",
  "listeners",
  "portable-pty",
+ "regex",
  "reqwest",
  "rpassword",
  "rustix 1.1.6",

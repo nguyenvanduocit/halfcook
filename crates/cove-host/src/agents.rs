@@ -51,6 +51,7 @@ impl AgentError {
 mod notice;
 pub mod query;
 mod render;
+pub mod terminals;
 
 use notice::Notice;
 

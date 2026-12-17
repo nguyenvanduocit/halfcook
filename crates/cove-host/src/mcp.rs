@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::agents::query::{Archived, LIMIT_MAX, PageRequest, ProjectQuery, SessionQuery};
+use crate::agents::terminals::{TerminalAddr, WaitFor};
 use crate::agents::{AgentError, Agents};
 use crate::files::read_attachments;
 
@@ -30,6 +31,12 @@ pub const SERVER: &str = "cove";
 /// Default and longest `wait`, in seconds.
 const WAIT_DEFAULT_S: u64 = 60;
 const WAIT_MAX_S: u64 = 600;
+/// Most scrollback lines `terminal_screen` returns.
+const SCROLLBACK_MAX: u32 = 10_000;
+/// `terminal_wait`'s quiet time, and its default and longest wait, in milliseconds.
+const QUIET_DEFAULT_MS: u64 = 500;
+const TERMINAL_WAIT_DEFAULT_MS: u64 = 30_000;
+const TERMINAL_WAIT_MAX_MS: u64 = 600_000;
 
 fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T, AgentError> {
     let v = args.get(key).cloned().unwrap_or(Value::Null);
@@ -51,6 +58,34 @@ async fn addr(a: &Agents, args: &Value, key: &str) -> Result<AgentAddr, AgentErr
         return a.locate(&SessionLink::from_str(&s).map_err(bad)?).await;
     }
     AgentAddr::from_str(&s).map_err(bad)
+}
+
+/// The terminal `key` names: `<host>/<terminal>`.
+fn terminal(args: &Value, key: &str) -> Result<TerminalAddr, AgentError> {
+    arg::<String>(args, key)?.parse()
+}
+
+/// What ends a `terminal_wait`. Without `pattern`, it also ends after `QUIET_DEFAULT_MS` of quiet unless `quiet_ms`
+/// says otherwise; with one, only an explicit `quiet_ms` does.
+fn wait_for(args: &Value) -> Result<WaitFor, AgentError> {
+    let pattern = opt::<String>(args, "pattern")?
+        .map(|p| {
+            regex::Regex::new(&p).map_err(|e| AgentError::BadInput(format!("argument pattern: {e}")))
+        })
+        .transpose()?;
+    let quiet = match (opt::<u64>(args, "quiet_ms")?, &pattern) {
+        (Some(ms), _) => Some(ms),
+        (None, None) => Some(QUIET_DEFAULT_MS),
+        (None, Some(_)) => None,
+    };
+    let timeout = opt::<u64>(args, "timeout_ms")?
+        .unwrap_or(TERMINAL_WAIT_DEFAULT_MS)
+        .clamp(1, TERMINAL_WAIT_MAX_MS);
+    Ok(WaitFor {
+        pattern,
+        quiet: quiet.map(Duration::from_millis),
+        timeout: Duration::from_millis(timeout),
+    })
 }
 
 /// `archived`: `false` (default) hides archived sessions, `true` keeps only them, `"any"` keeps all.
@@ -122,6 +157,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
     let order = json!({ "type": "string", "enum": ["asc", "desc"] });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": LIMIT_MAX });
     let cursor = json!({ "type": "string", "description": "`next_cursor` of the previous page" });
+    let term = json!({ "type": "string", "description": "A terminal: its address <host>/<terminal>, as `terminals` and `open_terminal` give it" });
     SdkMcpServer::new(SERVER)
         .tool(tool(
             agents,
@@ -423,6 +459,102 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             |a, _, args| async move {
                 let turns = opt::<u32>(&args, "turns")?.unwrap_or(1).max(1);
                 a.transcript(&addr(&a, &args, "target").await?, turns, opt(&args, "before_seq")?).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "terminals",
+                "The terminals of every cove host (or of `host`), of every project (or of `project`), each with its address (<host>/<terminal>), project, title, folder, status and creation time. They are the terminals people see in a project's sidebar. Hosts that did not answer are listed in `failed_hosts`.",
+                json!({ "host": host, "project": { "type": "string" } }),
+                &[],
+            ),
+            |a, _, args| async move {
+                a.terminals(opt(&args, "host")?, opt::<String>(&args, "project")?.map(ProjectId)).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "open_terminal",
+                "Opens a terminal in a project of a host: a login shell in the project's folder, or in `folder` (absolute, or relative to the project's folder). Returns its address. It shows in the project's sidebar like any terminal: people can watch it and type along, and it runs until `close_terminal` or until someone closes it.",
+                json!({ "host": host, "project": { "type": "string" }, "folder": { "type": "string" } }),
+                &["host", "project"],
+            ),
+            |a, _, args| async move {
+                let host: String = arg(&args, "host")?;
+                let project = ProjectId(arg(&args, "project")?);
+                a.open_terminal(&host, project, opt(&args, "folder")?)
+                    .await
+                    .map(|addr| json!({ "address": addr.to_string() }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "terminal_input",
+                "Types into a terminal: `text` as typed (a \\n is Enter), then `keys` by name: enter, tab, esc, backspace, up, down, left, right, home, end, pageup, pagedown, delete, ctrl-<letter>, alt-<character>. Keys are sent the way the program in the terminal expects them. Returns as soon as the input is written; read the result with `terminal_wait` or `terminal_screen`. Refused once the shell has ended.",
+                json!({
+                    "terminal": term,
+                    "text": { "type": "string" },
+                    "keys": { "type": "array", "items": { "type": "string" } }
+                }),
+                &["terminal"],
+            ),
+            |a, _, args| async move {
+                let target = terminal(&args, "terminal")?;
+                let keys = opt::<Vec<String>>(&args, "keys")?
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|k| crate::agents::terminals::key(k))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let text = opt(&args, "text")?.unwrap_or_default();
+                a.terminal_input(&target, text, keys).await.map(|()| json!({ "typed": true }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "terminal_screen",
+                "A terminal's screen as text: `lines` (trailing blanks trimmed), the `cursor` (its line in `lines` and its column), the `title`, the shell's folder (`cwd`), `status`, and the size (`cols`, `rows`). `scrollback` adds up to that many lines from above the screen (default 0, at most 10000). `seq` changes whenever output arrives.",
+                json!({ "terminal": term, "scrollback": { "type": "integer", "minimum": 0, "maximum": SCROLLBACK_MAX } }),
+                &["terminal"],
+            ),
+            |a, _, args| async move {
+                let target = terminal(&args, "terminal")?;
+                let scrollback = opt::<u32>(&args, "scrollback")?.unwrap_or(0).min(SCROLLBACK_MAX);
+                a.terminal_screen(&target, scrollback).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "terminal_wait",
+                "Waits on a terminal, then answers like `terminal_screen` plus `reason`: `matched` when the screen's lines as `terminal_screen` gives them (trailing blanks trimmed), joined by newlines, match the regular expression `pattern`; `quiet` when no output came for `quiet_ms` milliseconds (default 500 without `pattern`; with `pattern`, only when `quiet_ms` is given); `exited` when the shell ended; `timeout` after `timeout_ms` (default 30000, at most 600000).",
+                json!({
+                    "terminal": term,
+                    "pattern": { "type": "string" },
+                    "quiet_ms": { "type": "integer", "minimum": 0 },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": TERMINAL_WAIT_MAX_MS }
+                }),
+                &["terminal"],
+            ),
+            |a, _, args| async move {
+                let target = terminal(&args, "terminal")?;
+                a.terminal_wait(&target, &wait_for(&args)?).await
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def("close_terminal", "Closes a terminal: its shell is hung up and it leaves the sidebar.", json!({ "terminal": term }), &["terminal"]),
+            |a, _, args| async move {
+                a.close_terminal(&terminal(&args, "terminal")?).await.map(|()| json!({ "closed": true }))
             },
         ))
         .tool(tool(

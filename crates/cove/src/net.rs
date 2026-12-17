@@ -1098,6 +1098,7 @@ impl Net {
                         project: project.clone(),
                         cols,
                         rows,
+                        folder: None,
                     };
                     match r.call(req).await {
                         Ok(Response::Terminal { terminal }) => {

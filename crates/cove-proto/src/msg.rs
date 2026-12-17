@@ -362,6 +362,51 @@ pub enum TerminalStatus {
     },
 }
 
+/// A key typed into a terminal by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "key", content = "char", rename_all = "snake_case")]
+pub enum TerminalKey {
+    Enter,
+    Tab,
+    Esc,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Ctrl(char),
+    Alt(char),
+}
+
+/// A terminal's screen as text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalScreen {
+    /// The scrollback lines asked for, then the visible screen; trailing blanks trimmed.
+    pub lines: Vec<String>,
+    pub cursor: TerminalCursor,
+    pub title: String,
+    /// The shell's current folder.
+    pub cwd: String,
+    pub status: TerminalStatus,
+    pub cols: u16,
+    pub rows: u16,
+    /// Counts the terminal's output: it changes whenever output arrives.
+    pub seq: u64,
+}
+
+/// Where a terminal's cursor is: `line` indexes [`TerminalScreen::lines`], `col` counts cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalCursor {
+    pub line: u32,
+    pub col: u16,
+    pub visible: bool,
+}
+
 /// A TCP port a terminal's processes listen on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortInfo {
@@ -557,11 +602,14 @@ pub enum Request {
     ListTerminals {
         project: ProjectId,
     },
-    /// Starts a terminal in the project's folder. Answered with `Terminal`.
+    /// Starts a terminal in the project's folder, or in `folder` (absolute, or relative to the project's folder).
+    /// Answered with `Terminal`.
     OpenTerminal {
         project: ProjectId,
         cols: u16,
         rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     /// Answered with `Attached`: the ticket opens the terminal's byte stream.
     AttachTerminal {
@@ -595,6 +643,23 @@ pub enum Request {
     OpenForward {
         terminal: TerminalId,
         port: u16,
+    },
+    /// Types into the terminal's shell: `text` (a `\n` is Enter), then `keys`, each encoded for the modes the program
+    /// in it has set. It makes no app the size owner; it counts as typing only while no app is attached. Refused as
+    /// `NotFound` for a terminal whose shell has ended. An older host refuses it as `Unsupported`.
+    TerminalInput {
+        terminal: TerminalId,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<TerminalKey>,
+    },
+    /// The terminal's screen as text, with `scrollback` lines above it. Answered with `TerminalScreen`; an older host
+    /// refuses it as `Unsupported`.
+    TerminalScreen {
+        terminal: TerminalId,
+        #[serde(default)]
+        scrollback: u32,
     },
     /// Ends the session's CLI process; the session stays, and its next prompt starts a fresh CLI that resumes it.
     /// An older host refuses it as `Unsupported`.
@@ -877,6 +942,9 @@ pub enum Response {
     },
     Ports {
         ports: Vec<PortInfo>,
+    },
+    TerminalScreen {
+        screen: TerminalScreen,
     },
     ClaudeCodeSessions {
         sessions: Vec<ClaudeCodeSession>,
