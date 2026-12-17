@@ -4,6 +4,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use cove_net::{Caller, Duplex};
 use cove_proto::{ControlPush, ErrorCode, ProjectId, TerminalId, TerminalInfo, TerminalStatus};
@@ -43,10 +44,40 @@ pub(super) struct Record {
 /// What every terminal shares: where records go and who hears of changes.
 pub(super) struct Shared {
     pub(super) dir: PathBuf,
-    pushes: broadcast::Sender<ControlPush>,
+    /// The records writer (`write_records`): file writes and pushes stay off the PTY reader threads.
+    jobs: std::sync::mpsc::Sender<Job>,
+    /// The latest record per terminal not yet written; a newer one replaces it.
+    unsaved: Mutex<HashMap<TerminalId, Record>>,
 }
 
+/// Work for the records writer, done in the order it was asked for.
+enum Job {
+    /// Write the terminal's latest unsaved record.
+    Save(TerminalId),
+    /// Remove the terminal's record and snapshot.
+    Remove(TerminalId),
+    /// The terminal's row changed; tell the apps (at most once per [`PUSH_EVERY`] per terminal).
+    Changed(TerminalId, ProjectId),
+}
+
+/// The least time between two `TerminalsChanged` pushes for one terminal. The last change is always pushed.
+const PUSH_EVERY: Duration = Duration::from_millis(500);
+
 impl Shared {
+    fn new(dir: PathBuf, pushes: broadcast::Sender<ControlPush>) -> std::io::Result<Arc<Shared>> {
+        let (jobs, queue) = std::sync::mpsc::channel();
+        let shared = Arc::new(Shared {
+            dir,
+            jobs,
+            unsaved: Mutex::new(HashMap::new()),
+        });
+        let writer = Arc::downgrade(&shared);
+        std::thread::Builder::new()
+            .name("term-records".to_owned())
+            .spawn(move || write_records(&writer, &queue, &pushes))?;
+        Ok(shared)
+    }
+
     pub(super) fn record_path(&self, id: &TerminalId) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
@@ -55,20 +86,108 @@ impl Shared {
         self.dir.join(format!("{id}.snap"))
     }
 
+    fn unsaved(&self) -> MutexGuard<'_, HashMap<TerminalId, Record>> {
+        self.unsaved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Saves the record soon, on the records writer.
     pub(super) fn save(&self, record: &Record) {
-        let path = self.record_path(&record.info.id);
-        let written = serde_json::to_vec_pretty(record)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| write_private(&path, &bytes));
-        if let Err(e) = written {
-            tracing::error!(path = %path.display(), error = %e, "cannot save the terminal's record");
+        let id = record.info.id.clone();
+        let queued = self.unsaved().insert(id.clone(), record.clone()).is_some();
+        if !queued {
+            let _ = self.jobs.send(Job::Save(id));
         }
     }
 
-    pub(super) fn changed(&self, project: &ProjectId) {
-        let _ = self.pushes.send(ControlPush::TerminalsChanged {
-            project: project.clone(),
-        });
+    /// Removes the terminal's files, after any save already asked for.
+    fn remove(&self, id: &TerminalId) {
+        self.unsaved().remove(id);
+        let _ = self.jobs.send(Job::Remove(id.clone()));
+    }
+
+    /// Tells the apps the terminal's row in `project` changed.
+    pub(super) fn changed(&self, id: &TerminalId, project: &ProjectId) {
+        let _ = self.jobs.send(Job::Changed(id.clone(), project.clone()));
+    }
+}
+
+/// The records writer: runs the jobs in order and sends each terminal's pushes at most once per [`PUSH_EVERY`],
+/// holding a change back until then. Ends with the last terminal.
+fn write_records(
+    shared: &std::sync::Weak<Shared>,
+    queue: &std::sync::mpsc::Receiver<Job>,
+    pushes: &broadcast::Sender<ControlPush>,
+) {
+    let mut pushed: HashMap<TerminalId, Instant> = HashMap::new();
+    let mut held: HashMap<TerminalId, (ProjectId, Instant)> = HashMap::new();
+    loop {
+        let job = match held.values().map(|(_, due)| *due).min() {
+            Some(due) => match queue.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(job) => Some(job),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match queue.recv() {
+                Ok(job) => Some(job),
+                Err(_) => break,
+            },
+        };
+        match job {
+            Some(Job::Save(id)) => {
+                let Some(shared) = shared.upgrade() else { break };
+                let record = shared.unsaved().remove(&id);
+                if let Some(record) = record {
+                    write_record(&shared.record_path(&id), &record);
+                }
+            }
+            Some(Job::Remove(id)) => {
+                let Some(shared) = shared.upgrade() else { break };
+                for path in [shared.record_path(&id), shared.snapshot_path(&id)] {
+                    if let Err(e) = std::fs::remove_file(&path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(path = %path.display(), error = %e, "cannot remove the terminal's file");
+                    }
+                }
+            }
+            Some(Job::Changed(id, project)) => {
+                let now = Instant::now();
+                match pushed.get(&id) {
+                    Some(last) if now.duration_since(*last) < PUSH_EVERY => {
+                        held.insert(id, (project, *last + PUSH_EVERY));
+                    }
+                    _ => {
+                        held.remove(&id);
+                        let _ = pushes.send(ControlPush::TerminalsChanged { project });
+                        pushed.insert(id, now);
+                    }
+                }
+            }
+            None => {}
+        }
+        let now = Instant::now();
+        let due: Vec<TerminalId> = held
+            .iter()
+            .filter(|(_, (_, at))| *at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if let Some((project, _)) = held.remove(&id) {
+                let _ = pushes.send(ControlPush::TerminalsChanged { project });
+                pushed.insert(id, now);
+            }
+        }
+        // A terminal not pushed for a while needs no entry.
+        pushed.retain(|_, at| now.duration_since(*at) < PUSH_EVERY);
+    }
+}
+
+fn write_record(path: &Path, record: &Record) {
+    let written = serde_json::to_vec_pretty(record)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| write_private(path, &bytes));
+    if let Err(e) = written {
+        tracing::error!(path = %path.display(), error = %e, "cannot save the terminal's record");
     }
 }
 
@@ -84,16 +203,13 @@ pub struct Terminals {
 impl Terminals {
     /// Loads the records under `<state_dir>/terminals`. A record of a running terminal has no shell left (this host
     /// did not start it), so it loads as ended. Starts the task that moves idle screens to disk; call it inside the
-    /// runtime.
+    /// runtime. Fails only when the records writer cannot start.
     pub fn load(
         state_dir: &Path,
         env: Vec<(String, String)>,
         pushes: broadcast::Sender<ControlPush>,
-    ) -> Arc<Terminals> {
-        let shared = Arc::new(Shared {
-            dir: state_dir.join("terminals"),
-            pushes,
-        });
+    ) -> std::io::Result<Arc<Terminals>> {
+        let shared = Shared::new(state_dir.join("terminals"), pushes)?;
         let mut terminals = HashMap::new();
         for mut record in read_records(&shared.dir) {
             if record.info.status == TerminalStatus::Running {
@@ -113,7 +229,7 @@ impl Terminals {
             next_client: AtomicU64::new(1),
         });
         super::suspend::sweep(Arc::downgrade(&me));
-        me
+        Ok(me)
     }
 
     fn terminals(&self) -> MutexGuard<'_, HashMap<TerminalId, Arc<Terminal>>> {
@@ -144,7 +260,7 @@ impl Terminals {
             self.env.clone()
         };
         let pty = Pty::spawn(folder, cols, rows, &env)?;
-        let shell = crate::envcap::login_shell()
+        let shell = shell_path()
             .as_deref()
             .and_then(|s| Path::new(s).file_name())
             .map_or_else(|| "shell".to_owned(), |n| n.to_string_lossy().into_owned());
@@ -165,7 +281,7 @@ impl Terminals {
         self.shared.save(&record);
         let terminal = Terminal::start(self.shared.clone(), record, pty)?;
         self.terminals().insert(info.id.clone(), terminal);
-        self.shared.changed(project);
+        self.shared.changed(&info.id, project);
         Ok(info)
     }
 
@@ -217,17 +333,8 @@ impl Terminals {
         let removed = self.terminals().remove(terminal);
         let terminal = removed.ok_or(ErrorCode::NotFound)?;
         let project = terminal.close();
-        for path in [
-            self.shared.record_path(&terminal.id),
-            self.shared.snapshot_path(&terminal.id),
-        ] {
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(path = %path.display(), error = %e, "cannot remove the terminal's file");
-            }
-        }
-        self.shared.changed(&project);
+        self.shared.remove(&terminal.id);
+        self.shared.changed(&terminal.id, &project);
         Ok(())
     }
 
@@ -269,6 +376,15 @@ impl Terminals {
     }
 }
 
+/// The shell a terminal runs, for its title while no program names one.
+fn shell_path() -> Option<String> {
+    #[cfg(unix)]
+    return crate::envcap::login_shell();
+    // ConPTY's default program.
+    #[cfg(windows)]
+    return std::env::var("ComSpec").ok();
+}
+
 /// Every record that reads; one that does not is logged and skipped.
 fn read_records(dir: &Path) -> Vec<Record> {
     let entries = match std::fs::read_dir(dir) {
@@ -303,8 +419,13 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    // A temp file left by a crash would keep its own mode: the mode below applies only to a file it creates.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&tmp)?;

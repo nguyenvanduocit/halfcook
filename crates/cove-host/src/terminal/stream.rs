@@ -37,7 +37,7 @@ pub(super) struct State {
     sizes: SizeOwner,
     /// When the terminal last had output or lost its last app.
     pub(super) quiet_since: Instant,
-    closed: bool,
+    pub(super) closed: bool,
 }
 
 struct Client {
@@ -259,7 +259,7 @@ impl Terminal {
         self.type_in(replies);
         if let Some(record) = save {
             shared.save(&record);
-            shared.changed(&record.info.project);
+            shared.changed(&record.info.id, &record.info.project);
         }
     }
 
@@ -299,7 +299,7 @@ impl Terminal {
         drop(state);
         if let Some(record) = save {
             self.shared.save(&record);
-            self.shared.changed(&record.info.project);
+            self.shared.changed(&record.info.id, &record.info.project);
         }
     }
 

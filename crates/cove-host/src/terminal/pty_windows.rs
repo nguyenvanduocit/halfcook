@@ -1,7 +1,8 @@
 //! The PTY on Windows: ConPTY through `portable-pty`. A restart starts a new process there, so there is no hand-over.
 use std::io::{self, Read, Write as _};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
@@ -9,11 +10,16 @@ use super::{Ended, TERM_ENV};
 
 /// The user's shell (`ComSpec`) running in a pseudoconsole.
 pub struct Pty {
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// The pseudoconsole; `None` once the shell has exited. Its output pipe reaches end of file only when the
+    /// pseudoconsole closes, so `watch_exit` drops it as the shell exits.
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     writer: Mutex<Box<dyn io::Write + Send>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     pid: u32,
 }
+
+/// How often `watch_exit` asks whether the shell has exited.
+const EXIT_POLL: Duration = Duration::from_millis(100);
 
 /// Reads what the shell writes. A blocking read.
 pub struct PtyReader(Box<dyn Read + Send>);
@@ -46,10 +52,15 @@ impl Pty {
             .process_id()
             .ok_or_else(|| io::Error::other("the shell has no process id"))?;
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        // The slave holds the pseudoconsole too: only the master may keep it open from here.
+        drop(pair.slave);
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let child = Arc::new(Mutex::new(child));
+        watch_exit(master.clone(), child.clone())?;
         Ok(Pty {
-            master: Mutex::new(pair.master),
+            master,
             writer: Mutex::new(writer),
-            child: Mutex::new(child),
+            child,
             pid,
         })
     }
@@ -57,6 +68,8 @@ impl Pty {
     /// A reader of the shell's output.
     pub fn reader(&self) -> io::Result<PtyReader> {
         lock(&self.master)
+            .as_ref()
+            .ok_or_else(closed)?
             .try_clone_reader()
             .map(PtyReader)
             .map_err(io::Error::other)
@@ -71,6 +84,8 @@ impl Pty {
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         lock(&self.master)
+            .as_ref()
+            .ok_or_else(closed)?
             .resize(size(cols, rows))
             .map_err(io::Error::other)
     }
@@ -99,6 +114,30 @@ impl Pty {
             tracing::debug!("pty: cannot end shell {}: {e}", self.pid);
         }
     }
+}
+
+/// Closes the pseudoconsole once the shell exits (after `hangup` too), so the output reader reads end of file.
+fn watch_exit(
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("pty-exit".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(EXIT_POLL);
+                // An error asking means the process handle is unusable: nothing will report its exit either.
+                if !matches!(lock(&child).try_wait(), Ok(None)) {
+                    break;
+                }
+            }
+            lock(&master).take();
+        })
+        .map(|_| ())
+}
+
+fn closed() -> io::Error {
+    io::Error::other("the pseudoconsole is closed")
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {

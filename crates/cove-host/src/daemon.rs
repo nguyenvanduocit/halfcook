@@ -54,6 +54,8 @@ pub enum DaemonError {
     Mcp(#[from] std::io::Error),
     #[error("host-id: {0}")]
     HostId(std::io::Error),
+    #[error("terminals: {0}")]
+    Terminals(std::io::Error),
 }
 
 /// Path of the local control socket under `state_dir`.
@@ -168,7 +170,8 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
         mcp_base,
     });
     let terminals =
-        crate::terminal::Terminals::load(&cfg.state_dir, ctx.env.clone(), ctx.pushes.clone());
+        crate::terminal::Terminals::load(&cfg.state_dir, ctx.env.clone(), ctx.pushes.clone())
+            .map_err(DaemonError::Terminals)?;
     let daemon = Arc::new_cyclic(|me| Daemon {
         me: me.clone(),
         ctx,
