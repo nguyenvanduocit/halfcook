@@ -372,7 +372,9 @@ impl Handler for Region {
     }
 }
 
+/// At least 1×1, at most [`crate::bound_size`].
 fn size(cols: u16, rows: u16) -> Size {
+    let (cols, rows) = crate::bound_size(cols, rows);
     Size {
         cols: usize::from(cols.max(1)),
         rows: usize::from(rows.max(1)),

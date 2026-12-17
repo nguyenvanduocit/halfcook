@@ -285,7 +285,7 @@ impl Terminals {
         self.terminals().values().cloned().collect()
     }
 
-    /// Starts a login shell in `folder` for `project`, `cols`×`rows`.
+    /// Starts a login shell in `folder` for `project`, `cols`×`rows` within [`cove_term::bound_size`].
     pub fn open(
         &self,
         project: &ProjectId,
@@ -293,6 +293,7 @@ impl Terminals {
         cols: u16,
         rows: u16,
     ) -> std::io::Result<TerminalInfo> {
+        let (cols, rows) = cove_term::bound_size(cols, rows);
         let env = if self.env.is_empty() {
             std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))

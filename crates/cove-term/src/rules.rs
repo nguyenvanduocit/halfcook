@@ -1,5 +1,18 @@
-//! Two small rules the host applies to its terminal clients: who decides the size, and when a
-//! slow client is dropped.
+//! Small rules the host applies to its terminal clients: how large a terminal may be, who decides
+//! the size, and when a slow client is dropped.
+
+/// The largest terminal: 1000 columns by 500 rows, beyond any window at a readable font. A screen
+/// takes about 48 bytes a cell, so 65535×65535 from a bad client would abort the host.
+pub const MAX_COLS: u16 = 1000;
+pub const MAX_ROWS: u16 = 500;
+
+/// A size a client asked for, cut to [`MAX_COLS`]×[`MAX_ROWS`]. Every size from the wire goes
+/// through it: a larger window shows the terminal at the largest size, as an app that is not the
+/// size owner does.
+#[must_use]
+pub fn bound_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.min(MAX_COLS), rows.min(MAX_ROWS))
+}
 
 /// One attached client of a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,8 +30,9 @@ pub struct SizeOwner {
 impl SizeOwner {
     /// A client attached or resized its window. A new client becomes the owner; a known one
     /// only has its size remembered unless it already is the owner. Returns the size to apply,
-    /// if it changed.
+    /// if it changed, within [`bound_size`].
     pub fn request(&mut self, client: ClientId, cols: u16, rows: u16) -> Option<(u16, u16)> {
+        let (cols, rows) = bound_size(cols, rows);
         match self.clients.iter_mut().find(|c| c.0 == client) {
             Some(known) => known.1 = (cols, rows),
             None => self.clients.push((client, (cols, rows))),
