@@ -15,7 +15,7 @@ macro_rules! id_type {
         }
     )*};
 }
-id_type!(ProjectId, SessionId, RequestId, Ticket, ImageId, FileId);
+id_type!(ProjectId, SessionId, RequestId, Ticket, ImageId, FileId, TerminalId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -150,6 +150,39 @@ pub struct FileInput {
     /// The file's name; the host keeps only its last component.
     pub name: String,
     pub data_base64: String,
+}
+
+/// A terminal the host runs in a project's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalInfo {
+    pub id: TerminalId,
+    pub project: ProjectId,
+    pub title: String,
+    /// The terminal's current folder on the host.
+    pub folder: String,
+    pub status: TerminalStatus,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum TerminalStatus {
+    Running,
+    /// The shell ended; `code` is `None` when a signal ended it.
+    Exited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+        at: String,
+    },
+}
+
+/// A TCP port a terminal's processes listen on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortInfo {
+    pub port: u16,
+    pub address: String,
+    pub pid: u32,
+    pub command: String,
 }
 
 /// A file stored with a prompt.
@@ -313,6 +346,54 @@ pub enum Request {
     /// an older host refuses it as `Unsupported`.
     GetProcesses {
         session: SessionId,
+    },
+    /// The project's terminals. Answered with `Terminals`; an older host refuses it as `Unsupported`, as it does
+    /// every terminal request below.
+    ListTerminals {
+        project: ProjectId,
+    },
+    /// Starts a terminal in the project's folder. Answered with `Terminal`.
+    OpenTerminal {
+        project: ProjectId,
+        cols: u16,
+        rows: u16,
+    },
+    /// Answered with `Attached`: the ticket opens the terminal's byte stream.
+    AttachTerminal {
+        terminal: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    ResizeTerminal {
+        terminal: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    CloseTerminal {
+        terminal: TerminalId,
+    },
+    /// The terminal's shell and every process under it. Answered with `Processes`.
+    TerminalProcesses {
+        terminal: TerminalId,
+    },
+    /// The ports the terminal's processes listen on. Answered with `Ports`.
+    TerminalPorts {
+        terminal: TerminalId,
+    },
+    /// Stores files in the terminal's folder.
+    UploadToTerminal {
+        terminal: TerminalId,
+        files: Vec<FileInput>,
+    },
+    /// A file or folder under the terminal's folder. Answered with `Attached`: the ticket opens its byte stream.
+    Download {
+        terminal: TerminalId,
+        path: String,
+    },
+    /// Forwards a port of the host. Answered with `Attached`: the ticket opens its byte stream.
+    OpenForward {
+        terminal: TerminalId,
+        port: u16,
     },
     /// Ends the session's CLI process; the session stays, and its next prompt starts a fresh CLI that resumes it.
     /// An older host refuses it as `Unsupported`.
@@ -526,6 +607,15 @@ pub enum Response {
     Processes {
         processes: SessionProcesses,
     },
+    Terminals {
+        terminals: Vec<TerminalInfo>,
+    },
+    Terminal {
+        terminal: TerminalInfo,
+    },
+    Ports {
+        ports: Vec<PortInfo>,
+    },
     Folders {
         /// The folder listed, absolute.
         path: String,
@@ -568,6 +658,10 @@ pub enum ControlPush {
         session: SessionId,
         project: ProjectId,
         effort: Option<Effort>,
+    },
+    /// The project's terminals changed. An older app skips it.
+    TerminalsChanged {
+        project: ProjectId,
     },
     /// The models the host offers changed: sent whole, to every client.
     ModelsChanged {

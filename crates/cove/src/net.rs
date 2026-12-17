@@ -725,6 +725,7 @@ impl Net {
                         session,
                         live,
                     }),
+                    Ok(ControlPush::TerminalsChanged { .. }) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => refresh(&r, &h, &notify).await,
                     Err(broadcast::error::RecvError::Closed) => return,
                 }

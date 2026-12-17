@@ -887,6 +887,21 @@ impl Daemon {
                 };
                 Response::Processes { processes }
             }
+            Request::ListTerminals { .. }
+            | Request::OpenTerminal { .. }
+            | Request::AttachTerminal { .. }
+            | Request::ResizeTerminal { .. }
+            | Request::CloseTerminal { .. }
+            | Request::TerminalProcesses { .. }
+            | Request::TerminalPorts { .. }
+            | Request::UploadToTerminal { .. }
+            | Request::Download { .. }
+            | Request::OpenForward { .. } => {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "terminals are not available on this host yet",
+                ));
+            }
             Request::RestartCli { session } => done(self.handle(&session)?.restart_cli().await),
             Request::ListFolders { path } => {
                 let home = crate::folders::home_dir();
