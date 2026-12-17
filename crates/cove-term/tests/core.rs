@@ -32,7 +32,7 @@ fn snapshot_reproduces_the_grid() {
     }
     screen.feed(FIXTURE.as_bytes());
     let mut fresh = Screen::new(80, 24, 1000);
-    fresh.feed(&snapshot(&mut screen));
+    fresh.feed(&snapshot(&screen));
     assert_same(&screen, &fresh);
     assert!(screen.modes().alt_screen && screen.modes().bracketed_paste);
 
@@ -49,6 +49,25 @@ fn snapshot_reproduces_the_grid() {
     assert!(text(&fresh).contains("main two"));
     fresh.scroll(1000);
     assert!(text(&fresh).contains("history 0"));
+
+    // Taking a snapshot leaves the live screen alone, whatever region or origin mode is set.
+    for setup in ["\x1b[1;5r", "\x1b[3;8r\x1b[?6h\x1b[2;3H"] {
+        let mut live = Screen::new(20, 10, 100);
+        live.feed(b"\x1b[?1049h");
+        for n in 1..=10 {
+            live.feed(format!("row{n}\r\n").as_bytes());
+        }
+        live.feed(setup.as_bytes());
+        let before: Vec<_> = (0..10).map(|r| live.cells().row(r)).collect();
+        let cursor = live.cells().cursor();
+        let _ = snapshot(&live);
+        let after: Vec<_> = (0..10).map(|r| live.cells().row(r)).collect();
+        assert_eq!(
+            (before, cursor),
+            (after, live.cells().cursor()),
+            "{setup:?}"
+        );
+    }
 }
 
 #[test]

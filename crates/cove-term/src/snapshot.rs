@@ -11,14 +11,14 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use crate::screen::{MouseMode, Screen, vs16_widened};
 
 /// The visible grid as ANSI, with the cursor's style and position.
-struct Dump {
+pub(crate) struct Dump {
     /// Scrollback, screen, then the cursor position.
-    body: String,
+    pub(crate) body: String,
     /// The style the next character is written in.
     template: Style,
 }
 
-fn dump(screen: &Screen) -> Dump {
+pub(crate) fn dump(screen: &Screen) -> Dump {
     let grid = screen.term().grid();
     let mut out = String::from("\x1b[0m\x1b[H");
     let top = grid.topmost_line().0;
@@ -66,22 +66,15 @@ fn dump(screen: &Screen) -> Dump {
     }
 }
 
-/// A screen as ANSI. Takes `&mut` because the main screen under an alternate-screen program is
-/// only reachable by swapping the two grids out and back.
-pub fn snapshot(screen: &mut Screen) -> Vec<u8> {
+/// A screen as ANSI. Reads the screen and leaves it as it was.
+pub fn snapshot(screen: &Screen) -> Vec<u8> {
     let modes = screen.modes();
     let active = dump(screen);
     let mut out = String::from("\x1b[0m\x1b[H\x1b[2J");
     if modes.alt_screen {
-        screen.swap_alt();
-        let main = dump(screen);
-        screen.swap_alt();
-        out.push_str(&main.body);
+        // The main screen is the one saved as the program switched away from it.
+        out.push_str(screen.main_on_alt().unwrap_or_default());
         out.push_str("\x1b[?1049h\x1b[0m\x1b[H\x1b[2J");
-        // Swapping back clears the alternate grid; put it back.
-        let mut restore = active.body.clone();
-        active.template.write(&mut restore);
-        screen.feed(restore.as_bytes());
     }
     out.push_str(&active.body);
 

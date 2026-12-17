@@ -131,6 +131,11 @@ pub struct Screen {
     osc7: Osc7Scanner,
     /// A held-back start of a VS16 sequence split across feeds.
     vs16_held: Vec<u8>,
+    /// A held-back start of an alternate-screen switch split across feeds.
+    alt_held: Vec<u8>,
+    /// The main screen as ANSI, taken as the program switched to the alternate screen. The
+    /// grids cannot be read back without swapping them, which would disturb the live screen.
+    main_on_alt: Option<String>,
 }
 
 impl Screen {
@@ -149,6 +154,8 @@ impl Screen {
             cwd: None,
             osc7: Osc7Scanner::default(),
             vs16_held: Vec::new(),
+            alt_held: Vec::new(),
+            main_on_alt: None,
         }
     }
 
@@ -163,9 +170,9 @@ impl Screen {
         let mut rest = data.as_slice();
         while let Some(at) = find(rest, VS16) {
             let (head, tail) = rest.split_at(at + VS16.len());
-            self.parser.advance(&mut self.term, head);
+            self.advance(head);
             if self.last_char_widens() {
-                self.parser.advance(&mut self.term, b"\x1b[C");
+                self.advance(b"\x1b[C");
             }
             rest = tail;
         }
@@ -174,8 +181,48 @@ impl Screen {
             .find(|&n| rest.ends_with(VS16.get(..n).unwrap_or_default()))
             .unwrap_or(0);
         let (body, held) = rest.split_at(rest.len() - held);
-        self.parser.advance(&mut self.term, body);
+        self.advance(body);
         self.vs16_held = held.to_vec();
+    }
+
+    /// Parse bytes, noting the main screen as the program switches to the alternate one.
+    fn advance(&mut self, bytes: &[u8]) {
+        let mut data = std::mem::take(&mut self.alt_held);
+        data.extend_from_slice(bytes);
+        let mut rest = data.as_slice();
+        while let Some((at, len)) = ALT_ENTER
+            .iter()
+            .filter_map(|m| find(rest, m).map(|at| (at, m.len())))
+            .min()
+        {
+            let (head, tail) = rest.split_at(at);
+            let (marker, tail) = tail.split_at(len);
+            self.parser.advance(&mut self.term, head);
+            if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                self.main_on_alt = Some(crate::snapshot::dump(self).body);
+            }
+            self.parser.advance(&mut self.term, marker);
+            rest = tail;
+        }
+        let held = (1..ALT_ENTER_MAX)
+            .rev()
+            .find(|&n| {
+                rest.len() >= n
+                    && ALT_ENTER
+                        .iter()
+                        .any(|m| m.len() > n && rest.ends_with(m.get(..n).unwrap_or_default()))
+            })
+            .unwrap_or(0);
+        let (body, held) = rest.split_at(rest.len() - held);
+        self.parser.advance(&mut self.term, body);
+        self.alt_held = held.to_vec();
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.main_on_alt = None;
+        }
+    }
+
+    pub(crate) fn main_on_alt(&self) -> Option<&str> {
+        self.main_on_alt.as_deref()
     }
 
     /// Whether the character just written takes a second cell because of its VS16.
@@ -245,11 +292,6 @@ impl Screen {
         &self.term
     }
 
-    /// Swap the main and alternate grids. Entering the alternate screen clears it.
-    pub(crate) fn swap_alt(&mut self) {
-        self.term.swap_alt();
-    }
-
     pub(crate) fn cursor_visible(&self) -> bool {
         self.term.mode().contains(TermMode::SHOW_CURSOR)
     }
@@ -311,6 +353,10 @@ impl GridView<'_> {
         (0..self.cols()).filter_map(|c| self.cell(row, c)).collect()
     }
 }
+
+/// The sequences that switch to the alternate screen.
+const ALT_ENTER: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
+const ALT_ENTER_MAX: usize = 9;
 
 const VS16: &[u8] = "\u{fe0f}".as_bytes();
 
