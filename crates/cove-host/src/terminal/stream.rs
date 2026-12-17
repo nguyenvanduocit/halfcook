@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cove_net::{Caller, Duplex};
+use cove_net::Duplex;
 use cove_proto::{ErrorCode, ProjectId, TerminalId, TerminalInfo, TerminalStatus};
 use cove_term::{ClientId, ClientQueue, Frame, MAX_CHUNK, Push, Screen, SizeOwner};
 use tokio::sync::{Notify, mpsc};
@@ -56,7 +56,6 @@ pub(super) struct State {
 
 struct Client {
     id: ClientId,
-    caller: Caller,
     outbox: Arc<Outbox>,
 }
 
@@ -384,7 +383,6 @@ impl Terminal {
     pub(super) fn attach(
         self: &Arc<Terminal>,
         client: ClientId,
-        caller: Caller,
         cols: u16,
         rows: u16,
     ) -> Duplex {
@@ -399,7 +397,6 @@ impl Terminal {
         outbox.replace(frames);
         state.clients.push(Client {
             id: client,
-            caller,
             outbox: outbox.clone(),
         });
         drop(state);
@@ -447,21 +444,6 @@ impl Terminal {
             .send(cove_term::encode_paste(text, &modes))
             .await
             .map_err(|_| ErrorCode::NotFound)
-    }
-
-    /// The caller's apps now have `cols`×`rows`.
-    pub(super) fn resize(&self, caller: &Caller, cols: u16, rows: u16) {
-        let mut state = self.state();
-        let ids: Vec<ClientId> = state
-            .clients
-            .iter()
-            .filter(|c| &c.caller == caller)
-            .map(|c| c.id)
-            .collect();
-        for id in ids {
-            let size = state.sizes.request(id, cols, rows);
-            self.apply_size(&mut state, size);
-        }
     }
 
     /// App `client`'s box now fits `cols`×`rows`: the size it asks for when it owns the size.

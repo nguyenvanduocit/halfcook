@@ -8,14 +8,11 @@ use tokio::sync::mpsc;
 /// Bytes of a downloaded file per message to the app.
 const DOWNLOAD_CHUNK: usize = 256 * 1024;
 
-/// `paths` as the shell reads them: each quoted, separated by spaces.
+/// `paths` as the shell reads them: each quoted and followed by a space, as Terminal.app pastes a drop, so the next
+/// word typed or pasted starts a word of its own.
 #[must_use]
 pub fn quoted(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|p| shell_quote(&p.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(" ")
+    paths.iter().map(|p| format!("{} ", shell_quote(&p.to_string_lossy()))).collect()
 }
 
 /// One word for a POSIX shell: single quotes, a single quote inside written `'\''`.
@@ -112,6 +109,6 @@ mod tests {
     #[test]
     fn quoted_paths_survive_spaces_and_quotes() {
         let paths = [PathBuf::from("/s/a b.txt"), PathBuf::from("/s/it's")];
-        assert_eq!(quoted(&paths), r"'/s/a b.txt' '/s/it'\''s'");
+        assert_eq!(quoted(&paths), r"'/s/a b.txt' '/s/it'\''s' ");
     }
 }

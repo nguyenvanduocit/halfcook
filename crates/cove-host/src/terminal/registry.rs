@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use cove_net::{Caller, Duplex};
+use cove_net::Duplex;
 use cove_proto::{ControlPush, ErrorCode, FileInput, ProjectId, TerminalId, TerminalInfo, TerminalStatus};
 use cove_term::ClientId;
 use serde::{Deserialize, Serialize};
@@ -346,27 +346,9 @@ impl Terminals {
 
     /// Opens an app's stream: a snapshot of the screen, then live output; `Input` frames from the app go to the
     /// shell. The app becomes the size owner at `cols`×`rows`.
-    pub fn attach(
-        &self,
-        caller: &Caller,
-        terminal: &TerminalId,
-        cols: u16,
-        rows: u16,
-    ) -> Result<Duplex, ErrorCode> {
+    pub fn attach(&self, terminal: &TerminalId, cols: u16, rows: u16) -> Result<Duplex, ErrorCode> {
         let client = ClientId(self.next_client.fetch_add(1, Ordering::Relaxed));
-        Ok(self.get(terminal)?.attach(client, caller.clone(), cols, rows))
-    }
-
-    /// Sets the size the caller's app has for the terminal; it applies while that app owns the size.
-    pub fn resize(
-        &self,
-        terminal: &TerminalId,
-        caller: &Caller,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), ErrorCode> {
-        self.get(terminal)?.resize(caller, cols, rows);
-        Ok(())
+        Ok(self.get(terminal)?.attach(client, cols, rows))
     }
 
     /// Hangs up the shell (SIGHUP, SIGKILL 3 s later) and forgets the terminal, its record, its screen and its uploads.

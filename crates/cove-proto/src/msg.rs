@@ -569,11 +569,6 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
-    ResizeTerminal {
-        terminal: TerminalId,
-        cols: u16,
-        rows: u16,
-    },
     CloseTerminal {
         terminal: TerminalId,
     },

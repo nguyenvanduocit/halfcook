@@ -1553,16 +1553,6 @@ impl Daemon {
                 }
                 Response::Ok
             }
-            Request::ResizeTerminal {
-                terminal,
-                cols,
-                rows,
-            } => {
-                self.terminals
-                    .resize(&terminal, caller, cols, rows)
-                    .map_err(|code| error(code, format!("terminal {terminal} not found")))?;
-                Response::Ok
-            }
             Request::CloseTerminal { terminal } => {
                 self.terminals
                     .close(&terminal)
@@ -1785,12 +1775,12 @@ impl Handler for Daemon {
 
     async fn open_terminal(
         &self,
-        caller: &Caller,
+        _caller: &Caller,
         terminal: &cove_proto::TerminalId,
         cols: u16,
         rows: u16,
     ) -> Result<cove_net::Duplex, ErrorCode> {
-        self.terminals.attach(caller, terminal, cols, rows)
+        self.terminals.attach(terminal, cols, rows)
     }
 
     async fn open_forward(

@@ -240,7 +240,7 @@ fn sized(app: &App, cols: u16, rows: u16) {
         return;
     }
     if let Some((host, terminal)) = t.open.get_untracked() {
-        send(app, Cmd::ResizeTerminal { host, terminal, cols, rows });
+        send(app, Cmd::TermSize { host, terminal, cols, rows });
     }
 }
 
@@ -344,21 +344,11 @@ pub(crate) fn close_terminal(app: &App, key: TermKey) {
     request(app, host, Request::CloseTerminal { terminal });
 }
 
-/// Stops forwarding every port of `terminal`: its listeners here close, and the connections they carry end.
+/// Stops forwarding every port of `terminal`, one still being set up too: its listeners here close, and the
+/// connections they carry end.
 fn stop_forwards(app: &App, host: &str, terminal: &TerminalId) {
-    let mut stopped = Vec::new();
-    app.term.forwards.update(|f| {
-        f.retain(|x| {
-            let ours = x.host == host && x.terminal == *terminal;
-            if ours {
-                stopped.push(x.port);
-            }
-            !ours
-        });
-    });
-    for port in stopped {
-        send(app, Cmd::StopForward { host: host.to_owned(), terminal: terminal.clone(), port });
-    }
+    app.term.forwards.update(|f| f.retain(|x| !(x.host == host && x.terminal == *terminal)));
+    send(app, Cmd::StopForwards { host: host.to_owned(), terminal: terminal.clone() });
 }
 
 /// The host listens for `port` here now, on `local`: open it in the browser.
@@ -868,9 +858,10 @@ pub(crate) fn page(app: App) -> Element {
 }
 
 /// The grid at `font`: the terminal at its host's size, from the box's top left. A right click goes to the program
-/// when it asked for the `mouse`, else to the menu around the grid.
-fn grid_at(app: &App, font: f32, mouse: bool) -> Element {
+/// while it asks for the mouse, else to the menu around the grid.
+fn grid_at(app: &App, font: f32) -> Element {
     let t = app.term.clone();
+    let mouse_mode = t.mouse_mode;
     let (ka, ta, ma, sa) = (app.clone(), app.clone(), app.clone(), app.clone());
     // The grid just showed: typing goes to it.
     let focus = t.focus;
@@ -879,7 +870,7 @@ fn grid_at(app: &App, font: f32, mouse: bool) -> Element {
         .named("terminal-grid")
         .font_family(FontFamily::GEIST_MONO)
         .font_size(font)
-        .secondary_clicks(mouse)
+        .secondary_clicks(move || mouse_mode.get())
         .focus(t.focus)
         .on_key(move |e| on_key(&ka, e))
         .on_text(move |s| type_bytes(&ta, s.as_bytes().to_vec()))
@@ -897,10 +888,9 @@ fn terminal_body(app: &App) -> Element {
     let accent = theme().primary;
     let (term_size, area_px) = (t.term_size, t.area);
     // The terminal at its owner's size: scaled down when that is larger than this box, the page around it when smaller.
-    let mouse_mode = t.mouse_mode;
     let g = dynamic_view(
-        move || (fitting_font(term_size.get(), area_px.get(), font).to_bits(), mouse_mode.get()),
-        move |(bits, mouse): &(u32, bool)| grid_at(&ga, f32::from_bits(*bits), *mouse),
+        move || fitting_font(term_size.get(), area_px.get(), font).to_bits(),
+        move |bits: &u32| grid_at(&ga, f32::from_bits(*bits)),
     );
     let area = div()
         .flex_grow(1.0)
@@ -1154,8 +1144,9 @@ fn rail(app: &App) -> Element {
             crate::side_tabs::rail_button(
                 name,
                 ic,
-                label,
+                text(label),
                 move || side.get() == Some(tab),
+                false,
                 move || side.update(|s| *s = if *s == Some(tab) { None } else { Some(tab) }),
             )
         }))
@@ -1206,7 +1197,11 @@ fn side_panel(app: &App, tab: TermTab) -> Element {
         TermTab::Processes => processes(app),
         TermTab::Ports => ports(app),
     };
-    crate::side_tabs::panel_frame(move || view_label(Some(tab)).to_owned(), view)
+    crate::side_tabs::panel_frame(
+        move || view_label(Some(tab)).to_owned(),
+        || Element::Empty,
+        crate::side_tabs::scrolled(view),
+    )
 }
 
 /// Asks with `cmd` for the open terminal now and every `POLL` while the calling view lives.
@@ -1269,7 +1264,7 @@ fn details(app: &App) -> Element {
 }
 
 /// Saves `path` of the open terminal's host as `~/Downloads/<name>`, numbered as a browser numbers it when the name
-/// is taken; a toast says when it is there.
+/// is taken (the link picks the name as it creates the file); a toast says where it is.
 fn download(app: &App, path: String) {
     let Some((host, terminal)) = app.term.open.get_untracked() else {
         return;
@@ -1279,7 +1274,7 @@ fn download(app: &App, path: String) {
         return;
     };
     let dir = std::path::Path::new(&home).join("Downloads");
-    let to = free_path(&dir, file_name(&path), |p| p.exists());
+    let to = dir.join(file_name(&path));
     send(app, Cmd::Download { host, terminal, path, to });
 }
 
@@ -1291,24 +1286,6 @@ fn file_name(path: &str) -> &str {
     }
 }
 
-/// `dir/name`, or when that is taken `name (2)`, `name (3)`… before its extension.
-fn free_path(dir: &std::path::Path, name: &str, taken: impl Fn(&std::path::Path) -> bool) -> std::path::PathBuf {
-    let first = dir.join(name);
-    if !taken(&first) {
-        return first;
-    }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
-        _ => (name, None),
-    };
-    (2u32..)
-        .map(|n| match ext {
-            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
-            None => dir.join(format!("{stem} ({n})")),
-        })
-        .find(|p| !taken(p))
-        .unwrap_or(first)
-}
 
 /// Says `name` was not uploaded, and why.
 fn not_uploaded(name: &str, why: &str) {

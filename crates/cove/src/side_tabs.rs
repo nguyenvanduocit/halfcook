@@ -182,17 +182,7 @@ pub(crate) fn shown(pane: Pane) -> Option<SideTab> {
 pub(crate) fn rail(app: App, pane: Pane) -> Element {
     let t = theme();
     let st = app.s;
-    column(6.0)
-        .named("side-rail")
-        .width(44.0)
-        .height(pct(100.0))
-        .flex_shrink(0.0)
-        .align_items(Align::Center)
-        // The first icon centres on the title row's line.
-        .padding_top(move || (title_row_height() - 32.0) / 2.0)
-        .background(t.sidebar)
-        .border_left(1.0)
-        .border_color(t.sidebar_border)
+    rail_frame()
         .child(dynamic_view(
             move || {
                 let session = pane.open.get();
@@ -214,7 +204,8 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                 column(6.0)
                     .align_items(Align::Center)
                     .children(FIXED.iter().map(|(tab, ic, name, label)| {
-                        rail_icon(pane, tab.clone(), *ic, name, on(tab), false, text(*label))
+                        let on = on(tab);
+                        rail_button(name, *ic, text(*label), move || on, false, toggle(pane, tab.clone()))
                     }))
                     .children((!agents.is_empty()).then(|| {
                         div()
@@ -234,15 +225,8 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                             })
                             .max_width(260.0)
                         };
-                        rail_icon(
-                            pane,
-                            tab.clone(),
-                            Icon::MessageCircleDashed,
-                            "side-child",
-                            on(&tab),
-                            *running,
-                            tip,
-                        )
+                        let on = on(&tab);
+                        rail_button("side-child", Icon::MessageCircleDashed, tip, move || on, *running, toggle(pane, tab))
                     }))
                     .children(agents.iter().map(|(id, running)| {
                         let tab = SideTab::Agent(id.clone());
@@ -250,15 +234,8 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
                             let id = id.clone();
                             text_bound(move || agent_pane::title(pane, &id)).max_width(260.0)
                         };
-                        rail_icon(
-                            pane,
-                            tab.clone(),
-                            Icon::Bot,
-                            "side-agent",
-                            on(&tab),
-                            *running,
-                            tip,
-                        )
+                        let on = on(&tab);
+                        rail_button("side-agent", Icon::Bot, tip, move || on, *running, toggle(pane, tab))
                     }))
                     .into_element()
             },
@@ -269,54 +246,12 @@ pub(crate) fn rail(app: App, pane: Pane) -> Element {
 /// What the rail shows: the panel's tab, the agents as `(id, running)`, and the side chats as `(id, running)`.
 type RailTabs = (Option<SideTab>, Vec<(String, bool)>, Vec<(SessionId, bool)>);
 
-/// One icon of the bar, highlighted while the panel shows its view; a click opens or closes it.
-fn rail_icon(
-    pane: Pane,
-    tab: SideTab,
-    ic: Icon,
-    name: &'static str,
-    on: bool,
-    running: bool,
-    tip: impl IntoElement,
-) -> Element {
-    let t = theme();
-    let dot = running.then(|| {
-        div()
-            .position(Position::Absolute)
-            .top(5.0)
-            .right(5.0)
-            .width(7.0)
-            .height(7.0)
-            .radius(3.5)
-            .background(Color::hex(0x3b82f6))
-    });
-    tooltip(
-        div()
-            .named(name)
-            .position(Position::Relative)
-            .width(32.0)
-            .height(32.0)
-            .radius(8.0)
-            .display(Display::Flex)
-            .align_items(Align::Center)
-            .justify_content(Justify::Center)
-            .cursor(Cursor::Pointer)
-            .background(if on { t.muted } else { Color::TRANSPARENT })
-            .on_click(move |_| {
-                let session = pane.open.get_untracked();
-                pane.side
-                    .update(|s| s.toggle(session.as_ref(), tab.clone()));
-            })
-            .child(icon(ic).size(16.0).text_color(if on {
-                t.foreground
-            } else {
-                t.muted_foreground
-            }))
-            .children(dot),
-        tip,
-    )
-    .side(gui::Side::Left)
-    .into_element()
+/// What a click on `tab`'s icon does: opens the panel on it, or closes the panel when it shows it.
+fn toggle(pane: Pane, tab: SideTab) -> impl Fn() + 'static {
+    move || {
+        let session = pane.open.get_untracked();
+        pane.side.update(|s| s.toggle(session.as_ref(), tab.clone()));
+    }
 }
 
 /// The panel: its top row, which continues the thread's title row with the shown view's name, over the view. An
@@ -436,7 +371,7 @@ pub(crate) fn side_panel(app: App, pane: Pane) -> Element {
 }
 
 /// A view in the panel's scrolling body.
-fn scrolled(view: Element) -> Element {
+pub(crate) fn scrolled(view: Element) -> Element {
     div()
         .width(pct(100.0))
         .height(pct(100.0))
@@ -446,9 +381,9 @@ fn scrolled(view: Element) -> Element {
         .into_element()
 }
 
-// ── the bar and panel for any page ──────────────────────────────────────────
-// A page with views of its own beside its main area (a terminal's Details, Processes, Ports) builds them from these,
-// so its bar, panel and view menu are the session page's.
+// ── the bar and panel of a page ─────────────────────────────────────────────
+// The session page and any page with views of its own beside its main area (a terminal's Details, Processes, Ports)
+// draw their bar, panel and view menu with these.
 
 /// The bar on the window's right edge, empty: a page adds its icons ([`rail_button`]).
 pub(crate) fn rail_frame() -> gui::Div {
@@ -466,16 +401,28 @@ pub(crate) fn rail_frame() -> gui::Div {
         .border_color(t.sidebar_border)
 }
 
-/// One icon of a bar, highlighted while `on` (tracked) holds; a click runs `on_click`.
+/// One icon of a bar with its tooltip `tip`, highlighted while `on` (tracked) holds, a blue dot while `running`; a
+/// click runs `on_click`.
 pub(crate) fn rail_button(
     name: &'static str,
     ic: Icon,
-    tip: &'static str,
+    tip: impl IntoElement,
     on: impl Fn() -> bool + Copy + 'static,
+    running: bool,
     on_click: impl Fn() + 'static,
 ) -> Element {
     let t = theme();
     let (muted, fg, dim) = (t.muted, t.foreground, t.muted_foreground);
+    let dot = running.then(|| {
+        div()
+            .position(Position::Absolute)
+            .top(5.0)
+            .right(5.0)
+            .width(7.0)
+            .height(7.0)
+            .radius(3.5)
+            .background(Color::hex(0x3b82f6))
+    });
     tooltip(
         div()
             .named(name)
@@ -491,19 +438,25 @@ pub(crate) fn rail_button(
             .on_click(move |_| on_click())
             .child(dynamic_view(on, move |on: &bool| {
                 icon(ic).size(16.0).text_color(if *on { fg } else { dim }).into_element()
-            })),
-        text(tip),
+            }))
+            .children(dot),
+        tip,
     )
     .side(gui::Side::Left)
     .into_element()
 }
 
-/// A panel: its top row with the view's name (`heading`, tracked), which continues the page's title row, over
-/// `body`, scrolling. A narrow page has no top row here: its own title row names the view.
-pub(crate) fn panel_frame(heading: impl Fn() -> String + 'static, body: Element) -> Element {
+/// A panel: its top row with the view's name (`heading`, tracked) and its `actions`, which continues the page's
+/// title row, over `body` ([`scrolled`] for a view that scrolls in the panel). A narrow page has no top row here: its
+/// own title row names the view.
+pub(crate) fn panel_frame(
+    heading: impl Fn() -> String + 'static,
+    actions: impl Fn() -> Element + 'static,
+    body: Element,
+) -> Element {
     let t = theme();
     let (border, sidebar) = (t.border, t.sidebar);
-    let heading = std::rc::Rc::new(heading);
+    let (heading, actions) = (std::rc::Rc::new(heading), std::rc::Rc::new(actions));
     column(0.0)
         .named("side-panel")
         .width(pct(100.0))
@@ -513,6 +466,7 @@ pub(crate) fn panel_frame(heading: impl Fn() -> String + 'static, body: Element)
             move || !crate::app::narrow(),
             move || {
                 let heading = heading.clone();
+                let actions = actions();
                 row(8.0)
                     .named("side-heading")
                     .window_drag(true)
@@ -530,9 +484,10 @@ pub(crate) fn panel_frame(heading: impl Fn() -> String + 'static, body: Element)
                             .min_width(0.0)
                             .flex_grow(1.0),
                     )
+                    .child(actions)
             },
         ))
-        .child(column(0.0).flex_grow(1.0).min_height(0.0).child(scrolled(body)))
+        .child(column(0.0).flex_grow(1.0).min_height(0.0).child(body))
         .into_element()
 }
 

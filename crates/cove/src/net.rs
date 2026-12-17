@@ -161,8 +161,9 @@ pub enum Cmd {
         terminal: TerminalId,
         bytes: Vec<u8>,
     },
-    /// The page's grid fits `cols` × `rows` now: the host resizes the terminal, and a reattach asks for this size.
-    ResizeTerminal {
+    /// The page's grid fits `cols` × `rows` now: the terminal's link tells the host (a `Resize` frame), and a reattach
+    /// asks for this size.
+    TermSize {
         host: String,
         terminal: TerminalId,
         cols: u16,
@@ -178,7 +179,8 @@ pub enum Cmd {
         terminal: TerminalId,
         files: Vec<cove_proto::FileInput>,
     },
-    /// Streams the file at `path` on the terminal's host to `to` on this machine; answered with `Note::Saved`.
+    /// Streams the file at `path` on the terminal's host to `to` on this machine, or to `to` numbered (`name (2).ext`)
+    /// when that name is taken; answered with `Note::Saved` and the path it took.
     Download {
         host: String,
         terminal: TerminalId,
@@ -197,6 +199,8 @@ pub enum Cmd {
         terminal: TerminalId,
         port: u16,
     },
+    /// Stops forwarding every port of the terminal, a forward still being set up too: the terminal is gone.
+    StopForwards { host: String, terminal: TerminalId },
 }
 
 /// The client node's sign-in state.
@@ -992,6 +996,16 @@ impl Net {
             }
             return;
         }
+        if let Cmd::StopForwards { host, terminal } = &cmd {
+            self.forwards.retain(|(h, t, _), listener| {
+                let ours = h == host && *t == terminal.0;
+                if ours {
+                    listener.abort();
+                }
+                !ours
+            });
+            return;
+        }
         let host = match &cmd {
             Cmd::CreateProject { host, .. }
             | Cmd::CreateSession { host, .. }
@@ -1018,7 +1032,7 @@ impl Net {
             | Cmd::Recap { host, .. }
             | Cmd::OpenTerminal { host, .. }
             | Cmd::AttachTerminal { host, .. }
-            | Cmd::ResizeTerminal { host, .. }
+            | Cmd::TermSize { host, .. }
             | Cmd::TerminalProcesses { host, .. }
             | Cmd::TerminalPorts { host, .. }
             | Cmd::Upload { host, .. }
@@ -1031,7 +1045,8 @@ impl Net {
             | Cmd::AddDirect { .. }
             | Cmd::DetachTerminal { .. }
             | Cmd::TermInput { .. }
-            | Cmd::StopForward { .. } => return,
+            | Cmd::StopForward { .. }
+            | Cmd::StopForwards { .. } => return,
         }
         .clone();
         let Some(r) = self.hosts.get(&host).cloned() else {
@@ -1070,7 +1085,8 @@ impl Net {
             | Cmd::AddDirect { .. }
             | Cmd::DetachTerminal { .. }
             | Cmd::TermInput { .. }
-            | Cmd::StopForward { .. } => {}
+            | Cmd::StopForward { .. }
+            | Cmd::StopForwards { .. } => {}
             Cmd::OpenTerminal {
                 project,
                 cols,
@@ -1117,7 +1133,7 @@ impl Net {
                 let task = tokio::spawn(terminal_link(r, host, terminal, sized, typed, notify));
                 self.terminals.insert(key, TermLink { task, input, size });
             }
-            Cmd::ResizeTerminal {
+            Cmd::TermSize {
                 terminal,
                 cols,
                 rows,
@@ -1175,7 +1191,10 @@ impl Net {
                 terminal, path, to, ..
             } => {
                 tokio::spawn(async move {
-                    let result = download_to(&r, &terminal, &path, &to).await;
+                    let (to, result) = match download_to(&r, &terminal, &path, &to).await {
+                        Ok(saved) => (saved, Ok(())),
+                        Err(e) => (to, Err(e)),
+                    };
                     notify(Note::Saved { to, result });
                 });
             }
@@ -1727,20 +1746,22 @@ async fn terminal_link(
     }
 }
 
-/// Streams `path` of `terminal`'s host into `to`; a stream that ends short or runs long leaves no file.
+/// Streams `path` of `terminal`'s host into a file it creates at `wanted`, or at the first free numbered name
+/// ([`numbered`]); answers the path it took. The file is created new, so a name that appears meanwhile or a symlink
+/// at it is skipped, never written through; a stream that ends short or runs long removes only the file it created.
 async fn download_to(
     r: &Resilient,
     terminal: &TerminalId,
     path: &str,
-    to: &std::path::Path,
-) -> Result<(), String> {
+    wanted: &std::path::Path,
+) -> Result<PathBuf, String> {
     use tokio::io::AsyncWriteExt as _;
     let control = r.control().await.map_err(|e| e.to_string())?;
     let mut d = cove_net::download(&control, control.dialer(), terminal, path)
         .await
         .map_err(|e| refusal(&e))?;
+    let (mut file, to) = create_free(wanted).await?;
     let written = async {
-        let mut file = tokio::fs::File::create(to).await.map_err(|e| e.to_string())?;
         while let Some(chunk) = d.chunks.recv().await {
             let chunk = chunk.map_err(|e| e.to_string())?;
             file.write_all(&chunk).await.map_err(|e| e.to_string())?;
@@ -1748,10 +1769,41 @@ async fn download_to(
         file.flush().await.map_err(|e| e.to_string())
     }
     .await;
-    if written.is_err() {
-        let _ = tokio::fs::remove_file(to).await;
+    match written {
+        Ok(()) => Ok(to),
+        Err(e) => {
+            drop(file);
+            let _ = tokio::fs::remove_file(&to).await;
+            Err(e)
+        }
     }
-    written
+}
+
+/// A new file at `wanted`, or at `wanted` numbered 2, 3… when a name is taken.
+async fn create_free(wanted: &std::path::Path) -> Result<(tokio::fs::File, PathBuf), String> {
+    for n in 1..=999 {
+        let to = numbered(wanted, n);
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&to).await {
+            Ok(file) => return Ok((file, to)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("every numbered name is taken".to_owned())
+}
+
+/// `wanted` itself for `n` 1, else its name numbered before the extension as a browser numbers a download:
+/// `name (n).ext`, `name (n)`.
+fn numbered(wanted: &std::path::Path, n: u32) -> PathBuf {
+    if n <= 1 {
+        return wanted.to_path_buf();
+    }
+    let name = wanted.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let numbered = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    };
+    wanted.with_file_name(numbered)
 }
 
 /// Why a session has no context or processes to show: no CLI runs for it.
