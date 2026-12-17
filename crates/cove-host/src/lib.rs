@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod agents;
 pub mod children;
+pub mod claude_code;
 pub mod cli;
 pub mod daemon;
 pub mod deliver;

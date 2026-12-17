@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cove_proto::{
-    Effort, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo,
+    Effort, HostSettings, Parent, PermissionMode, Project, ProjectId, SessionId, SessionInfo,
     SessionStatus, TitleSource,
 };
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,8 @@ struct State {
     /// When Claude Code last answered with its models (RFC 3339).
     #[serde(default)]
     models_checked_at: Option<String>,
+    #[serde(default)]
+    settings: HostSettings,
 }
 
 pub struct Store {
@@ -123,6 +125,16 @@ impl Store {
     #[must_use]
     pub fn saved_models(&self) -> &[String] {
         &self.state.saved_models
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> HostSettings {
+        self.state.settings
+    }
+
+    pub fn set_settings(&mut self, settings: HostSettings) -> Result<(), StoreError> {
+        self.state.settings = settings;
+        self.save()
     }
 
     pub fn set_saved_models(&mut self, ids: Vec<String>) -> Result<(), StoreError> {

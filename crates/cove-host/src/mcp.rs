@@ -349,7 +349,7 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
             me,
             def(
                 "restart_host",
-                "Restarts cove-host on `host` (this host when omitted), so a newly installed cove-host takes over. It runs its program again; every Claude process on it keeps running and its turn goes on (macOS, Linux), yours too when it is your host. `fresh: true` stops them instead, for a Claude Code that must start again (a new `claude` version, changed MCP config or environment); a host on Windows or one that predates this always stops them. Once it is back it sends you a message with the old and new pid and the program it now runs; every session it cut off mid-turn is told to continue. Returns as soon as the host accepted.",
+                "Restarts cove-host on `host` (this host when omitted), so a newly installed cove-host takes over. It runs its program again; every Claude process on it keeps running and its turn goes on (macOS, Linux), yours too when it is your host, unless the host's owner turned that off in its settings. `fresh: true` stops them instead, for a Claude Code that must start again (a new `claude` version, changed MCP config or environment); a host on Windows or one that predates this always stops them. Once it is back it sends you a message with the old and new pid and the program it now runs; every session it cut off mid-turn is told to continue. Returns as soon as the host accepted.",
                 json!({ "host": host, "fresh": { "type": "boolean", "description": "Stop every Claude process instead of keeping it running." } }),
                 &[],
             ),

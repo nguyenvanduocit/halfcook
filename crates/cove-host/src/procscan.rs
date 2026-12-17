@@ -199,6 +199,11 @@ pub struct ProcessSampler(std::sync::Mutex<Option<sysinfo::System>>);
 impl ProcessSampler {
     /// `root`'s process tree now. Blocks while it reads the process table.
     pub fn tree(&self, root: u32) -> Vec<cove_proto::ProcessInfo> {
+        self.trees(&[root]).into_iter().flatten().collect()
+    }
+
+    /// The process tree of each of `roots`, from one read of the process table; empty for a root that is gone.
+    pub fn trees(&self, roots: &[u32]) -> Vec<Vec<cove_proto::ProcessInfo>> {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
         let mut guard = self
             .0
@@ -232,7 +237,7 @@ impl ProcessSampler {
                 running_secs: p.run_time(),
             })
             .collect();
-        process_tree(&rows, root)
+        roots.iter().map(|&root| process_tree(&rows, root)).collect()
     }
 }
 

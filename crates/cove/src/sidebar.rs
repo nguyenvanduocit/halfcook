@@ -125,6 +125,7 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
     let key = format!("h:{name}");
     let hovered = Signal::new(false);
     let (a, host, h2) = (app.clone(), name.clone(), name.clone());
+    let (a2, h3) = (app.clone(), name.clone());
     let glyph = if r.item_untracked().local {
         Icon::House
     } else {
@@ -178,11 +179,17 @@ fn host_section(app: &App, r: Row<HostView, String>) -> Element {
                     hover_action(hovered, Icon::Ellipsis, "Host actions").named("host-menu"),
                 ))
                 .child(
-                    dropdown_menu_content().child(
-                        dropdown_menu_item("Restart host", MenuItem::default())
-                            .on_select(move |_| s.restarting.set(Some(h2.clone())))
-                            .child("Restart host…"),
-                    ),
+                    dropdown_menu_content()
+                        .child(
+                            dropdown_menu_item("Open from Claude Code", MenuItem::default())
+                                .on_select(move |_| crate::claude_code::open(&a2, &h3))
+                                .child("Open from Claude Code…"),
+                        )
+                        .child(
+                            dropdown_menu_item("Restart host", MenuItem::default())
+                                .on_select(move |_| s.restarting.set(Some(h2.clone())))
+                                .child("Restart host…"),
+                        ),
                 ),
         );
     let app = app.clone();

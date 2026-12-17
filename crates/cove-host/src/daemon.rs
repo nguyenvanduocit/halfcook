@@ -257,7 +257,8 @@ pub async fn run(cfg: DaemonConfig) -> Result<crate::restart::Exit, DaemonError>
     let asked_ms = crate::restart::now_ms();
     tokio::time::sleep(crate::restart::REPLY_GRACE).await;
     // Before the busy sessions are counted: a CLI that keeps running cuts nobody off.
-    let survivors = if restart.fresh {
+    let keep = handle.daemon.ctx.store().settings().keep_claude_on_restart;
+    let survivors = if restart.fresh || !keep {
         vec![]
     } else {
         handle.daemon.detach_all().await
@@ -736,6 +737,181 @@ impl Daemon {
         }
     }
 
+    /// Which cove session holds each Claude conversation, and which cove project each folder is.
+    fn cove_owners(
+        &self,
+    ) -> (
+        HashMap<String, SessionId>,
+        HashMap<String, cove_proto::ProjectId>,
+    ) {
+        let store = self.ctx.store();
+        let sessions = store
+            .all_sessions()
+            .into_iter()
+            .filter_map(|r| Some((r.claude_session_id?, r.info.id)))
+            .collect();
+        let projects = store
+            .projects()
+            .into_iter()
+            .map(|p| (p.path, p.id))
+            .collect();
+        (sessions, projects)
+    }
+
+    async fn list_claude_code(&self) -> Result<Response, Refusal> {
+        let (in_cove, projects) = self.cove_owners();
+        let sampler = Arc::clone(&self.processes);
+        let (sessions, total) = tokio::task::spawn_blocking(move || {
+            let dir = crate::claude_code::claude_dir(&crate::folders::home_dir());
+            crate::claude_code::list(&dir, &in_cove, &projects, &sampler)
+        })
+        .await
+        .map_err(|e| {
+            error(
+                ErrorCode::Internal,
+                format!("cannot list Claude Code sessions: {e}"),
+            )
+        })?;
+        Ok(Response::ClaudeCodeSessions { sessions, total })
+    }
+
+    /// Makes a cove session of a Claude Code conversation, in the project for its folder, with its transcript as
+    /// the session's history.
+    async fn open_claude_code(
+        &self,
+        claude_session: String,
+        how: cove_proto::OpenHow,
+    ) -> Result<Response, Refusal> {
+        use cove_proto::OpenHow;
+        let (in_cove, projects) = self.cove_owners();
+        if how != OpenHow::Fork && in_cove.contains_key(&claude_session) {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "this conversation is already a session in cove",
+            ));
+        }
+        let dir = crate::claude_code::claude_dir(&crate::folders::home_dir());
+        let sampler = Arc::clone(&self.processes);
+        let (id, at) = (claude_session.clone(), dir.clone());
+        let (transcript, process) =
+            tokio::task::spawn_blocking(move || crate::claude_code::locate(&at, &id, &sampler))
+                .await
+                .map_err(|e| error(ErrorCode::Internal, e.to_string()))?
+                .ok_or_else(|| {
+                    error(
+                        ErrorCode::NotFound,
+                        format!("no Claude Code conversation {claude_session} on this host"),
+                    )
+                })?;
+        if let Some(p) = &process {
+            match how {
+                OpenHow::Resume => {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        format!(
+                            "Claude Code process {} has this conversation open; take it over or fork it",
+                            p.pid
+                        ),
+                    ));
+                }
+                OpenHow::TakeOver => {
+                    let (scan, pid) = (Arc::clone(&self.ctx.procscan), p.pid);
+                    let gone = tokio::task::spawn_blocking(move || scan.end(pid))
+                        .await
+                        .unwrap_or(false);
+                    if !gone {
+                        return Err(error(
+                            ErrorCode::Internal,
+                            format!("Claude Code process {pid} did not end"),
+                        ));
+                    }
+                }
+                OpenHow::Fork => {}
+            }
+        }
+        let cwd = process
+            .as_ref()
+            .map(|p| p.cwd.clone())
+            .or_else(|| transcript.cwd.clone())
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::NotFound,
+                    "the conversation names no folder to work in",
+                )
+            })?;
+        let title = crate::claude_code::title(&transcript, process.as_ref());
+        let history = {
+            let (path, id, host) = (
+                transcript.path.clone(),
+                claude_session.clone(),
+                self.ctx.host_name.clone(),
+            );
+            tokio::task::spawn_blocking(move || crate::claude_code::history(&path, &id, &host))
+                .await
+                .map_err(|e| error(ErrorCode::Internal, e.to_string()))?
+                .map_err(|e| {
+                    error(
+                        ErrorCode::Internal,
+                        format!("cannot read the transcript: {e}"),
+                    )
+                })?
+        };
+        let record = {
+            let mut store = self.ctx.store();
+            let project = match projects.get(&cwd) {
+                Some(p) => p.clone(),
+                None => {
+                    store
+                        .create_project("", &cwd, false)
+                        .map_err(|e| store_error(&e))?
+                        .id
+                }
+            };
+            let fork = (how == OpenHow::Fork).then(|| {
+                (
+                    crate::store::ForkStart {
+                        claude_session: claude_session.clone(),
+                        uuid: None,
+                    },
+                    None,
+                )
+            });
+            let record = store
+                .create_session(
+                    &project,
+                    Some(title),
+                    PermissionMode::Default,
+                    None,
+                    None,
+                    fork,
+                )
+                .map_err(|e| store_error(&e))?;
+            if how == OpenHow::Fork {
+                record
+            } else {
+                store
+                    .update_session(&record.info.id, |r| {
+                        r.claude_session_id = Some(claude_session.clone());
+                    })
+                    .map_err(|e| store_error(&e))?
+            }
+        };
+        let mut log =
+            EventLog::open(&self.state_dir, &record.info.id).map_err(|e| store_error(&e))?;
+        for kind in history {
+            log.append(kind).map_err(|e| store_error(&e))?;
+        }
+        let info = record.info.clone();
+        self.sessions().insert(
+            info.id.clone(),
+            SessionHandle::spawn(self.ctx.clone(), record, log, None),
+        );
+        self.push(ControlPush::SessionsChanged {
+            project: info.project_id.clone(),
+        });
+        Ok(Response::Session { session: info })
+    }
+
     async fn delete_project(&self, project: &cove_proto::ProjectId) -> Response {
         let records = self.ctx.store().sessions(project, true);
         if records.iter().any(|r| {
@@ -801,7 +977,15 @@ impl Daemon {
                     pool_sync: true,
                     projects,
                     models: Some(self.ctx.models()),
+                    settings: Some(self.ctx.store().settings()),
                 }
+            }
+            Request::SetHostSettings { settings } => {
+                self.ctx
+                    .store()
+                    .set_settings(settings)
+                    .map_err(|e| store_error(&e))?;
+                Response::HostSettings { settings }
             }
             Request::ScanModels => {
                 let answered = match self.ctx.launcher.initialize().await {
@@ -1457,6 +1641,11 @@ impl Daemon {
                 crate::folders::list(path.as_deref(), &home)
                     .map_err(|e| error(ErrorCode::InvalidPath, e))?
             }
+            Request::ListClaudeCodeSessions => self.list_claude_code().await?,
+            Request::OpenClaudeCodeSession {
+                claude_session,
+                how,
+            } => self.open_claude_code(claude_session, how).await?,
             Request::NodeStatus => Response::Node {
                 node: self.node_state().await,
             },

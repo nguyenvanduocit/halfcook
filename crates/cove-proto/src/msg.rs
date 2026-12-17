@@ -116,6 +116,78 @@ pub struct NewChild {
     pub kind: ChildKind,
 }
 
+/// How a host behaves, set from any client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSettings {
+    /// A restart of the host leaves its Claude Code processes running and takes them over again, so turns go on
+    /// through it; off, a restart ends them and the next prompt resumes each conversation.
+    #[serde(default = "yes")]
+    pub keep_claude_on_restart: bool,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        HostSettings {
+            keep_claude_on_restart: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A Claude Code conversation on the host, from its transcript and the process that has it open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeCodeSession {
+    pub claude_session: String,
+    /// The folder it works in.
+    pub cwd: String,
+    /// Its name, else its first prompt.
+    pub title: String,
+    /// When its transcript last changed (RFC 3339).
+    pub updated_at: String,
+    /// The cove project for `cwd`; `None` means opening it makes one.
+    pub project: Option<ProjectId>,
+    /// The cove session that already holds this conversation.
+    pub in_cove: Option<SessionId>,
+    /// The Claude Code process that has it open, when one runs.
+    pub running: Option<ClaudeCodeProcess>,
+}
+
+/// A running Claude Code process, as it registers itself in `~/.claude/sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeCodeProcess {
+    pub pid: u32,
+    pub state: ClaudeCodeState,
+    /// What started it, as Claude Code names it: `cli` for a terminal, `claude-vscode`, `sdk-cli`.
+    pub entrypoint: Option<String>,
+    pub version: Option<String>,
+    /// The processes it started (shells, dev servers, MCP servers); taking it over ends them.
+    pub children: Vec<ProcessInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeCodeState {
+    Idle,
+    Working,
+    /// Waiting for the person: a permission or a question.
+    Waiting,
+}
+
+/// How `OpenClaudeCodeSession` opens a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenHow {
+    /// Continues it in cove. Refused while a process has it open.
+    Resume,
+    /// Ends the process that has it open, then continues it in cove.
+    TakeOver,
+    /// Continues a copy in cove; the original stays as it is.
+    Fork,
+}
+
 /// Effort levels, as `claude --effort` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -633,6 +705,20 @@ pub enum Request {
     ListFolders {
         path: Option<String>,
     },
+    /// Replaces the host's settings; answered with `HostSettings`. Only for a host whose `Projects` reply carries
+    /// `settings`.
+    SetHostSettings {
+        settings: HostSettings,
+    },
+    /// The Claude Code conversations on the host that cove did not start, newest first. Answered with
+    /// `ClaudeCodeSessions`.
+    ListClaudeCodeSessions,
+    /// Opens a Claude Code conversation as a cove session, in the project for its folder (made when missing).
+    /// Answered with `Session`.
+    OpenClaudeCodeSession {
+        claude_session: String,
+        how: OpenHow,
+    },
     /// Local (unix socket) callers only.
     NodeStatus,
     /// Local callers only. The key travels inside the socket, never on argv.
@@ -723,6 +809,13 @@ pub enum Response {
         /// The models the host offers; `None` from a host older than model lists.
         #[serde(default)]
         models: Option<HostModels>,
+        /// The host's settings; `None` from a host older than host settings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<HostSettings>,
+    },
+    /// The host's settings now, the answer to `SetHostSettings`.
+    HostSettings {
+        settings: HostSettings,
     },
     Project {
         project: Project,
@@ -781,6 +874,11 @@ pub enum Response {
     },
     Ports {
         ports: Vec<PortInfo>,
+    },
+    ClaudeCodeSessions {
+        sessions: Vec<ClaudeCodeSession>,
+        /// How many conversations the host has; `sessions` holds the newest of them.
+        total: u32,
     },
     Folders {
         /// The folder listed, absolute.

@@ -10,6 +10,7 @@ mod chat;
 mod child_pane;
 mod chat_parts;
 mod chat_text;
+mod claude_code;
 mod context_tab;
 mod conversation;
 mod dialogs;

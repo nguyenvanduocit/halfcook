@@ -117,6 +117,7 @@ fn host_page(app: &App, host: &str, page: gui::Signal<Option<String>>) -> Elemen
                 ),
         )
         .child(models(app, host))
+        .child(restarts(app, host))
         .child(crate::account_pool::panel(app.clone(), host.to_owned()))
         .into_element()
 }
@@ -173,6 +174,64 @@ fn models(app: &App, host: &str) -> Element {
                             });
                             send(&a, Cmd::ScanModels { host: host.clone() });
                         }),
+                )
+                .into_element()
+        },
+    )
+    .into_element()
+}
+
+/// Whether a restart of the host keeps its Claude Code processes running; nothing from a host older than settings.
+fn restarts(app: &App, host: &str) -> Element {
+    let (s, a, name) = (app.s, app.clone(), host.to_owned());
+    dynamic_view(
+        move || {
+            s.hosts.with(|hs| {
+                hs.iter()
+                    .find(|h| h.name == name && h.up)
+                    .and_then(|h| h.settings)
+                    .map(|settings| (name.clone(), settings))
+            })
+        },
+        move |shown| {
+            let Some((host, settings)) = shown.clone() else {
+                return div().into_element();
+            };
+            let a = a.clone();
+            row(16.0)
+                .named("host-restarts")
+                .child(
+                    column(4.0)
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .min_width(0.0)
+                        .child(
+                            text("Keep Claude running when the host restarts")
+                                .text_size(16.0)
+                                .font_weight(600),
+                        )
+                        .child(
+                            text("A restart (a new install, Restart host) takes the running Claude Code processes over, so their turns go on. Off, a restart ends them and each conversation resumes on its next prompt.")
+                                .text_size(13.0)
+                                .text_color(theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    div().named("keep-claude-on-restart").child(
+                    shadcn::switch()
+                        .checked(settings.keep_claude_on_restart)
+                        .on_change(move |on: bool| {
+                            send(
+                                &a,
+                                Cmd::SetHostSettings {
+                                    host: host.clone(),
+                                    settings: cove_proto::HostSettings {
+                                        keep_claude_on_restart: on,
+                                    },
+                                },
+                            );
+                        }),
+                    ),
                 )
                 .into_element()
         },

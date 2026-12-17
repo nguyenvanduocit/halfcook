@@ -53,6 +53,8 @@ pub(crate) struct HostView {
     pub(crate) models: Option<HostModels>,
     /// A model scan the user asked for is running.
     pub(crate) scanning: bool,
+    /// The host's settings; `None` until it says, or from a host older than host settings.
+    pub(crate) settings: Option<cove_proto::HostSettings>,
 }
 
 impl HostView {
@@ -69,6 +71,7 @@ impl HostView {
             projects: vec![],
             models: None,
             scanning: false,
+            settings: None,
         }
     }
 }
@@ -126,6 +129,15 @@ pub(crate) struct State {
     pub(crate) pf_recent: Signal<Vec<String>>,
     pub(crate) pf_root: Signal<String>,
     pub(crate) pf_listings: Signal<BTreeMap<String, Listing>>,
+    /// The Open from Claude Code dialog: open, its host, what the host listed (`None` while asked), the search and
+    /// state filter, whether a conversation is being opened, and the host's error.
+    pub(crate) cc_open: Signal<bool>,
+    pub(crate) cc_host: Signal<Option<String>>,
+    pub(crate) cc_list: Signal<Option<crate::claude_code::Listing>>,
+    pub(crate) cc_query: Signal<String>,
+    pub(crate) cc_filter: Signal<Option<String>>,
+    pub(crate) cc_opening: Signal<bool>,
+    pub(crate) cc_error: Signal<Option<String>>,
     /// Images of sent messages, by id.
     pub(crate) images: Signal<BTreeMap<String, Shot>>,
     /// Text files replies cite, by host, session and path (see `file_view`).
@@ -341,6 +353,13 @@ fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Loca
         list_open: Signal::labeled("list_open", true),
         unreached: Signal::new(Vec::new()),
         pf_open: Signal::labeled("new_project_open", false),
+        cc_open: Signal::labeled("open_from_claude_code_open", false),
+        cc_host: Signal::new(None),
+        cc_list: Signal::new(None),
+        cc_query: Signal::new(String::new()),
+        cc_filter: Signal::new(Some(crate::claude_code::ALL.to_owned())),
+        cc_opening: Signal::new(false),
+        cc_error: Signal::new(None),
         form_host: Signal::new(None),
         pf_name: Signal::new(String::new()),
         pf_path: Signal::new(String::new()),
@@ -461,12 +480,15 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 fail(format!("{host}: recap: {e}"));
             }
         }
+        Note::HostSettings { host, settings } => with_host(s, &host, |h| h.settings = Some(settings)),
         Note::Projects {
             host,
             projects,
             models,
+            settings,
         } => with_host(s, &host, |h| {
             h.models = models;
+            h.settings = settings;
             let old = std::mem::take(&mut h.projects);
             h.projects = projects
                 .into_iter()
@@ -711,6 +733,8 @@ fn on_note(app: &App, clicks: &Clicks, n: Note) {
                 });
             }
         }
+        Note::ClaudeCodeSessions { host, listing } => crate::claude_code::listed(s, &host, listing),
+        Note::ClaudeCodeOpened { host, error } => crate::claude_code::opened(s, &host, error),
         Note::Folders {
             host,
             asked,
@@ -1535,6 +1559,7 @@ fn root(app: App) -> Element {
             }
         }))
         .child(dialogs::new_project(app.clone()))
+        .child(crate::claude_code::view(app.clone()))
         .child(dialogs::delete_project(app.clone()))
         .child(dialogs::restart_host(app))
         .child(toaster_at(shadcn::ToasterPosition::TopCenter))
@@ -1930,6 +1955,106 @@ mod tests {
                 session.run(step).unwrap_or_else(|e| format!("error: {e}"))
             );
         }
+    }
+
+    /// A host's Settings page with its restart setting: `cargo test -p cove mock_host_settings -- --ignored`.
+    #[test]
+    #[ignore = "development aid: writes a picture"]
+    fn mock_host_settings() {
+        let component = || {
+            gui::component::once::component(|| {
+                shadcn::install(cove_theme(), shadcn::VEGA);
+                let app = start(
+                    Some(PathBuf::from("/nonexistent/cove-mock.sock")),
+                    Channel::DevA,
+                    gui::devtools::Local::new(),
+                );
+                app.s.reopen.set(None);
+                let mut h = HostView::new("studio".into(), "studio-mac".into(), true);
+                h.settings = Some(cove_proto::HostSettings::default());
+                app.s.hosts.set(vec![h]);
+                app.s.settings_open.set(true);
+                root(app)
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1100, 700, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        for step in [
+            "click \"Manage\"",
+            "screenshot target/mock-host-settings.png",
+        ] {
+            println!(
+                "> {step}\n{}",
+                session.run(step).unwrap_or_else(|e| format!("error: {e}"))
+            );
+        }
+    }
+
+    /// The Open from Claude Code dialog over the window, with long titles and folders:
+    /// `cargo test -p cove mock_open_from_claude_code -- --ignored`.
+    #[test]
+    #[ignore = "development aid: writes a picture"]
+    fn mock_open_from_claude_code() {
+        use cove_proto::{ClaudeCodeProcess, ClaudeCodeSession, ClaudeCodeState, ProcessInfo};
+        let proc = |pid, name: &str| ProcessInfo {
+            pid,
+            depth: 1,
+            name: name.into(),
+            args: String::new(),
+            cpu_percent: 0.0,
+            memory_bytes: 0,
+            running_secs: 0,
+        };
+        let cc = |id: &str, cwd: &str, title: &str, running: Option<ClaudeCodeState>, in_cove: bool| {
+            ClaudeCodeSession {
+                claude_session: id.into(),
+                cwd: cwd.into(),
+                title: title.into(),
+                updated_at: "2026-12-17T09:00:00Z".into(),
+                project: None,
+                in_cove: in_cove.then(|| SessionId("01X".into())),
+                running: running.map(|state| ClaudeCodeProcess {
+                    pid: 1,
+                    state,
+                    entrypoint: Some("cli".into()),
+                    version: Some("2.1.348".into()),
+                    children: vec![proc(2, "zsh"), proc(3, "npm"), proc(4, "node")],
+                }),
+            }
+        };
+        let long = "hiện tại tôi đã làm nhiều sesison, giờ tôi mất kết nối tụi nói rồi, ý là tôi không còn catchup được, bạn kiểm tra giúp tôi xem tụi nó đang bị block cái gì, chờ gì";
+        let list = vec![
+            cc("a", "/Users/me/projects/cove", long, Some(ClaudeCodeState::Working), false),
+            cc("b", "/Users/me/projects/cove", "Fix the sidebar scroll jump", Some(ClaudeCodeState::Idle), false),
+            cc("c", "/Users/me/projects/cove", long, Some(ClaudeCodeState::Idle), true),
+            cc("d", "/private/var/folders/xy/abcdefghij0123456789klmnopq/T/.tmpAbCdEf/a/very/deep/folder/that/goes/on", long, None, false),
+        ];
+        let component = move || {
+            let list = list.clone();
+            gui::component::once::component(move || {
+                shadcn::install(cove_theme(), shadcn::VEGA);
+                let app = start(
+                    Some(PathBuf::from("/nonexistent/cove-mock.sock")),
+                    Channel::DevA,
+                    gui::devtools::Local::new(),
+                );
+                app.s.reopen.set(None);
+                app.s.cc_host.set(Some("mac".into()));
+                app.s.cc_list.set(Some(Ok((list.clone(), 601))));
+                app.s.cc_open.set(true);
+                root(app)
+            })
+            .into_element()
+        };
+        let scenario = gui::app::Scenario::measuring(component, 1280, 800, 2.0).unwrap();
+        let mut session = gui::devtools::Session::new(scenario).unwrap();
+        println!(
+            "{}",
+            session
+                .run("screenshot target/mock-open-from-claude-code.png")
+                .unwrap()
+        );
     }
 
     #[test]

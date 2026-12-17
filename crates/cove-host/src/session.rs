@@ -203,6 +203,8 @@ pub struct Saved {
     /// The seat the CLI runs on; its environment was set at start, so it cannot change.
     seat: Option<String>,
     status: SessionStatus,
+    /// The background tasks the CLI last listed: they keep running with it.
+    tasks: Vec<TaskInfo>,
     task_tools: BTreeMap<String, String>,
     interrupted: bool,
     rate_limited: bool,
@@ -718,11 +720,9 @@ impl Actor {
             match next {
                 Next::Cmd(None) => break,
                 Next::Cmd(Some(Cmd::Shutdown(reply))) => {
-                    if !self.handed_over {
-                        self.stop_claude().await;
-                    }
+                    self.stop_unless_handed_over().await;
                     let _ = reply.send(());
-                    break;
+                    return;
                 }
                 Next::Cmd(Some(cmd)) => self.on_cmd(cmd).await,
                 Next::Ask(ask) => self.on_ask(ask),
@@ -735,7 +735,15 @@ impl Actor {
             }
             self.sync_live();
         }
-        self.stop_claude().await;
+        self.stop_unless_handed_over().await;
+    }
+
+    /// Ends the session's `claude`, unless it went on to the next host: that one keeps its turn, its status, its
+    /// tasks and the questions it waits on.
+    async fn stop_unless_handed_over(&mut self) {
+        if !self.handed_over {
+            self.stop_claude().await;
+        }
     }
 
     fn update_idle(&mut self) {
@@ -1486,6 +1494,7 @@ impl Actor {
             turn: self.turn.clone(),
             seat: self.account.take().map(|lease| lease.id.clone()),
             status: self.status,
+            tasks: self.tasks.clone(),
             task_tools: self.task_tools.clone(),
             interrupted: self.interrupted,
             rate_limited: self.rate_limited,
@@ -1525,12 +1534,15 @@ impl Actor {
         self.events = Some(Agent::new(session.clone()).watch());
         self.claude = Some(session);
         self.turn = saved.turn;
+        self.tasks = saved.tasks;
         self.task_tools = saved.task_tools;
         self.interrupted = saved.interrupted;
         self.rate_limited = saved.rate_limited;
         if self.status != saved.status {
             self.set_status(saved.status, None);
         }
+        self.refresh_context().await;
+        self.refresh_branch().await;
         tracing::info!(session = %self.id.0, "claude kept running across the restart");
         true
     }

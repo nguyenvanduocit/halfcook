@@ -69,7 +69,8 @@ enum Cmd {
         no_tailnet: bool,
     },
     /// Restart the daemon so it runs the installed program and captures the login-shell environment again. Claude
-    /// Code processes keep running and the restarted daemon takes them over (macOS, Linux).
+    /// Code processes keep running and the restarted daemon takes them over (macOS, Linux), unless the host's
+    /// "keep Claude running on restart" setting is off.
     Reload {
         /// Stop every Claude Code process instead, so each starts again on its next prompt (a new `claude`
         /// version, changed MCP config or environment).
@@ -352,10 +353,17 @@ fn token(state: &Path, cmd: TokenCmd) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks the running daemon to run its program again (`exec`): the Claude Code processes keep running unless `fresh`.
+/// Asks the running daemon to run its program again (`exec`): the Claude Code processes keep running unless `fresh`
+/// or the host's settings say otherwise.
 /// A daemon that is not running, or too old to take the request, is restarted by its service manager instead.
 #[cfg(not(windows))]
 async fn reload(state: &Path, fresh: bool) -> Result<(), String> {
+    // The restarted daemon binds a new socket file: a different inode is how its return shows, however fast it is.
+    let socket_inode = || {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(socket_path(state)).ok().map(|m| m.ino())
+    };
+    let before = socket_inode();
     let asked = match connect(state).await {
         Ok(control) => control
             .call(Request::RestartHost {
@@ -374,31 +382,15 @@ async fn reload(state: &Path, fresh: bool) -> Result<(), String> {
             .map(|()| println!("restarted cove-host"))
             .map_err(|e| e.to_string());
     }
-    // The daemon answers first, then stops serving, then runs again: wait for the socket to go and come back.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    let mut went = false;
     while tokio::time::Instant::now() < deadline {
-        let up = connect(state).await.is_ok();
-        if !up {
-            went = true;
-        } else if went {
-            println!(
-                "restarted cove-host{}",
-                if fresh {
-                    ""
-                } else {
-                    "; Claude processes kept running"
-                }
-            );
+        if socket_inode() != before && connect(state).await.is_ok() {
+            println!("restarted cove-host");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Err(if went {
-        "cove-host did not come back within 90 s; see its log".to_owned()
-    } else {
-        "cove-host accepted the restart but kept running for 90 s".to_owned()
-    })
+    Err("cove-host did not come back within 90 s; see its log".to_owned())
 }
 
 async fn connect(state: &Path) -> Result<Control, String> {

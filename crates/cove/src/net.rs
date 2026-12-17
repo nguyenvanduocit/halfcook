@@ -60,6 +60,20 @@ pub enum Cmd {
     },
     /// Sub-folders of `path` on the host (its home and the recent folders when `None`), for the project picker.
     ListFolders { host: String, path: Option<String> },
+    /// Replaces a host's settings; answered with `Note::HostSettings`.
+    SetHostSettings {
+        host: String,
+        settings: cove_proto::HostSettings,
+    },
+    /// The Claude Code conversations on the host; answered with `Note::ClaudeCodeSessions`.
+    ListClaudeCode { host: String },
+    /// Opens a Claude Code conversation as a cove session; answered with `Note::ClaudeCodeOpened`, then
+    /// `Note::SessionCreated`.
+    OpenClaudeCode {
+        host: String,
+        claude_session: String,
+        how: cove_proto::OpenHow,
+    },
     /// What fills a session's context window; answered with `Note::ContextDetail`.
     GetContextDetail { host: String, session: SessionId },
     /// A session's CLI process tree; answered with `Note::Processes`.
@@ -159,6 +173,13 @@ pub enum Note {
         projects: Vec<Project>,
         /// `None` from a host older than model lists.
         models: Option<HostModels>,
+        /// `None` from a host older than host settings.
+        settings: Option<cove_proto::HostSettings>,
+    },
+    /// A host's settings now, after the user changed them.
+    HostSettings {
+        host: String,
+        settings: cove_proto::HostSettings,
     },
     /// The models a host offers now.
     Models {
@@ -237,6 +258,16 @@ pub enum Note {
         host: String,
         session: SessionId,
         events: Vec<SessionEvent>,
+    },
+    /// The answer to `ListClaudeCode`: the conversations, newest first, and how many the host has.
+    ClaudeCodeSessions {
+        host: String,
+        listing: Result<(Vec<cove_proto::ClaudeCodeSession>, u32), String>,
+    },
+    /// The answer to `OpenClaudeCode`: the host's error text, or none when the session was made.
+    ClaudeCodeOpened {
+        host: String,
+        error: Option<String>,
     },
     /// The answer to `ListFolders` for `asked` (`None`: the home folder).
     Folders {
@@ -828,6 +859,9 @@ impl Net {
             | Cmd::Close { host, .. }
             | Cmd::LoadBefore { host, .. }
             | Cmd::ListFolders { host, .. }
+            | Cmd::ListClaudeCode { host }
+            | Cmd::SetHostSettings { host, .. }
+            | Cmd::OpenClaudeCode { host, .. }
             | Cmd::GetContextDetail { host, .. }
             | Cmd::GetProcesses { host, .. }
             | Cmd::GetImage { host, .. }
@@ -1024,6 +1058,55 @@ impl Net {
                                 events: vec![],
                             });
                         }
+                    }
+                });
+            }
+            Cmd::SetHostSettings { settings, .. } => {
+                tokio::spawn(async move {
+                    match r.call(Request::SetHostSettings { settings }).await {
+                        Ok(Response::HostSettings { settings }) => {
+                            notify(Note::HostSettings { host, settings });
+                        }
+                        Ok(other) => {
+                            notify(Note::Failed(format!("{host}: unexpected reply {other:?}")));
+                        }
+                        Err(e) => notify(Note::Failed(format!("{host}: saving settings: {e}"))),
+                    }
+                });
+            }
+            Cmd::ListClaudeCode { .. } => {
+                tokio::spawn(async move {
+                    let listing = match r.call(Request::ListClaudeCodeSessions).await {
+                        Ok(Response::ClaudeCodeSessions { sessions, total }) => Ok((sessions, total)),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    notify(Note::ClaudeCodeSessions { host, listing });
+                });
+            }
+            Cmd::OpenClaudeCode {
+                claude_session,
+                how,
+                ..
+            } => {
+                tokio::spawn(async move {
+                    let req = Request::OpenClaudeCodeSession {
+                        claude_session,
+                        how,
+                    };
+                    let (session, error) = match r.call(req).await {
+                        Ok(Response::Session { session }) => (Some(session), None),
+                        Ok(other) => (None, Some(format!("unexpected reply {other:?}"))),
+                        Err(e) => (None, Some(e.to_string())),
+                    };
+                    notify(Note::ClaudeCodeOpened {
+                        host: host.clone(),
+                        error,
+                    });
+                    if let Some(session) = session {
+                        // The project can be new: list the host again before the session opens in it.
+                        refresh(&r, &host, &notify).await;
+                        notify(Note::SessionCreated { host, session });
                     }
                 });
             }
@@ -1516,12 +1599,14 @@ async fn list_host(r: &Resilient, host: &str, notify: &Notify) -> bool {
             projects,
             pool_sync,
             models,
+            settings,
         }) => {
             let ids: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
             notify(Note::Projects {
                 host: host.to_owned(),
                 projects,
                 models,
+                settings,
             });
             for id in ids {
                 list_sessions(r, host, id, notify).await;
