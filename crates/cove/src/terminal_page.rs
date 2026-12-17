@@ -1241,7 +1241,12 @@ fn details(app: &App) -> Element {
             "Started",
             text_bound(move || {
                 let now = s.now.get();
-                open_info(s, &t4, true).map(|(x, _)| format!("{} ago", present::ago(&x.created_at, now))).unwrap_or_default()
+                open_info(s, &t4, true)
+                    .map(|(x, _)| match present::ago(&x.created_at, now).as_str() {
+                        "now" => "just now".to_owned(),
+                        age => format!("{age} ago"),
+                    })
+                    .unwrap_or_default()
             }),
         ))
         .child(field(
