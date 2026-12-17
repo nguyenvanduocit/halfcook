@@ -2172,7 +2172,7 @@ dependencies = [
 [[package]]
 name = "gui"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=c64a3655e8bc4a68981b13c6f36da23d0ba76df5#c64a3655e8bc4a68981b13c6f36da23d0ba76df5"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=da305f424e16e8d1e364b4913c406213aaf798e3#da305f424e16e8d1e364b4913c406213aaf798e3"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2214,7 +2214,7 @@ dependencies = [
 [[package]]
 name = "gui-display"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=c64a3655e8bc4a68981b13c6f36da23d0ba76df5#c64a3655e8bc4a68981b13c6f36da23d0ba76df5"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=da305f424e16e8d1e364b4913c406213aaf798e3#da305f424e16e8d1e364b4913c406213aaf798e3"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -2233,7 +2233,7 @@ dependencies = [
 [[package]]
 name = "gui-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=c64a3655e8bc4a68981b13c6f36da23d0ba76df5#c64a3655e8bc4a68981b13c6f36da23d0ba76df5"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=da305f424e16e8d1e364b4913c406213aaf798e3#da305f424e16e8d1e364b4913c406213aaf798e3"
 dependencies = [
  "gui",
  "miniz_oxide 0.9.1",
@@ -2244,7 +2244,7 @@ dependencies = [
 [[package]]
 name = "gui-tls"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=c64a3655e8bc4a68981b13c6f36da23d0ba76df5#c64a3655e8bc4a68981b13c6f36da23d0ba76df5"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=da305f424e16e8d1e364b4913c406213aaf798e3#da305f424e16e8d1e364b4913c406213aaf798e3"
 
 [[package]]
 name = "guillotiere"
@@ -4658,7 +4658,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 [[package]]
 name = "primitives"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=c64a3655e8bc4a68981b13c6f36da23d0ba76df5#c64a3655e8bc4a68981b13c6f36da23d0ba76df5"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=da305f424e16e8d1e364b4913c406213aaf798e3#da305f424e16e8d1e364b4913c406213aaf798e3"
 dependencies = [
  "fixed_decimal",
  "gui",
@@ -5401,7 +5401,7 @@ dependencies = [
 [[package]]
 name = "shadcn"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=c64a3655e8bc4a68981b13c6f36da23d0ba76df5#c64a3655e8bc4a68981b13c6f36da23d0ba76df5"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=da305f424e16e8d1e364b4913c406213aaf798e3#da305f424e16e8d1e364b4913c406213aaf798e3"
 dependencies = [
  "gui",
  "gui-telemetry",
