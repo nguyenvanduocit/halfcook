@@ -46,7 +46,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
- "objc2-ui-kit",
+ "objc2-ui-kit 0.2.2",
 ]
 
 [[package]]
@@ -2114,7 +2114,7 @@ dependencies = [
 [[package]]
 name = "gui"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=742dd56cf62de217b84c34d468d036632c55eca4#742dd56cf62de217b84c34d468d036632c55eca4"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=f8ce5686356db358a711621556865bd843bca71a#f8ce5686356db358a711621556865bd843bca71a"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2156,7 +2156,7 @@ dependencies = [
 [[package]]
 name = "gui-display"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=742dd56cf62de217b84c34d468d036632c55eca4#742dd56cf62de217b84c34d468d036632c55eca4"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=f8ce5686356db358a711621556865bd843bca71a#f8ce5686356db358a711621556865bd843bca71a"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -2166,6 +2166,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "objc2-ui-kit 0.3.2",
  "raw-window-handle",
  "x11-dl",
  "x11rb",
@@ -2174,7 +2175,7 @@ dependencies = [
 [[package]]
 name = "gui-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=742dd56cf62de217b84c34d468d036632c55eca4#742dd56cf62de217b84c34d468d036632c55eca4"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=f8ce5686356db358a711621556865bd843bca71a#f8ce5686356db358a711621556865bd843bca71a"
 dependencies = [
  "gui",
  "miniz_oxide 0.9.1",
@@ -2185,7 +2186,7 @@ dependencies = [
 [[package]]
 name = "gui-tls"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=742dd56cf62de217b84c34d468d036632c55eca4#742dd56cf62de217b84c34d468d036632c55eca4"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=f8ce5686356db358a711621556865bd843bca71a#f8ce5686356db358a711621556865bd843bca71a"
 
 [[package]]
 name = "guillotiere"
@@ -3998,6 +3999,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-ui-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-uniform-type-identifiers"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4525,7 +4538,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 [[package]]
 name = "primitives"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=742dd56cf62de217b84c34d468d036632c55eca4#742dd56cf62de217b84c34d468d036632c55eca4"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=f8ce5686356db358a711621556865bd843bca71a#f8ce5686356db358a711621556865bd843bca71a"
 dependencies = [
  "fixed_decimal",
  "gui",
@@ -5246,7 +5259,7 @@ dependencies = [
 [[package]]
 name = "shadcn"
 version = "0.2.1"
-source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=742dd56cf62de217b84c34d468d036632c55eca4#742dd56cf62de217b84c34d468d036632c55eca4"
+source = "git+https://github.com/nguyenvanduocit/shadcn-rs?rev=f8ce5686356db358a711621556865bd843bca71a#f8ce5686356db358a711621556865bd843bca71a"
 dependencies = [
  "gui",
  "gui-telemetry",
@@ -7628,7 +7641,7 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
- "objc2-ui-kit",
+ "objc2-ui-kit 0.2.2",
  "orbclient",
  "percent-encoding",
  "pin-project",

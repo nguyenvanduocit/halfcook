@@ -212,7 +212,7 @@ fn surface(p: Rc<ChatProps>) -> Element {
         .max_width(COLUMN)
         .margin_x(Length::Auto)
         .padding_x(16.0)
-        .padding_bottom(12.0)
+        .padding_bottom(|| crate::app::bottom_gap(12.0))
         .child(dock(&p))
         .child(composer(&p, busy, stop, stopped));
     column(0.0)

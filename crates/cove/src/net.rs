@@ -612,7 +612,14 @@ async fn sign_in(notify: &Notify, channel: Channel) -> Option<Arc<Node>> {
     Some(node)
 }
 
+/// An iPhone or iPad: the app may not start processes, and the device name needs an entitlement.
+#[cfg(target_os = "ios")]
+fn machine_name() -> String {
+    "iphone".to_owned()
+}
+
 /// This Mac's local host name (`scutil --get LocalHostName`), else `hostname -s`.
+#[cfg(not(target_os = "ios"))]
 fn machine_name() -> String {
     let out = |cmd: &str, args: &[&str]| {
         std::process::Command::new(cmd)

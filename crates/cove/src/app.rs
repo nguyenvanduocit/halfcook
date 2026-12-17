@@ -107,6 +107,8 @@ pub(crate) struct State {
     pub(crate) folded: Signal<BTreeSet<String>>,
     /// Settings shows in the main area while this holds.
     pub(crate) settings_open: Signal<bool>,
+    /// On a narrow screen (`narrow`), the session list covers the page while this holds.
+    pub(crate) list_open: Signal<bool>,
     /// The host name typed in Settings' "Add host by name".
     /// Routes found but not reached yet, as (route, label) (`Note::Unreached`).
     pub(crate) unreached: Signal<Vec<(String, String)>>,
@@ -293,6 +295,7 @@ fn start(local: Option<PathBuf>, channel: Channel, devtools: gui::devtools::Loca
         pane: Pane::new(),
         folded: Signal::new(BTreeSet::new()),
         settings_open: Signal::labeled("settings_open", false),
+        list_open: Signal::labeled("list_open", true),
         unreached: Signal::new(Vec::new()),
         pf_open: Signal::labeled("new_project_open", false),
         form_host: Signal::new(None),
@@ -856,6 +859,7 @@ pub(crate) fn archive_session(app: &App, host: String, session: SessionId) {
 pub(crate) fn open_session(app: &App, host: String, session: SessionId) {
     let s = app.s;
     s.settings_open.set(false);
+    s.list_open.set(false);
     if pane_showing(s, &host, &session).is_none() {
         show_in(app, s.pane, host, session);
     }
@@ -1181,37 +1185,91 @@ pub(crate) fn title_row_start() -> f32 {
     gui::environment::window_buttons().map_or(16.0, |b| b.right() + 12.0)
 }
 
+/// Narrower than this, one page shows at a time: the session list, or the open session (a phone).
+const NARROW: f32 = 640.0;
+
+/// Space under the content at the window's bottom edge: its own `gap`, or what the system draws over the bottom (a
+/// phone's home indicator) when that is more; the larger of the two, not their sum (tracked).
+pub(crate) fn bottom_gap(gap: f32) -> f32 {
+    gui::environment::safe_area().map_or(gap, |e| e.bottom.max(gap))
+}
+
+/// The window is too narrow for the sidebar beside the page (tracked).
+pub(crate) fn narrow() -> bool {
+    gui::environment::window_size().is_some_and(|(width, _)| width < NARROW)
+}
+
 fn root(app: App) -> Element {
     let t = theme();
-    let settings_open = app.s.settings_open;
     let main = app.clone();
+    // What the system draws over (a phone's status bar and notch) stays clear; at the bottom, the content along the
+    // edge keeps clear of it itself (`bottom_gap`), so the page's own margin and the inset do not add up.
+    let inset = |side: fn(gui::Edges<f32>) -> f32| move || gui::environment::safe_area().map_or(0.0, side);
     div()
         .size(pct(100.0))
         .display(Display::Flex)
         .background(t.background)
         .text_color(t.foreground)
         .text_size(14.0)
-        .child(sidebar::sidebar(app.clone()))
-        .child(
-            column(0.0)
-                .flex_grow(1.0)
-                .min_width(0.0)
-                .height(pct(100.0))
-                .child(dynamic_view(
-                    move || settings_open.get(),
-                    move |settings| {
-                        if *settings {
-                            settings::settings(main.clone())
-                        } else {
-                            conversation::page(main.clone())
-                        }
-                    },
-                )),
-        )
+        .padding_top(inset(|e| e.top))
+        .padding_right(inset(|e| e.right))
+        .padding_left(inset(|e| e.left))
+        .child(dynamic_view(narrow, move |narrow| {
+            if *narrow {
+                one_page(main.clone())
+            } else {
+                row(0.0)
+                    .size(pct(100.0))
+                    .child(sidebar::sidebar(main.clone(), false))
+                    .child(
+                        column(0.0)
+                            .flex_grow(1.0)
+                            .min_width(0.0)
+                            .height(pct(100.0))
+                            .child(page(main.clone())),
+                    )
+                    .into_element()
+            }
+        }))
         .child(dialogs::new_project(app.clone()))
         .child(dialogs::delete_project(app))
         .child(toaster_at(shadcn::ToasterPosition::TopCenter))
         .into_element()
+}
+
+/// Settings, or the open session.
+fn page(app: App) -> Element {
+    let settings_open = app.s.settings_open;
+    dynamic_view(
+        move || settings_open.get(),
+        move |settings| {
+            if *settings {
+                settings::settings(app.clone())
+            } else {
+                conversation::page(app.clone())
+            }
+        },
+    )
+    .into_element()
+}
+
+/// A narrow screen: the session list across it, or the page with a way back to the list.
+fn one_page(app: App) -> Element {
+    let s = app.s;
+    dynamic_view(
+        move || s.list_open.get() && !s.settings_open.get(),
+        move |list| {
+            if *list {
+                sidebar::sidebar(app.clone(), true)
+            } else {
+                column(0.0)
+                    .size(pct(100.0))
+                    .child(page(app.clone()))
+                    .into_element()
+            }
+        },
+    )
+    .into_element()
 }
 
 #[cfg(test)]

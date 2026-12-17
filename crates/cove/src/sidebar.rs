@@ -20,15 +20,16 @@ use crate::{present, settings};
 
 pub(crate) const WIDTH: f32 = 280.0;
 
-pub(crate) fn sidebar(app: App) -> Element {
+/// `full`: the whole screen, a narrow one's first page (`app::narrow`); beside the page otherwise.
+pub(crate) fn sidebar(app: App, full: bool) -> Element {
     let t = theme();
     column(0.0)
         .named("sidebar")
-        .width(WIDTH)
+        .width(if full { pct(100.0) } else { px(WIDTH) })
         .flex_shrink(0.0)
         .height(pct(100.0))
         .background(t.sidebar)
-        .border_right(1.0)
+        .border_right(if full { 0.0 } else { 1.0 })
         .border_color(t.sidebar_border)
         .child(top(&app))
         .child(
@@ -461,6 +462,7 @@ fn footer(app: App) -> Div {
     let state = s.sign_in;
     column(6.0)
         .padding(10.0)
+        .padding_bottom(|| crate::app::bottom_gap(10.0))
         .border_top(1.0)
         .border_color(t.sidebar_border)
         .child(show(

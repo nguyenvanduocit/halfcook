@@ -79,6 +79,15 @@ fn title_row(s: State, pane: Pane) -> Div {
         .padding_x(16.0)
         .border_bottom(1.0)
         .border_color(t.border)
+        // A narrow screen shows the list or the session: this goes back to the list.
+        .child(show(crate::app::narrow, move || {
+            button(ButtonVariant::Ghost, ButtonSize::IconSm)
+                .named("back")
+                .aria_label("Sessions")
+                .margin_left(-8.0)
+                .child(icon(Icon::ChevronLeft).size(18.0))
+                .on_click(move |_| s.list_open.set(true))
+        }))
         .child(show(
             move || pane.open.with(Option::is_some),
             move || {
