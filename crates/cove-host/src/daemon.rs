@@ -1592,6 +1592,46 @@ impl Daemon {
                         .map_err(|e| failed(e.to_string()))?;
                 Response::Ports { ports }
             }
+            Request::KillTerminalProcess { terminal, pid } => {
+                let Some((shell, _)) = self.terminals.pids(&terminal) else {
+                    return Err(error(
+                        ErrorCode::NotFound,
+                        format!("terminal {terminal} has no running shell"),
+                    ));
+                };
+                if pid == shell {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "this is the terminal's shell; close the terminal instead",
+                    ));
+                }
+                let sampler = self.processes.clone();
+                let scan = Arc::clone(&self.ctx.procscan);
+                let gone = tokio::task::spawn_blocking(move || {
+                    // Only a process under this terminal's shell, found as the Processes tab lists them.
+                    if !sampler.tree(shell).iter().any(|p| p.pid == pid) {
+                        return None;
+                    }
+                    Some(scan.end(pid))
+                })
+                .await
+                .map_err(|e| error(ErrorCode::Internal, format!("cannot end the process: {e}")))?;
+                match gone {
+                    None => {
+                        return Err(error(
+                            ErrorCode::NotFound,
+                            format!("process {pid} is not under this terminal's shell"),
+                        ));
+                    }
+                    Some(false) => {
+                        return Err(error(
+                            ErrorCode::Internal,
+                            format!("process {pid} did not end"),
+                        ));
+                    }
+                    Some(true) => Response::Ok,
+                }
+            }
             Request::UploadToTerminal { terminal, files } => {
                 let not_found = |code| error(code, format!("terminal {terminal} not found"));
                 if files.len() > cove_proto::MAX_FILES {

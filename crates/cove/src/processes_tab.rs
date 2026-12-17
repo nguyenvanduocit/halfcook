@@ -193,7 +193,7 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
         );
     let body = match &view.note {
         Some(words) => note(words),
-        None => process_table(&view.rows, &|x| process_menu(x, Some((app, p)))),
+        None => process_table(&view.rows, &|x| process_menu(x, &Tree::Session(app, &p))),
     };
     column(8.0)
         .named("processes")
@@ -202,12 +202,14 @@ fn process_box(app: &App, p: Pane, view: &ProcessView, working: bool) -> Element
         .into_element()
 }
 
-/// A terminal's process tree as `procs` holds it: the shell first, then the processes under it, as a table, or
-/// `empty` or why there is none; a right click copies a process's command or pid.
+/// The open terminal's process tree as `procs` holds it: the shell first, then the processes under it, as a table,
+/// or `empty` or why there is none; a right click copies a process's command or pid, or kills one under the shell.
 pub(crate) fn process_list(
+    app: &App,
     procs: Signal<Option<Result<SessionProcesses, String>>>,
     empty: &'static str,
 ) -> Element {
+    let app = app.clone();
     dynamic_view(
         move || {
             procs.with(|x| match x {
@@ -219,7 +221,7 @@ pub(crate) fn process_list(
                 x => ProcessView::of(x.as_ref()),
             })
         },
-        |view: &ProcessView| match &view.note {
+        move |view: &ProcessView| match &view.note {
             Some(words) => note(words),
             None => column(8.0)
                 .named("processes")
@@ -228,7 +230,7 @@ pub(crate) fn process_list(
                         .text_size(12.0)
                         .text_color(theme().muted_foreground),
                 )
-                .child(process_table(&view.rows, &|x| process_menu(x, None)))
+                .child(process_table(&view.rows, &|x| process_menu(x, &Tree::Terminal(&app))))
                 .into_element(),
         },
     )
@@ -360,9 +362,16 @@ fn proc_row(x: &ProcessRow) -> gui::Div {
         .child(num(&x.running, 52.0))
 }
 
-/// A process row with its right-click menu: copy its command or pid; in a session's tree then Restart CLI on the
-/// CLI itself or Kill on a process under it.
-fn process_menu(x: &ProcessRow, session: Option<(&App, Pane)>) -> Element {
+/// Whose process tree a row is in.
+enum Tree<'a> {
+    Session(&'a App, &'a Pane),
+    /// The open terminal's.
+    Terminal(&'a App),
+}
+
+/// A process row with its right-click menu: copy its command or pid; then Restart CLI on a session's CLI itself,
+/// or Kill on a process under the session's CLI or the terminal's shell.
+fn process_menu(x: &ProcessRow, tree: &Tree) -> Element {
     let command = if x.args.is_empty() {
         x.name.clone()
     } else {
@@ -382,9 +391,17 @@ fn process_menu(x: &ProcessRow, session: Option<(&App, Pane)>) -> Element {
                 .child(icon(Icon::Copy).size(14.0))
                 .child("Copy PID"),
         );
-    let content = match session {
-        None => content,
-        Some((app, p)) if x.depth == 0 => {
+    let kill = |on: Box<dyn Fn()>| {
+        context_menu_item(
+            "Kill",
+            MenuItem::default().variant(MenuItemVariant::Destructive),
+        )
+        .on_select(move |_| on())
+        .child(icon(Icon::X).size(14.0))
+        .child("Kill")
+    };
+    let content = match *tree {
+        Tree::Session(app, &p) if x.depth == 0 => {
             let app = app.clone();
             content.child(context_menu_separator()).child(
                 context_menu_item("Restart CLI", MenuItem::default())
@@ -393,17 +410,19 @@ fn process_menu(x: &ProcessRow, session: Option<(&App, Pane)>) -> Element {
                     .child("Restart CLI"),
             )
         }
-        Some((app, p)) => {
+        Tree::Session(app, &p) => {
             let app = app.clone();
-            content.child(context_menu_separator()).child(
-                context_menu_item(
-                    "Kill",
-                    MenuItem::default().variant(MenuItemVariant::Destructive),
-                )
-                .on_select(move |_| send_open(&app, p, |session| Request::KillProcess { session, pid }))
-                .child(icon(Icon::X).size(14.0))
-                .child("Kill"),
-            )
+            content.child(context_menu_separator()).child(kill(Box::new(move || {
+                send_open(&app, p, |session| Request::KillProcess { session, pid });
+            })))
+        }
+        // The shell: closing the terminal ends it.
+        Tree::Terminal(_) if x.depth == 0 => content,
+        Tree::Terminal(app) => {
+            let app = app.clone();
+            content
+                .child(context_menu_separator())
+                .child(kill(Box::new(move || crate::terminal_page::kill_process(&app, pid))))
         }
     };
     context_menu()

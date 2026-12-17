@@ -628,6 +628,13 @@ pub enum Request {
     TerminalPorts {
         terminal: TerminalId,
     },
+    /// Ends one process under the terminal's shell: SIGTERM, then a kill after a grace period (Windows terminates
+    /// it). The shell itself is refused (`Forbidden`, `CloseTerminal` ends it), a pid outside its tree as `NotFound`.
+    /// An older host refuses it as `Unsupported`.
+    KillTerminalProcess {
+        terminal: TerminalId,
+        pid: u32,
+    },
     /// Stores files in the terminal's folder.
     UploadToTerminal {
         terminal: TerminalId,

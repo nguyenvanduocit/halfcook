@@ -1,12 +1,13 @@
-//! What agents do with terminals on any cove host: list, open, type into, read, wait on and close them. An agent's
+//! What agents do with terminals on any cove host: list, open, type into, read, wait on, list and kill the processes
+//! of, and close them. An agent's
 //! terminal is an ordinary one: it shows in the project's sidebar, and anyone can watch it or type along.
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
 use cove_proto::{
-    AgentAddr, ProjectId, Request, Response, TerminalId, TerminalInfo, TerminalKey, TerminalScreen,
-    TerminalStatus,
+    AgentAddr, ProcessInfo, ProjectId, Request, Response, TerminalId, TerminalInfo, TerminalKey,
+    TerminalScreen, TerminalStatus,
 };
 use futures_util::future::join_all;
 use regex::Regex;
@@ -288,6 +289,27 @@ impl Agents {
             }
             tokio::time::sleep(POLL.min(deadline.saturating_duration_since(now))).await;
         }
+    }
+
+    /// The terminal's shell (depth 0) and every process under it.
+    pub async fn terminal_processes(&self, target: &TerminalAddr) -> Result<Vec<ProcessInfo>, AgentError> {
+        let req = Request::TerminalProcesses {
+            terminal: target.terminal.clone(),
+        };
+        match self.call(&target.host, req).await? {
+            Response::Processes { processes } => Ok(processes.processes),
+            r => Err(unexpected(&r)),
+        }
+    }
+
+    /// Ends process `pid` under the terminal's shell for the agent `by`, as Kill in the terminal's Processes tab does.
+    pub async fn kill_terminal_process(&self, by: &AgentAddr, target: &TerminalAddr, pid: u32) -> Result<(), AgentError> {
+        tracing::info!(terminal = %target, agent = %by, pid, "an agent kills a process with kill_terminal_process");
+        let req = Request::KillTerminalProcess {
+            terminal: target.terminal.clone(),
+            pid,
+        };
+        self.call(&target.host, req).await.map(drop)
     }
 
     /// Closes the terminal for the agent `by`; the host it is on logs the close as a request from this host.

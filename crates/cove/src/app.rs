@@ -1107,7 +1107,9 @@ fn late_words(req: &Request, label: &str) -> Option<String> {
         | Request::AnswerElicitation { .. }
         | Request::Recap { .. } => return None,
         Request::RestartCli { .. } => "Restarting Claude".to_owned(),
-        Request::KillProcess { pid, .. } => format!("Stopping process {pid}"),
+        Request::KillProcess { pid, .. } | Request::KillTerminalProcess { pid, .. } => {
+            format!("Stopping process {pid}")
+        }
         Request::StopTask { .. } => "Stopping the task".to_owned(),
         Request::SetPermissionMode { .. } => "Switching the mode".to_owned(),
         Request::SetModel { .. } => "Switching the model".to_owned(),

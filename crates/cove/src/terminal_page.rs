@@ -1375,7 +1375,14 @@ fn upload_paths(app: &App, paths: Vec<std::path::PathBuf>) {
 /// The processes under the shell.
 fn processes(app: &App) -> Element {
     poll(app, |host, terminal| Cmd::TerminalProcesses { host, terminal });
-    crate::processes_tab::process_list(app.term.processes, "No processes")
+    crate::processes_tab::process_list(app, app.term.processes, "No processes")
+}
+
+/// Ends process `pid` under the open terminal's shell.
+pub(crate) fn kill_process(app: &App, pid: u32) {
+    if let Some((host, terminal)) = app.term.open.get_untracked() {
+        request(app, host, Request::KillTerminalProcess { terminal, pid });
+    }
 }
 
 /// The ports the terminal's processes listen on, each a click from the browser; then the active forwards.

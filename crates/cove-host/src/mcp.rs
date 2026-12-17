@@ -552,6 +552,33 @@ pub fn tools(agents: &Agents, me: &AgentAddr) -> SdkMcpServer {
         .tool(tool(
             agents,
             me,
+            def(
+                "terminal_processes",
+                "A terminal's shell (depth 0) and every process under it: pid, depth, name, args, CPU, memory and how long each has run.",
+                json!({ "terminal": term }),
+                &["terminal"],
+            ),
+            |a, _, args| async move {
+                a.terminal_processes(&terminal(&args, "terminal")?).await.map(|p| json!({ "processes": p }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
+            def(
+                "kill_terminal_process",
+                "Ends a process under a terminal's shell: SIGTERM, then a kill after 5 seconds (Windows terminates it). Refused for the shell itself (close the terminal instead) and for a pid that is not under it.",
+                json!({ "terminal": term, "pid": { "type": "integer", "minimum": 1 } }),
+                &["terminal", "pid"],
+            ),
+            |a, me, args| async move {
+                let target = terminal(&args, "terminal")?;
+                a.kill_terminal_process(&me, &target, arg(&args, "pid")?).await.map(|()| json!({ "killed": true }))
+            },
+        ))
+        .tool(tool(
+            agents,
+            me,
             def("close_terminal", "Closes a terminal: its shell is hung up and it leaves the sidebar.", json!({ "terminal": term }), &["terminal"]),
             |a, me, args| async move {
                 a.close_terminal(&me, &terminal(&args, "terminal")?).await.map(|()| json!({ "closed": true }))
