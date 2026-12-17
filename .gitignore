@@ -4,3 +4,6 @@
 /docs/references/
 /crates/cove/target/
 /.build-history.jsonl
+
+# Local settings for scripts (see .env.example); never committed.
+.env
