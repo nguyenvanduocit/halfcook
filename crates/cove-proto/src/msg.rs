@@ -490,7 +490,8 @@ pub enum Request {
         terminal: TerminalId,
         files: Vec<FileInput>,
     },
-    /// A file or folder under the terminal's folder. Answered with `Attached`: the ticket opens its byte stream.
+    /// A regular file; a relative path resolves against the terminal's folder. Answered with `Attached`: the ticket
+    /// opens its byte stream (`cove_net::DOWNLOAD_PROTOCOL` describes its frames).
     Download {
         terminal: TerminalId,
         path: String,

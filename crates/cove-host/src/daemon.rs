@@ -1589,10 +1589,14 @@ impl Handler for Daemon {
             .download_path(terminal, path)
             .await
             .map_err(|e| e.code)?;
-        crate::terminal::files::stream_file(&resolved).map_err(|e| {
-            tracing::info!(%terminal, path = %resolved.display(), error = %e, "cannot download a file");
-            ErrorCode::NotFound
-        })
+        let opened = resolved.clone();
+        tokio::task::spawn_blocking(move || crate::terminal::files::stream_file(&opened))
+            .await
+            .map_err(|_| ErrorCode::Internal)?
+            .map_err(|e| {
+                tracing::info!(%terminal, path = %resolved.display(), error = %e, "cannot download a file");
+                ErrorCode::NotFound
+            })
     }
 
     fn pushes(&self) -> broadcast::Receiver<ControlPush> {

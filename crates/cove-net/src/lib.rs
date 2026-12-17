@@ -13,7 +13,8 @@ pub mod tokens;
 
 pub use direct::{DirectRoute, LinkError};
 pub use client::{
-    Attachment, CONNECT_TIMEOUT, Control, Dialer, Link, Resilient, TerminalLink, UPGRADE_EVERY, backoff, download,
+    Attachment, CONNECT_TIMEOUT, Control, Dialer, Download, Link, Resilient, TerminalLink, UPGRADE_EVERY, backoff,
+    download,
     forward,
 };
 pub use node::{AuthState, Node, Peer};
@@ -30,7 +31,9 @@ pub const DATA_PROTOCOL: &str = "cove.data.events.v1";
 pub const TERMINAL_PROTOCOL: &str = "cove.data.terminal.v1";
 /// Subprotocol of a port forward's data connection: the forwarded bytes.
 pub const FORWARD_PROTOCOL: &str = "cove.data.forward.v1";
-/// Subprotocol of a download's data connection: the downloaded bytes.
+/// Subprotocol of a download's data connection, binary messages from the host only. The first is the file's length
+/// in bytes, a big-endian u64 (8 bytes); the rest are the file's bytes. A stream that ends before that many bytes, or
+/// carries more, is a failed download.
 pub const DOWNLOAD_PROTOCOL: &str = "cove.data.download.v1";
 /// Port of the tailnet listener.
 pub const PORT: u16 = 7443;

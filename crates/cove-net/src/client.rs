@@ -477,13 +477,20 @@ pub async fn forward(
     Ok(pump(ws, true))
 }
 
-/// Streams `path` under the terminal's folder. The receiver ends when the download does.
+/// A download in progress: the file is `len` bytes, which arrive on `chunks`. The receiver ends after the last byte;
+/// a stream that ends short or runs long yields an error as its last item instead.
+pub struct Download {
+    pub len: u64,
+    pub chunks: mpsc::Receiver<Result<Vec<u8>, NetError>>,
+}
+
+/// Streams the regular file at `path` (relative to the terminal's folder) per [`DOWNLOAD_PROTOCOL`].
 pub async fn download(
     control: &Control,
     dialer: &Dialer,
     terminal: &TerminalId,
     path: &str,
-) -> Result<mpsc::Receiver<Vec<u8>>, NetError> {
+) -> Result<Download, NetError> {
     let ws = open_ticketed(
         control,
         dialer,
@@ -494,7 +501,37 @@ pub async fn download(
         DOWNLOAD_PROTOCOL,
     )
     .await?;
-    Ok(pump(ws, false).rx)
+    let mut bytes = pump(ws, false).rx;
+    let header = bytes.recv().await.ok_or(NetError::Closed)?;
+    let len = <[u8; 8]>::try_from(header.as_slice())
+        .map(u64::from_be_bytes)
+        .map_err(|_| NetError::Protocol("a download did not start with its length".to_owned()))?;
+    let (tx, chunks) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut got: u64 = 0;
+        while let Some(chunk) = bytes.recv().await {
+            got = got.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            if got > len {
+                let _ = tx
+                    .send(Err(NetError::Protocol(format!(
+                        "the download ran past its {len} bytes"
+                    ))))
+                    .await;
+                return;
+            }
+            if tx.send(Ok(chunk)).await.is_err() {
+                return;
+            }
+        }
+        if got < len {
+            let _ = tx
+                .send(Err(NetError::Protocol(format!(
+                    "the download ended after {got} of {len} bytes"
+                ))))
+                .await;
+        }
+    });
+    Ok(Download { len, chunks })
 }
 
 /// Sends `request` (answered with a ticket) on `control` and opens the data connection it names.
